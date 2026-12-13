@@ -1889,6 +1889,21 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
                           : frames.newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
     nss::stamp_contribution(dst, 0, n, d->model, vsapi);
     StreamDrain drain{permit->stream.get(), permit->gpu != nullptr || d->packed_host};
+    // A cache miss retains its input staging lease through this output.
+    // compute_chunk has waited for every plane's work, so that memory is idle.
+    // Cache hits keep their permit's one-plane staging and its original waits.
+    std::uint8_t* output_staging = nullptr;
+    if (d->packed_host && staging && (**staging).bytes.bytes() >= d->frame_bytes / 2)
+        output_staging = (**staging).bytes.as<std::uint8_t>();
+    struct PendingOutput {
+        const void* source;
+        void* target;
+        std::size_t pitch;
+        int rows;
+        std::ptrdiff_t stride;
+    };
+    PendingOutput pending[3];
+    int pending_count = 0;
     if (permit->gpu) permit->gpu->begin();
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
         const GroupPlane& p = d->planes[plane];
@@ -1915,18 +1930,31 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             pack_host16(src, plane, d->vi.format, vsapi, chunk->plane(n - chunk->start, plane),
                         permit->packed.get(), p.width, p.height, permit->stream);
             const bool direct = d->frame_memory->pinned(dst, plane);
-            if (direct)
+            if (direct) {
                 download_direct(permit->packed.get(), packed_pitch, packed_pitch, p.height, target, stride, permit->stream);
-            else
+            } else if (output_staging) {
+                // Distinct packed slices survive until all downloads finish.
+                // pack and download share the stream, so one device plane suffices.
+                auto* buffer = output_staging + d->plane_offset[plane] / 2;
+                begin_download(permit->packed.get(), packed_pitch, packed_pitch, p.height, buffer, permit->stream);
+                pending[pending_count++] = {buffer, target, packed_pitch, p.height, stride};
+            } else {
                 begin_download(permit->packed.get(), packed_pitch, packed_pitch, p.height, permit->staged.get(), permit->stream);
-            permit->stream.synchronize();
-            if (!direct) finish_download(permit->staged.get(), packed_pitch, p.height, target, stride);
+            }
+            if (!output_staging) {
+                permit->stream.synchronize();
+                if (!direct) finish_download(permit->staged.get(), packed_pitch, p.height, target, stride);
+            }
         } else {
             copy_to_frame(chunk->plane(n - chunk->start, plane), static_cast<std::ptrdiff_t>(row_bytes),
                           vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), row_bytes, p.height);
         }
     }
-    if (permit->gpu) permit->stream.synchronize();
+    if (permit->gpu || output_staging) permit->stream.synchronize();
+    for (int i = 0; i < pending_count; ++i) {
+        const auto& copy = pending[i];
+        finish_download(copy.source, copy.pitch, copy.rows, copy.target, copy.stride);
+    }
     drain.armed = false;
     frames.freeFrame(src);
     return frames.keep(dst);
