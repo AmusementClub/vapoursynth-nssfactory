@@ -112,11 +112,16 @@ BM3D's matching windows at blocks 12 and 16 use less shared memory there. The
 matches are the same; the output stays within the same tolerances, at some
 cost in speed for those shapes.
 
+On GPUs that support both 32- and 64-lane subgroups, WNNM and MCWNNM
+prefer 32 lanes. On wave64-only GPUs, groups of up to 8 patches use native
+8-lane segments for the Gram rows. Groups of 9 to 32 patches keep the
+emulated path for their 32-thread block solvers.
+
 `core.nss_vk.Backend(device_id)` reports it:
 
 | Key | Meaning |
 |---|---|
-| `support` | `native`: every kernel runs on subgroups of 32 lanes. `emulated`: the widest subgroup is below 32; kernels with more lanes per reference run on an emulated warp (same results, slower). `unsupported`: `missing` lists what the device lacks. |
+| `support` | `native`: the device supports subgroups of at least 32 lanes. `emulated`: the widest subgroup is below 32; kernels with more lanes per reference run on an emulated warp (same results, slower). `unsupported`: `missing` lists what the device lacks. |
 | `name`, `driver_name`, `driver_info`, `api_version` | The device and its driver. |
 | `optional` | Optional features present: `external_memory_host` (direct transfers), `transfer_queue` (copies beside the kernels), `host_visible_device_memory` (resizable BAR uploads). |
 | `probe_ok`, `probe_ms` | A kernel run at load. |

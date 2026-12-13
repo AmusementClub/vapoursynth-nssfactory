@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "vulkan/mcwnnm/kernels.hpp"
 
+#include "vulkan/common/gram_subgroup.hpp"
 #include "vulkan/runtime/slot.hpp"
 
 #include <algorithm>
@@ -87,18 +88,13 @@ McwnnmKernels::McwnnmKernels(std::shared_ptr<Device> device, const McwnnmModel& 
 }
 
 const Pipeline& McwnnmKernels::pipeline(const std::string& name, int lanes) {
-    // A warp kernel runs natively on the widest selectable subgroup up to 32
-    // where its segments are native (D23), else on the emulated layer.
-    const DeviceCaps& caps = device_->caps();
-    const std::uint32_t width = std::clamp<std::uint32_t>(32, caps.min_subgroup_size, caps.max_subgroup_size);
-    const bool native = lanes > 0 && !force_emulation_ && width <= 32 &&
-                        device_->support().native_lanes >= static_cast<std::uint32_t>(lanes);
+    const auto width = gram_subgroup_size(device_->caps(), lanes, force_emulation_);
     std::string id = name;
-    if (lanes > 0) id += native ? "_n" : "_e";
+    if (lanes > 0) id += width ? "_n" : "_e";
     std::lock_guard lock(mutex_);
     auto it = pipelines_.find(id);
     if (it == pipelines_.end()) {
-        it = pipelines_.emplace(id, Pipeline(device_, {id, sizeof(Push), native ? width : 0u, {}})).first;
+        it = pipelines_.emplace(id, Pipeline(device_, {id, sizeof(Push), width, {}})).first;
     }
     return it->second;
 }

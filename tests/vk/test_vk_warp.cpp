@@ -13,6 +13,7 @@
 #include "vulkan/runtime/pipeline.hpp"
 #include "vulkan/runtime/slot.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -131,16 +132,17 @@ int main(int argc, char** argv) {
     int failures = 0, checked = 0;
     for (int L : {1, 2, 4, 8, 16, 32}) {
         const std::vector<std::uint32_t> expected = model(in, L);
-        // Native at the widest selectable subgroup up to 32 that L divides.
-        const std::uint32_t width = std::min<std::uint32_t>(caps.max_subgroup_size, 32);
-        const bool native = width >= static_cast<std::uint32_t>(L) && width >= caps.min_subgroup_size;
-        for (int emulated = 0; emulated < 2; ++emulated) {
-            if (!emulated && !native) {
-                std::printf("L = %d: native layer skipped (subgroups of at most %u lanes)\n", L, caps.max_subgroup_size);
+        // Exercise both wave sizes on RDNA and the native path on wave64-only
+        // devices. Each 128-invocation workgroup contains whole subgroups.
+        const auto preferred = std::min(caps.max_subgroup_size, kWarpLanes);
+        for (std::uint32_t width : {preferred, 64u, 0u}) {
+            const bool emulated = width == 0;
+            if (!emulated && (width < caps.min_subgroup_size || width > caps.max_subgroup_size ||
+                              width < static_cast<std::uint32_t>(L))) {
                 continue;
             }
             const std::string id = "test_warp_l" + std::to_string(L) + (emulated ? "_e" : "_n");
-            const std::vector<std::uint32_t> got = run(device, id, emulated ? 0 : width, in);
+            const std::vector<std::uint32_t> got = run(device, id, width, in);
             int bad = 0;
             for (int lane = 0; lane < kLanes; ++lane) {
                 for (int k = 0; k < kOut; ++k) {
@@ -155,7 +157,7 @@ int main(int argc, char** argv) {
             }
             failures += bad;
             ++checked;
-            std::printf("L = %d %s: %s\n", L, emulated ? "emulated" : "native", bad ? "FAIL" : "ok");
+            std::printf("L = %d %s (width %u): %s\n", L, emulated ? "emulated" : "native", width, bad ? "FAIL" : "ok");
         }
     }
     if (failures) return EXIT_FAILURE;

@@ -43,6 +43,12 @@ target_link_libraries(test_vk_warp PRIVATE nss_vk_core)
 add_test(NAME test_vk_warp COMMAND test_vk_warp)
 set_tests_properties(test_vk_warp PROPERTIES LABELS vk SKIP_RETURN_CODE 77)
 
+# G8 Gram rows at the preferred native width, wave64 where supported, and emulated.
+add_executable(test_vk_gram_rows test_vk_gram_rows.cpp)
+target_link_libraries(test_vk_gram_rows PRIVATE nss_vk_core)
+add_test(NAME test_vk_gram_rows COMMAND test_vk_gram_rows)
+set_tests_properties(test_vk_gram_rows PROPERTIES LABELS vk SKIP_RETURN_CODE 77)
+
 # Lane matchers against the CPU matcher (V3; needs the CPU tree).
 if(TARGET nss_cpu)
   add_executable(test_vk_match test_vk_match.cpp)
