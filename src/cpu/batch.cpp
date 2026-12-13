@@ -11,6 +11,7 @@
 #include "cpu/batch_contract.hpp"
 #include "cpu/bm/matcher.hpp"
 #include "cpu/wnnm/jacobi8.hpp"
+#include "cpu/wnnm/numerics.hpp"
 #include "cpu/finishers.hpp"
 
 #include <algorithm>
@@ -462,6 +463,50 @@ int bm3d_filter_group_batch(Bm3dFilterBatchItem* items, int count) {
     return first_error;
 }
 
+#if defined(NSS_WNNM_CROSS_JACOBI)
+// Use the normal shrink workspace. Stage centered samples there so any
+// failure can retry the whole tile with the scalar status/error contract.
+static bool try_wnnm_cross(WnnmShrinkBatchItem* const* items, int n) {
+    constexpr int m = 64;
+    float *r[8], *u[8], *s[8], *vt[8], *vh[8], *beta[8], scales[8];
+    for (int k = 0; k < 8; ++k) {
+        auto& item = *items[k];
+        if (!item.group || item.lda < m || !item.work || item.work_floats < wnnm_shrink_work_floats(m, n))
+            return false;
+        u[k] = item.work;
+        s[k] = u[k] + m * n;
+        vt[k] = s[k] + n;
+        float* mean = vt[k] + n * n;
+        r[k] = mean + m;
+        vh[k] = r[k] + n * n;
+        beta[k] = vh[k] + m * n;
+        float* a = beta[k] + n;
+        for (int j = 0; j < n; ++j)
+            std::copy_n(item.group + static_cast<std::size_t>(j) * item.lda, m, a + j * m);
+        if (item.residual) group_center_sub(a, m, n, m, mean);
+        std::uint32_t maximum = 0;
+        for (int i = 0; i < m * n; ++i) maximum = std::max(maximum, detail::svd_magnitude_bits(a[i]));
+        if (maximum >= 0x7f800000u) return false;
+        scales[k] = detail::svd_input_scale(maximum);
+        if (scales[k] != 1.f)
+            for (int i = 0; i < m * n; ++i) a[i] *= scales[k];
+        if (householder_qr_hwy(m, n, a, m, nullptr, 0, r[k], n, a + m * n, vh[k], beta[k], false)) return false;
+    }
+    wnnm_cross_jacobi(n, r, u, s, vt);
+    for (int k = 0; k < 8; ++k) {
+        for (int j = 0; j < n; ++j) {
+            std::fill_n(u[k] + j * m + n, m - n, 0.f);
+            s[k][j] /= scales[k];
+            if (detail::svd_magnitude_bits(s[k][j]) >= 0x7f800000u) return false;
+        }
+        for (int j = n - 1; j >= 0; --j)
+            if (beta[k][j] != 0.f)
+                apply_householder_hwy(u[k] + j, m, n, vh[k] + j + j * m, m - j, beta[k][j]);
+    }
+    return true;
+}
+#endif
+
 int wnnm_shrink_batch(WnnmShrinkBatchItem* items, int count) {
     if (count == 0) {
         return 0;
@@ -542,6 +587,21 @@ int wnnm_shrink_batch(WnnmShrinkBatchItem* items, int count) {
             ++end;
         }
 
+#if defined(NSS_WNNM_CROSS_JACOBI)
+        if (first.m == 64 && (first.n == 16 || first.n == 32) && wnnm_cross_jacobi_available()) {
+            while (end - begin >= 8) {
+                WnnmShrinkBatchItem* group[8];
+                for (int k = 0; k < 8; ++k) group[k] = &items[order[begin + k]];
+                if (!try_wnnm_cross(group, first.n)) break;
+                for (auto* item : group) {
+                    finish(*item);
+                    set_status(*item, 1);
+                }
+                begin += 8;
+            }
+            if (begin == end) continue;
+        }
+#endif
         nss::ResourceVector<int> batch_indices;
         batch_indices.reserve(static_cast<std::size_t>(end - begin));
         for (int pos = begin; pos < end; ++pos) {

@@ -253,6 +253,11 @@ bool SvdChunk(D d, int m, const float* const* A, const int* lda, float* const* U
                                             hn::Sqrt(hn::Max(hn::Mul(app, aqq), zero)));
                 const M rotate = hn::And(hn::And(active, hn::Gt(hn::Abs(apq), threshold)),
                                          hn::And(hn::Gt(app, rank_floor), hn::Gt(aqq, rank_floor)));
+                // WNNM's SV-only path: when no lane rotates, all masked writes
+                // below preserve their old values, including the norm update.
+                if constexpr (!kNeedU) {
+                    if (hn::AllFalse(d, rotate)) continue;
+                }
                 rotated = hn::Or(rotated, rotate);
                 const V delta = hn::Mul(hn::Sub(aqq, app), hn::Set(d, 0.5f));
                 const V angle_scale = hn::IfThenElse(rotate, hn::Max(hn::Abs(delta), hn::Abs(apq)), one);

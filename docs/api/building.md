@@ -116,6 +116,7 @@ plugin.
 | `NSS_BM_FUSED_TEMPLATE` | ON | BM3D's fused group filter on 256-bit and wider targets. OFF restores the previous paths (outputs agree to rounding). |
 | `NSS_TWSC_MIDGROUP_BATCH` | ON on x86 | Batched FP64 TWSC solver for groups of 24 and 32. |
 | `NSS_ENABLE_LSSC_SME` | OFF | Apple SME matrix leaf for LSSC on supported Apple silicon. |
+| `NSS_WNNM_CROSS_JACOBI` | OFF | Experimental GCC 15.2 x86 build. On the AVX2 target, WNNM solves eight independent 64×16 or 64×32 groups together. Other targets, shapes and incomplete batches use the existing path. |
 | `NSS_GEMM_MULTI_ACCUM` | OFF | Experimental float-product / FP64-accumulation GEMM. |
 | `NSS_ENABLE_SVD_LIBRARY` | OFF | Experimental TWSC SVD through an LP64 LAPACKE `DGESDD` provider; builds only its test target, not used by the filter yet. |
 

@@ -166,6 +166,47 @@ bool check_svd_lane_batches() {
     return true;
 }
 
+// Eight independent 64-row groups fit one cross-Jacobi tile. Include a
+// partial tail and a tile with one bad item, where every neighbor must
+// still produce the same centered result and status as a separate call.
+bool check_wnnm_large_batches() {
+    constexpr int m = 64, ld = 67, count = 19;
+    std::mt19937 rng(794);
+    std::uniform_real_distribution<float> sample(-1.f, 1.f);
+    for (int n : {16, 32}) {
+        const int cap = nss::wnnm_shrink_work_floats(m, n);
+        const int size = ld * n;
+        std::vector<float> work(count * cap), scratch(cap), a(count * size);
+        for (int residual : {0, 1}) {
+            for (int bad : {-1, 5}) {
+                nss::WnnmShrinkBatchItem batch[count]{};
+                float weight[count]{};
+                int status[count]{};
+                for (int k = 0; k < count; ++k) {
+                    float* group = a.data() + k * size;
+                    for (int i = 0; i < size; ++i) {
+                        const float x = sample(rng);
+                        group[i] = k == 1 ? 0.f : k == 2 ? 0.45f : std::ldexp(x, k == 3 ? -32 : k == 4 ? 32 : 0);
+                    }
+                    batch[k] = {k == bad ? nullptr : group, m, n, ld, 0.01f, residual, 1, &weight[k],
+                                work.data() + k * cap, cap, &status[k]};
+                }
+                auto ref = a;
+                if (nss::wnnm_shrink_batch(batch, count) != bad + 1) return false;
+                for (int k = 0; k < count; ++k) {
+                    if (status[k] != (k != bad)) return false;
+                    if (k == bad) continue;
+                    float expected = 0;
+                    if (nss::wnnm_shrink(ref.data() + k * size, m, n, ld, 0.01f, residual, 1, &expected,
+                                        scratch.data(), cap) || weight[k] != expected) return false;
+                }
+                if (std::memcmp(a.data(), ref.data(), a.size() * sizeof(float))) return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool check_wnnm_lane_batches() {
     struct Buffers {
         int m = 0;
@@ -868,6 +909,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!check_svd_lane_batches()) {
+        return 1;
+    }
+    if (!check_wnnm_large_batches()) {
+        std::fprintf(stderr, "WNNM large-group batch mismatch\n");
         return 1;
     }
     if (!check_wnnm_lane_batches()) {
