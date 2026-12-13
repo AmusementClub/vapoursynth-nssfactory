@@ -48,8 +48,8 @@ struct NcsrModel {
     float sigma;
     // Centred groups: the tridiagonal eigen step is accurate (gram_group.cuh).
     static constexpr bool kDivideAndConquer = true;
-    static constexpr bool kWarpJacobi16 = false;
-    static constexpr bool kSharedDc32 = false;
+    static constexpr bool kWarpJacobi16 = true;
+    static constexpr bool kSharedDc32 = true;
     __device__ bool center() const { return true; }
 
     // Column weights exp(-distance / h) (nss::ncsr_group_weights); returns

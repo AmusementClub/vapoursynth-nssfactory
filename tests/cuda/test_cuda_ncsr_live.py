@@ -98,6 +98,12 @@ def main():
         ("gray step2", gray, dict(sigma=5, block_step=2, **small)),
         ("gray b16 g8", gray, dict(sigma=8, block_size=16, block_step=8, **small)),
     ]
+    # A 5 x 5 grid leaves one live group in the last pair at capacity 16.
+    # A 3 x 3 search also exercises zero padding at both capacity transitions.
+    odd = make_clip(core, vs.GRAYS, 40, 40, 17)
+    for group in (9, 17):
+        cases.append((f"gray g{group} odd grid", odd,
+                      dict(sigma=5, group_size=group, block_step=8, bm_range=1)))
     temporal = [
         ("gray r1", gray, dict(sigma=5, radius=1, **small)),
         ("rgb r2 g16", rgb, dict(sigma=5, radius=2, group_size=16, block_step=4, **small)),
