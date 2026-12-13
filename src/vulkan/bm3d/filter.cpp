@@ -5,6 +5,7 @@
 // driver (common/group_driver.hpp) around the BM3D group kernels, as
 // nss_cuda.BM3D. `ref` is the guide clip: it drives matching and supplies the
 // Wiener reference cube.
+#include "vulkan/common/format_filter.hpp"
 #include "frontend/bm3d_args.hpp"
 #include "frontend/temporal_args.hpp"
 #include "frontend/validate.hpp"
@@ -115,7 +116,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_bm3d(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kBm3dSignature), gpu_frames);
-    vspapi->registerFunction("BM3D", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("BM3D", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

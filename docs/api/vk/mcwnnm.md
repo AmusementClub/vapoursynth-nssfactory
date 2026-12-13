@@ -21,7 +21,7 @@ resident = core.nss_vk.MCWNNM(rgb_clip.std.GPUUpload(), sigma=25)  # VapourSynth
 `nss_cuda.MCWNNM`'s ([signature](../cuda/mcwnnm.md#signature)) under the
 `nss_vk` name, with `num_streams = 1` by default. On VapourSynth R80+ `clip`
 and `rclip` take CPU or GPU frames (`vnode:all`); both must be the same kind
-([GPU frames](README.md#gpu-frames-vapoursynth-r80)). RGB only.
+([GPU frames](README.md#gpu-frames-vapoursynth-r80)). Use RGB or YUV 4:4:4.
 
 ## Cost
 

@@ -14,6 +14,7 @@
 // Both copy page-locked VapourSynth frame planes (FrameMemory, under
 // vapoursynth-classic) to and from the device directly; other planes go
 // through pinned staging.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/nlm/kernels.hpp"
 #include "cuda/runtime/context.hpp"
 #include "cuda/runtime/frame_io.hpp"
@@ -889,7 +890,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_nlm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kNlmSignature), gpu_frames);
-    vspapi->registerFunction("NLM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("NLM", args.c_str(), clip_return(gpu_frames), gpu_create<create, nss::frontend::Planes16::Channels>,
                              nullptr, plugin);
 }
 

@@ -86,7 +86,8 @@ public:
     // stage of this frame.
     void publish(const Slot& slot, const VSFrame* f, int plane) const;
 
-private:
+    // Direct shader access. Retain both frames on the slot, wait for the
+    // input producer and publish the output after submission.
     struct Plane {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceAddress address = 0;
@@ -95,6 +96,8 @@ private:
         std::uint64_t ready_value = 0;
     };
     Plane plane(const VSFrame* f, int plane) const;
+
+private:
     // Rows between two pitched layouts: one copy region where the pitches
     // agree, else plane_copy.comp.
     void record(VkCommandBuffer commands, VkBuffer from, VkDeviceAddress from_address, VkDeviceSize from_offset,

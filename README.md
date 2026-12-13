@@ -11,9 +11,11 @@ reproducible numerics.
 | `libnss_cuda` | `nss_cuda` | NVIDIA GPUs of compute capability 7.5 or newer (Linux, Windows) |
 | `libnss_vk` (preview) | `nss_vk` | Vulkan 1.3 GPUs that meet its [requirements](docs/api/vk/README.md#device-requirements); BM3D, NLM, PNLM, WNNM and MCWNNM so far, validated on NVIDIA |
 
-The plugins take the same arguments and give the same results (the GPUs'
-output is 60 dB PSNR or more from the CPU's). Input is constant-format 32-bit
-float Gray, YUV or RGB. The project is a work in progress.
+All plugins take constant-format F32 Gray, YUV or RGB input, subject to
+each filter's plane requirements. CUDA and Vulkan also accept **U16 and F16**
+on host and GPU frames. They compute in F32 and return finished frames in
+the input format. See [sample formats](docs/api/README.md#sample-formats)
+for range handling, guides and temporal intermediates.
 
 ## Filters
 
@@ -41,6 +43,8 @@ clip = core.resize.Bicubic(src, format=vs.YUV420PS)   # 32-bit float input
 out = core.nss.BM3D(clip, sigma=5)                    # CPU
 out = core.nss_cuda.BM3D(clip, sigma=5)               # GPU, same arguments
 out = core.nss_cuda.WNNM(clip, sigma=5, radius=1)     # temporal
+# Given a YUV420P16 or YUV420PH clip, keep its format and share the luma.
+out = core.nss_vk.WNNM(src16, sigma=[0, 3, 3], radius=1)
 out = core.nss.DA3D(clip, core.nss.BM3D(clip, sigma=20, final=1), sigma=15)  # DA3D on BM3D
 ```
 

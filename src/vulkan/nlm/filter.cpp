@@ -18,6 +18,7 @@
 // D29) run on VapourSynth's device: their planes are copied on the device
 // where CPU frames are uploaded, and the result into the output frame's planes
 // where CPU frames are downloaded (GpuFrames).
+#include "vulkan/common/format_filter.hpp"
 #include "frontend/nlm_args.hpp"
 #include "frontend/ownership.hpp"
 #include "frontend/temporal.hpp"
@@ -803,7 +804,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_nlm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kNlmSignature), gpu_frames);
-    vspapi->registerFunction("NLM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("NLM", args.c_str(), clip_return(gpu_frames), gpu_create<create, nss::frontend::Planes16::Channels>,
                              nullptr, plugin);
 }
 

@@ -91,6 +91,8 @@ public:
               int rows);
     void copy_rows(const VSFrame* source, int source_plane, int source_first_row, VSFrame* target, int target_plane,
                    int target_first_row, std::size_t row_bytes, int rows);
+    void convert16(const VSFrame* source, VSFrame* target, int plane, int width, int height, bool pack,
+                   float offset, float scale);
     void fill(VSFrame* frame, int plane, int first_row, int rows, std::uint32_t word);
     void publish(VSFrame* frame, const int* planes, std::size_t count);
 

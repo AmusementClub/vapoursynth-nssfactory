@@ -653,6 +653,7 @@ nss_forbid_cpu_includes("backend-neutral frontend" ${NSS_FRONTEND_GUARDED})
 if(VapourSynth_FOUND)
   add_library(nss_frontend STATIC
     src/frontend/validate.cpp
+    src/frontend/format16.cpp
     src/frontend/full_image_args.cpp
     src/frontend/bm3d_args.cpp
     src/frontend/temporal_args.cpp

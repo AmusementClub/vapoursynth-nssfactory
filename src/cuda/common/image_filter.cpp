@@ -18,6 +18,7 @@
 // the estimate, or on rclip), the trilateral weighted sparse coding of every
 // group, weighted aggregation and finish; the last round runs for the center
 // only.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/common/aggregate.hpp"
 #include "cuda/common/chunk_cache.hpp"
 #include "cuda/common/match.hpp"
@@ -1733,13 +1734,13 @@ void VS_CC create_twsc(const VSMap* in, VSMap* out, void*, VSCore* core, const V
 
 void register_nlh(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kNlhSignature), gpu_frames);
-    vspapi->registerFunction("NLH", args.c_str(), clip_return(gpu_frames), nss::checked_create<create_nlh, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("NLH", args.c_str(), clip_return(gpu_frames), gpu_create<create_nlh>,
                              nullptr, plugin);
 }
 
 void register_twsc(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kTwscSignature), gpu_frames);
-    vspapi->registerFunction("TWSC", args.c_str(), clip_return(gpu_frames), nss::checked_create<create_twsc, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("TWSC", args.c_str(), clip_return(gpu_frames), gpu_create<create_twsc>,
                              nullptr, plugin);
 }
 

@@ -3,9 +3,9 @@
 `libnss` is the CPU plugin (namespace `nss`). Each page documents one filter:
 its signature, the parameters (the ones you usually touch first), the paper
 and where this implementation departs from it, the defaults, cost and
-pitfalls. The GPU plugins have the same filters and arguments; see the
-[CUDA reference](cuda/README.md) and the [Vulkan reference](vk/README.md)
-(a preview: BM3D, NLM and PNLM so far, with VapourSynth R80+ GPU frames).
+pitfalls. [CUDA](cuda/README.md) provides all eleven denoisers.
+The [Vulkan preview](vk/README.md) provides BM3D, NLM, PNLM, WNNM and
+MCWNNM. Both use the CPU plugin for VAggregate.
 
 ## Choosing a filter
 
@@ -48,8 +48,9 @@ WNNM and NCSR) and [PNLM against NLM](cuda/pnlm.md#cost).
 
 ## Conventions
 
-- **Input**: constant-format 32-bit float Gray, YUV or RGB. Integer or
-  variable-format input is rejected when the filter is created.
+- **Input** must be constant-format Gray, YUV or RGB. CPU denoisers take
+  F32. CUDA and Vulkan take U16, F16 and F32, with the same plane and
+  subsampling requirements as their F32 paths.
 - **`sigma`**: the noise standard deviation in 8-bit units (0–255), one value
   per plane; a single value applies to all. `sigma=0` passes the plane through
   unchanged (DA3D: passes its guide's plane through). NLH estimates sigma per frame when it is omitted, TWSC with
@@ -71,6 +72,51 @@ WNNM and NCSR) and [PNLM against NLM](cuda/pnlm.md#cost).
   counts; the other filters stamp none.
 - **Threads**: VapourSynth runs frames in parallel; each frame is computed on
   one thread.
+
+## Sample formats
+
+Every filter provided by `nss_cuda` or `nss_vk` accepts 16-bit unsigned
+integer (U16), IEEE binary16 (F16), or 32-bit float (F32) clips. A 10-bit
+sample stored in a 16-bit container still counts as 10-bit and is rejected.
+Use matching format, geometry, frame count and residency for `clip` and
+`ref` or `rclip`. All existing requirements on active planes still apply.
+
+For example, with a YUV420P16 or YUV420PH input named `src`, these calls preserve its format.
+
+```python
+out = core.nss_cuda.WNNM(src, sigma=[0, 3, 3], radius=1)
+gpu = core.std.GPUUpload(src)
+filtered = core.nss_vk.BM3D(gpu, sigma=4, final=1)
+fat = core.nss_vk.WNNM(src, sigma=5, radius=1, temporal_mode="legacy")
+finished = core.nss.VAggregate(fat, src, radius=1)
+```
+
+A 16-bit input is converted once on entry to a filter. Its numerical
+pipeline keeps the existing F32 working format through matching, estimation
+and aggregation. The final frame uses the original sample type. Skipped
+planes come from the original clip (the guide for DA3D). For multiple
+filters in sequence, F32 inputs avoid repeated quantization. F16 samples
+already represent normalized floating-point values.
+
+U16 uses `sample = (code - offset) / scale`. On output the filter multiplies
+by the scale, adds the offset, rounds ties to even, and clamps to the
+unsigned 16-bit container. The integer conversion preserves headroom and
+footroom. Sigma stays in 8-bit units.
+
+| Plane | Full offset | Full scale | Limited offset | Limited scale |
+|---|---:|---:|---:|---:|
+| Gray, Y, R, G, B | 0 | 65535 | 4096 | 56064 |
+| U, V | 32768 | 65535 | 32768 | 57344 |
+
+The per-frame `_Range` property takes precedence (1 full, 0 limited).
+The older `_ColorRange` has the opposite polarity. Untagged YUV defaults
+to limited range and untagged Gray or RGB defaults to full range.
+
+Host input uses host conversion. GPU-resident input uses device conversion
+on supported cores. The conversion nodes allocate VapourSynth frames, so
+the frame cache may hold both 16-bit and F32 frames. The denoiser's
+`memory_limit_mb` and resource properties describe the inner F32 filter.
+A half-sized input does not halve the solver workspace.
 
 ## Temporal output
 
@@ -115,6 +161,11 @@ core.nss.VAggregate(clip clip, clip src[, int radius = 0, int[] planes,
 | `planes` | all | Planes to aggregate; the others are copied from `src`. |
 | `allow_legacy` | 0 | 1 also accepts an intermediate without identity properties (old builds). |
 | `memory_limit_mb` | none | Caps the working memory. |
+
+A legacy intermediate always stores F32 numerators and denominators.
+`VAggregate` accepts an original U16, F16 or F32 `src`, reduces the slices
+in F32, and returns the format of `src`. Supply the original clip with its
+range metadata intact. The CPU denoisers themselves still require F32.
 
 The intermediate records its model, model version, radius and layout as
 frame properties; one made by a different model version is rejected and must

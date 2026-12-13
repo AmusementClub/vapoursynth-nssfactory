@@ -12,6 +12,7 @@
 // so requests cannot wait for one another in a circle). Page-locked
 // VapourSynth planes (FrameMemory, vapoursynth-classic) go to and from the
 // device directly; others through pinned staging.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/pnlm/kernels.hpp"
 #include "cuda/runtime/context.hpp"
 #include "cuda/runtime/frame_io.hpp"
@@ -467,7 +468,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_pnlm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kPnlmSignature), gpu_frames);
-    vspapi->registerFunction("PNLM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("PNLM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

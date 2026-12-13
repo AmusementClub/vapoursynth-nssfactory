@@ -16,6 +16,7 @@
 // through BAR memory or staging and read back, or copied directly under
 // vapoursynth-classic (FrameMemory); GPU frames (VapourSynth R80+, D29) are
 // copied on VapourSynth's device (GpuFrames).
+#include "vulkan/common/format_filter.hpp"
 #include "frontend/ownership.hpp"
 #include "frontend/pnlm_args.hpp"
 #include "frontend/validate.hpp"
@@ -556,7 +557,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_pnlm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kPnlmSignature), gpu_frames);
-    vspapi->registerFunction("PNLM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("PNLM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

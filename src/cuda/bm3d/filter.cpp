@@ -4,6 +4,7 @@
 // "nss_cuda" prefix); the node itself is the shared group driver
 // (common/group_driver.hpp) around the BM3D group kernel. `ref` is the guide
 // clip: it drives matching and supplies the Wiener reference cube.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/bm3d/kernels.hpp"
 #include "cuda/common/group_driver.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
@@ -117,7 +118,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_bm3d(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kBm3dSignature), gpu_frames);
-    vspapi->registerFunction("BM3D", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("BM3D", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

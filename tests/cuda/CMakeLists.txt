@@ -42,6 +42,13 @@ if(NOT Python3_Interpreter_FOUND)
 endif()
 
 set(NSS_CUDA_PLUGIN "$<TARGET_FILE:nss_cuda>")
+set(_format16_args --plugin "${NSS_CUDA_PLUGIN}" --ns nss_cuda)
+if(TARGET nss)
+  list(APPEND _format16_args --cpu "$<TARGET_FILE:nss>")
+endif()
+add_test(NAME test_cuda_format16
+         COMMAND ${Python3_EXECUTABLE} "${PROJECT_SOURCE_DIR}/tests/test_gpu_format16.py" ${_format16_args})
+set_tests_properties(test_cuda_format16 PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_test(NAME test_cuda_backend
          COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_cuda_backend.py" --plugin "${NSS_CUDA_PLUGIN}")
 add_test(NAME test_cuda_backend_forced_jit
@@ -66,6 +73,10 @@ if(NSS_CUDA_GPU_FRAMES)
            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_cuda_gpu_frames.py" --cuda "${NSS_CUDA_PLUGIN}")
   set_tests_properties(test_cuda_gpu_frames PROPERTIES LABELS cuda SKIP_RETURN_CODE 77)
   if(NSS_CUDA_GPU_FRAMES_PYTHON)
+    add_test(NAME test_cuda_format16_resident
+             COMMAND ${NSS_CUDA_GPU_FRAMES_PYTHON} "${PROJECT_SOURCE_DIR}/tests/test_gpu_format16.py"
+                     ${_format16_args} --gpu)
+    set_tests_properties(test_cuda_format16_resident PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 TIMEOUT 300)
     add_test(NAME test_cuda_gpu_frames_r81
              COMMAND ${NSS_CUDA_GPU_FRAMES_PYTHON} "${CMAKE_CURRENT_SOURCE_DIR}/test_cuda_gpu_frames.py"
                      --cuda "${NSS_CUDA_PLUGIN}")

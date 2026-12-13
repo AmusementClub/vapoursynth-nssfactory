@@ -3,6 +3,7 @@
 // device pipeline of lssc/kernels.hpp, one plane at a time. The host only
 // sequences the steps and handles index bookkeeping: the LCG sample positions
 // and the constant DCT atoms.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/common/aggregate.hpp"
 #include "cuda/lssc/kernels.hpp"
 #include "cuda/runtime/context.hpp"
@@ -537,7 +538,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_lssc(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kLsscSignature), gpu_frames);
-    vspapi->registerFunction("LSSC", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("LSSC", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

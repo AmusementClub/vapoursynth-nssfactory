@@ -3,6 +3,7 @@
 // shared group driver in joint three-channel mode and the MCWNNM ADMM group
 // kernel. rclip guides matching in the first outer round only. Temporal
 // output rolls on the device for any number of rounds.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/common/group_driver.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "cuda/mcwnnm/kernels.hpp"
@@ -86,7 +87,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_mcwnnm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kMcwnnmSignature), gpu_frames);
-    vspapi->registerFunction("MCWNNM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("MCWNNM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

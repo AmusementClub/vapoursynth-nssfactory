@@ -4,6 +4,7 @@
 // (common/group_driver.hpp) with one joint unit of the three channels
 // (matched on all three) and its outer rounds, and the MCWNNM kernels, as
 // nss_cuda.MCWNNM. rclip guides matching only.
+#include "vulkan/common/format_filter.hpp"
 #include "frontend/mcwnnm_args.hpp"
 #include "frontend/validate.hpp"
 #include "vulkan/common/group_driver.hpp"
@@ -92,7 +93,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_mcwnnm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kMcwnnmSignature), gpu_frames);
-    vspapi->registerFunction("MCWNNM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("MCWNNM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

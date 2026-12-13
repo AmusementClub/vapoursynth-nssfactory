@@ -189,7 +189,7 @@ It matches once instead of three times, which also saves time.
 
 ## Pitfalls
 
-- `sigma` is in 8-bit units even though the clip is float32; 25 means the
+- `sigma` is in 8-bit units for all supported sample formats. 25 means the
   usual "25/255" noise.
 - Array parameters are per-plane: `block_size=[8,16]` is legal on YUV.
 - With `radius > 0` and `temporal_mode="legacy"` the output is a **taller

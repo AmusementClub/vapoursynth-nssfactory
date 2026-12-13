@@ -62,6 +62,7 @@ set(NSS_VK_SPIRV_SOURCES "")
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES runtime_probe runtime/probe.comp)
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES runtime_plane_scale runtime/plane_scale.comp)
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES runtime_plane_copy runtime/plane_copy.comp)
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES runtime_plane16 runtime/plane16.comp)
 # NLM (V4): the tile kernel per patch radius (0-8 unrolled, x = at run time)
 # and with the windows in shared memory (i); the plane path.
 foreach(_nss_s RANGE -1 8)
@@ -502,6 +503,7 @@ add_library(nss_vk_core STATIC
   runtime/context.cpp
   runtime/device.cpp
   runtime/error.cpp
+  runtime/format16.cpp
   runtime/frame_memory.cpp
   runtime/gpu_frames.cpp
   runtime/instance.cpp

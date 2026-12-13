@@ -88,7 +88,7 @@ core.nss_cuda.MCWNNM(clip clip[, float[] sigma = 3.0, int block_size = 8,
 
 ## Pitfalls
 
-- Input must be RGBS (three planes); for Gray use WNNM instead.
+- Use RGB or YUV 4:4:4 with three full-resolution planes. For Gray use WNNM.
 - The `mu=1.001` default keeps rho nearly constant across inner iterations,
   matching the authors; do not raise it without checking quality.
 - `temporal_mode="legacy"` output needs an `nss.VAggregate` call; the default mode

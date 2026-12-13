@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // nss_cuda.WNNM: parse_wnnm with the "nss_cuda" prefix around the
 // shared group driver and the WNNM group kernel. rclip guides matching only.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/common/gram_group.hpp"
 #include "cuda/common/group_driver.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
@@ -82,7 +83,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_wnnm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kWnnmSignature), gpu_frames);
-    vspapi->registerFunction("WNNM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("WNNM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

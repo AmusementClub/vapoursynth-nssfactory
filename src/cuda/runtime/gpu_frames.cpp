@@ -2,6 +2,8 @@
 #include "cuda/runtime/gpu_frames.hpp"
 
 #include "cuda/runtime/error.hpp"
+#include "cuda/runtime/format16_kernel.hpp"
+#include "frontend/format16.hpp"
 #include "cuda/runtime/gpu_fill.hpp"
 #include "cuda/runtime/vs_api.hpp"
 
@@ -44,12 +46,15 @@ constexpr std::size_t kMaxMemoryImports = 16;
 constexpr std::size_t kMaxSemaphoreImports = 16;
 
 std::size_t memory_import_limit() {
+    // Conversion nodes map a different set of source and destination frames
+    // at once. Evicting one import synchronizes the entire stream.
+    const auto fallback = nss::frontend::building_format16_graph() ? kMaxMemoryImports : kDefaultMemoryImports;
     const char* value = std::getenv("NSS_CUDA_GPU_IMPORT_CACHE");
-    if (!value || !*value) return kDefaultMemoryImports;
+    if (!value || !*value) return fallback;
     char* end = nullptr;
     const long parsed = std::strtol(value, &end, 10);
     return end == value || parsed < static_cast<long>(kMinMemoryImports) || parsed > static_cast<long>(kMaxMemoryImports)
-               ? kDefaultMemoryImports
+               ? fallback
                : static_cast<std::size_t>(parsed);
 }
 
@@ -552,6 +557,22 @@ void GpuStream::copy_rows(const VSFrame* source, int source_plane, int source_fi
 #else
     (void)source, (void)source_plane, (void)source_first_row, (void)target, (void)target_plane, (void)target_first_row,
     (void)row_bytes, (void)rows;
+#endif
+}
+
+void GpuStream::convert16(const VSFrame* source, VSFrame* target, int plane, int width, int height, bool pack,
+                          float offset, float scale) {
+#if NSS_CUDA_GPU_FRAMES
+    // As in copy_rows, keep both imports live until the work has been queued.
+    impl_->wait_input(source, plane);
+    const void* from = impl_->map_plane(source, plane);
+    void* to = impl_->map_plane(target, plane);
+    const auto* api = impl_->frames->vsapi();
+    launch_convert16(from, api->getStride(source, plane), to, api->getStride(target, plane),
+                     width, height, pack, offset, scale, impl_->stream);
+#else
+    (void)source, (void)target, (void)plane, (void)width, (void)height, (void)pack, (void)offset, (void)scale;
+    throw std::logic_error("nss_cuda: GPU frames were not built");
 #endif
 }
 

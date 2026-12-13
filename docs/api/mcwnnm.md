@@ -72,7 +72,7 @@ Settings closer to the paper, with their measured quality, are on the [CUDA page
 
 ## Pitfalls
 
-- Input must be RGBS (three planes); for Gray use WNNM instead.
+- Use RGB or YUV 4:4:4 with three full-resolution planes. For Gray use WNNM.
 - The `mu=1.001` default keeps rho nearly constant across inner iterations —
   deliberate, matching the authors; do not "fix" it to a large growth factor
   without quality validation.

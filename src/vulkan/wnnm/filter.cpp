@@ -3,6 +3,7 @@
 // the "nss_vk" prefix around the shared group driver
 // (common/group_driver.hpp) and the WNNM Gram kernels, as nss_cuda.WNNM.
 // rclip guides matching only.
+#include "vulkan/common/format_filter.hpp"
 #include "frontend/validate.hpp"
 #include "frontend/wnnm_args.hpp"
 #include "vulkan/common/group_driver.hpp"
@@ -88,7 +89,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_wnnm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kWnnmSignature), gpu_frames);
-    vspapi->registerFunction("WNNM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("WNNM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

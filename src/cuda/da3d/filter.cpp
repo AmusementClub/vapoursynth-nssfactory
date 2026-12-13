@@ -2,6 +2,7 @@
 // nss_cuda.DA3D: parse_da3d with the "nss_cuda" prefix around the device
 // pipeline of da3d/kernels.hpp. RGB with one sigma is one joint unit; every
 // other plane is a unit of its own; a plane with sigma 0 is the guide's.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/da3d/kernels.hpp"
 #include "cuda/runtime/context.hpp"
 #include "cuda/runtime/frame_io.hpp"
@@ -299,7 +300,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_da3d(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kDa3dSignature), gpu_frames);
-    vspapi->registerFunction("DA3D", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("DA3D", args.c_str(), clip_return(gpu_frames), gpu_create<create, nss::frontend::Planes16::Guide>,
                              nullptr, plugin);
 }
 
