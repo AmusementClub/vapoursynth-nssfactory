@@ -25,7 +25,7 @@ constexpr std::size_t kBlockFloats = kDcFloats + 32 * 32 + 1;
 
 // Workgroups: up to 8 patches, the rows and apply kernels 16 groups (128
 // invocations, 8 a group) and the solve kernel 64; then one workgroup of 32
-// takes two groups of 16 or one of 32.
+// takes one group of 16 or 32.
 constexpr std::uint32_t kGroupsPerSplitWorkgroup = 16, kSolveWorkgroup = 64;
 // From 17 patches the apply kernel: 128 invocations, one a patch of 4 groups.
 constexpr std::uint32_t kGroupsPerApplyWorkgroup = 4;
@@ -37,7 +37,7 @@ std::size_t wnnm_scratch_floats(int group) {
     return group > 16 ? kBlockFloats : 0;
 }
 
-const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes) {
+const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes, bool uncentered) {
     // A warp kernel runs natively on the widest selectable subgroup up to 32
     // where its segments are native (D23), else on the emulated layer.
     const DeviceCaps& caps = device_->caps();
@@ -46,23 +46,26 @@ const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes) {
                         device_->support().native_lanes >= static_cast<std::uint32_t>(lanes);
     std::string id = name;
     if (lanes > 0) id += native ? "_n" : "_e";
+    const std::string key = uncentered ? id + "_uncentered" : id;
     std::lock_guard lock(mutex_);
-    auto it = pipelines_.find(id);
+    auto it = pipelines_.find(key);
     if (it == pipelines_.end()) {
-        it = pipelines_.emplace(id, Pipeline(device_, {id, sizeof(Push), native ? width : 0u, {}})).first;
+        PipelineDesc desc{id, sizeof(Push), native ? width : 0u, {}};
+        if (uncentered) desc.constants = {1u};
+        it = pipelines_.emplace(key, Pipeline(device_, desc)).first;
     }
     return it->second;
 }
 
-void WnnmKernels::prepare(int group) {
+void WnnmKernels::prepare(int group, bool residual) {
     if (group < 1 || group > 32) throw std::logic_error("nss_vk: unsupported WNNM group size");
     if (group <= 8) {
         pipeline("wnnm_gram_rows", 8);
         pipeline("wnnm_gram_solve", 0);
         pipeline("wnnm_gram_apply", 0);
     } else {
-        pipeline(group <= 16 ? "wnnm_gram_block_n16" : "wnnm_gram_block_n32", group <= 16 ? 16 : 32);
-        if (group > 16) pipeline("wnnm_gram_apply_n32", 0);
+        pipeline(group <= 16 ? "wnnm_gram_block_n16" : "wnnm_gram_block_n32", group <= 16 ? 16 : 32, !residual);
+        if (group > 16) pipeline("wnnm_gram_apply_n32", 0, !residual);
     }
 }
 
@@ -96,12 +99,12 @@ void WnnmKernels::filter(VkCommandBuffer commands, const WnnmGroupArgs& a) {
         compute_barrier(*device_, commands);
         dispatch(commands, pipeline("wnnm_gram_apply", 0), &push, split);
     } else if (a.group <= 16) {
-        dispatch(commands, pipeline("wnnm_gram_block_n16", 16), &push, (batch + 1) / 2);
+        dispatch(commands, pipeline("wnnm_gram_block_n16", 16, !a.residual), &push, batch);
     } else {
         if (!a.scratch) throw std::logic_error("nss_vk: WNNM groups above 16 need the eigen scratch");
-        dispatch(commands, pipeline("wnnm_gram_block_n32", 32), &push, batch);
+        dispatch(commands, pipeline("wnnm_gram_block_n32", 32, !a.residual), &push, batch);
         compute_barrier(*device_, commands);
-        dispatch(commands, pipeline("wnnm_gram_apply_n32", 0), &push, (batch + kGroupsPerApplyWorkgroup - 1) / kGroupsPerApplyWorkgroup);
+        dispatch(commands, pipeline("wnnm_gram_apply_n32", 0, !a.residual), &push, (batch + kGroupsPerApplyWorkgroup - 1) / kGroupsPerApplyWorkgroup);
     }
 }
 

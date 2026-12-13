@@ -194,6 +194,9 @@ struct Driver : GroupFilterConfig {
     // together; false (under a limit without room for them) copies each into
     // the store on the compute queue as it is finished.
     bool roll_batch_out = true;
+    // WNNM on resident frames: finish into the chunk store itself, bypassing
+    // both the per-lane output and the transfer from it to the store.
+    bool roll_device_store = false;
     std::size_t staging_bytes = 0, roll_table_words = 0;
     int staging_sets = 0;
     std::unique_ptr<SlotPool<RollStaging>> staging;
@@ -301,6 +304,20 @@ void size_planes(Driver& d) {
         }
     }
     d.frame_floats = floats;
+    // Only independent planes. GPU results borrow unfiltered planes from
+    // the source, so neither the store nor the row scratch needs their space.
+    // Leave output_bytes conservative and keep the nonempty all-bypass layout.
+    if (rolling(d) && d.gpu && d.model == nss::Model::WNNM && d.channels == 1 &&
+        std::any_of(d.units.begin(), d.units.end(), [&](const Unit& u) { return d.planes[u.first].active; })) {
+        d.roll_device_store = true;
+        d.frame_floats = d.plane_floats = 0;
+        for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
+            if (!d.planes[plane].active) continue;
+            d.plane_offset[plane] = d.frame_floats;
+            d.frame_floats += d.planes[plane].floats;
+            d.plane_floats = std::max(d.plane_floats, d.planes[plane].floats);
+        }
+    }
 }
 
 // The smallest batch a slot must hold (up to 1024 references) and the
@@ -415,7 +432,9 @@ std::size_t roll_table_words(const Driver& d) {
 // A slot: its states, the finish scratch, and per lane the tables and the
 // chunk's planes (or one unit the lanes share).
 std::size_t roll_slot_bytes(const Driver& d, bool per_unit, bool batch_out) {
-    const std::size_t out = batch_out ? 2 * chunk_bytes(d) : d.plane_floats * d.unit_channels * sizeof(float);
+    const std::size_t out = d.roll_device_store ? 0
+                          : batch_out ? 2 * chunk_bytes(d)
+                                      : d.plane_floats * d.unit_channels * sizeof(float);
     const std::size_t unit = d.plane_floats * d.unit_channels, nt = static_cast<std::size_t>(d.ntemp);
     const std::size_t rounds = d.iters > 1 ? unit * nt * (8 * 2 + sizeof(float)) + nt * sizeof(VkDeviceAddress) : 0;
     return roll_bytes(d, per_unit) + d.plane_floats * 8 + out + 2 * roll_table_words(d) * 8 + rounds + 4096;
@@ -591,10 +610,11 @@ std::unique_ptr<RollSlot> make_roll_slot(Driver& d) {
     for (auto& lane : s->lanes) {
         lane = std::make_unique<RollLane>(d.device);
         lane->tables = Buffer(d.device, d.roll_table_words * 8, Memory::Device, d.budget);
-        if (d.roll_batch_out) lane->out = Buffer(d.device, chunk_bytes(d), Memory::Device, d.budget);
+        if (!d.roll_device_store && d.roll_batch_out)
+            lane->out = Buffer(d.device, chunk_bytes(d), Memory::Device, d.budget);
     }
     s->rows = Buffer(d.device, d.plane_floats * 8, Memory::Device, d.budget);
-    if (!d.roll_batch_out) {
+    if (!d.roll_device_store && !d.roll_batch_out) {
         s->out = Buffer(d.device, d.plane_floats * d.unit_channels * sizeof(float), Memory::Device, d.budget);
     }
     Batches b = make_batches(d);
@@ -740,6 +760,14 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         launch.scratch = buffers.scratch ? buffers.scratch.address() : 0;
         launch.channel_active = write;
         launch.fused = fixed;
+        // NVIDIA scheduling workaround for the dense G16 dispatch (RTX 5080).
+        // This is separate from the normal compute dependency after matching.
+        if (d.model == nss::Model::WNNM && d.device->caps().vendor_id == 0x10de &&
+            d.radius == 0 && p.block == 8 && p.group == 16 && p.step == 4 && p.range == 7) {
+            constexpr auto rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            memory_barrier(*d.device, commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw);
+        }
         d.launch(launch);
         // The next batch's matches and scratch reuse the buffers.
         compute_barrier(*d.device, commands);
@@ -1512,20 +1540,19 @@ struct RollRun {
         for (int c = 0; c < u.channels; ++c) {
             if (!d.channel_out[c]) continue;
             const VkDeviceSize channel = static_cast<VkDeviceSize>(c) * plane_bytes();
-            // The chunk's planes wait in s.out at the store's layout and are
-            // downloaded together after the kernels; without room for that,
-            // s.out is one unit, copied into the store after each finish.
+            // GPU stores are shader-addressable. Otherwise the chunk waits
+            // in lane.out for download or uses s.out one unit at a time.
             const std::size_t plane = static_cast<std::size_t>(u.first + c);
             const VkDeviceSize in_store = static_cast<VkDeviceSize>(frame - start) * frame_bytes(d) +
                                           d.plane_offset[plane] * sizeof(float);
-            const Buffer& out = d.roll_batch_out ? lane.out : s.out;
-            const VkDeviceSize result = d.roll_batch_out ? in_store : channel;
+            const Buffer& out = d.roll_device_store ? store.bytes : (d.roll_batch_out ? lane.out : s.out);
+            const VkDeviceSize result = (d.roll_device_store || d.roll_batch_out) ? in_store : channel;
             const VkDeviceSize at = cell(c, frame % nt());
             d.aggregator->fixed_finish(commands, r.num.address() + at, r.den.address() + at, p.width, p.block,
                                        source.address() + channel, p.width, p.height, s.rows.address(),
                                        out.address() + result);
             compute_barrier(*d.device, commands);
-            if (!d.roll_batch_out) {
+            if (!d.roll_device_store && !d.roll_batch_out) {
                 before_copies(*d.device, commands);
                 copy_buffer(*d.device, commands, s.out.get(), result, store.bytes.get(), in_store, plane_bytes());
                 after_copies(*d.device, commands);  // the next finish overwrites s.out
@@ -1598,7 +1625,7 @@ void queue_units(Driver& d, const std::vector<RollTurn*>& turns, const std::vect
                                              reinterpret_cast<const std::uint8_t*>(tables.data()) + at);
         }
     }
-    if (d.roll_batch_out) {
+    if (!d.roll_device_store && d.roll_batch_out) {
         timer.download_begin();
         VkCommandBuffer download = lane.slot.commands(Slot::Download);
         for (const Unit* u : units) {
@@ -1615,10 +1642,12 @@ void queue_units(Driver& d, const std::vector<RollTurn*>& turns, const std::vect
         }
         memory_barrier(*d.device, download, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-    } else {
+    } else if (!d.roll_device_store) {
         memory_barrier(*d.device, commands, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     }
+    // Direct store writes are consumed only after this submission's wait,
+    // behind gpu_rolling_output's same-queue memory barrier.
     // The imported frames the copies read stay referenced until the work is done.
     for (const VSFrame* f : held) lane.slot.retain(f, vsapi);
     timer.download_end();
@@ -1910,6 +1939,9 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
         plan_frames(*d);
     }
     d->matcher = std::make_unique<Matcher>(d->device);
+    // All WNNM planes use the same block step.
+    if (d->model == nss::Model::WNNM && d->device->caps().vendor_id == 0x10de)
+        d->matcher->enable_wnnm_seed7(d->planes[0].step);
     if (d->column_match) d->column_matcher = std::make_unique<ColumnMatcher>(d->device);
     if (d->square_match) d->square_matcher = std::make_unique<SquareMatcher>(d->device);
     d->aggregator = std::make_unique<Aggregator>(d->device);

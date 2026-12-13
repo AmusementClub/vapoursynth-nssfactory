@@ -67,6 +67,9 @@ void process_plane_batched(const float* const* srcs, const float* const* refs, i
     cfg.valid_t_end = radius + std::min(radius + 1, frame_count - center);
     cfg.ps_num = ps_num;
     cfg.ps_range = ps_range;
+#if NSS_BM_EXPERIMENT != 0
+    cfg.use_seed_rows = radius > 0;
+#endif
     int strides[nss::kBmMaxRadius * 2 + 1]{};
     for (int t = 0; t < ntemp; ++t) {
         strides[t] = sstride;
@@ -106,8 +109,8 @@ void process_plane_batched(const float* const* srcs, const float* const* refs, i
             throw std::runtime_error("nss: matching failed for an active group");
         }
 
-        std::fill_n(patches.data(), static_cast<std::size_t>(count) * patch_stride, 0.f);
-        std::fill_n(shrink_work.data(), static_cast<std::size_t>(count) * static_cast<std::size_t>(work_floats), 0.f);
+        // pack_patch overwrites all k active columns. Each shrink path writes
+        // its own scratch before use, including scalar retries of a batch.
         std::array<float, nss::host_detail::kGroupBatchWindow> weights{};
         std::array<int, nss::host_detail::kGroupBatchWindow> filter_status{};
         std::array<nss::WnnmShrinkBatchItem, nss::host_detail::kGroupBatchWindow> shrink_items{};

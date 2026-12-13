@@ -35,6 +35,7 @@ void main() {
     const int width = state_width(r);
     Params model = params();
     for (int cls = 0; cls < model.classes; ++cls) {
+        // Keep the triangular indices constant after unrolling (see admm8.comp).
         float g[kTriangle];
         [[unroll]] for (int e = 0; e < kTriangle; ++e) g[e] = 0.0f;
         for (int c = 0; c < 3; ++c) {
@@ -44,20 +45,24 @@ void main() {
                     float y[kN];
                     group_pixel(col, c * pc.channel_step + row * pc.pitch + x, n, y);
                     [[unroll]] for (int j = 0; j < kN; ++j) {
-                        [[unroll]] for (int k = 0; k <= j; ++k) {
-                            g[j * (j + 1) / 2 + k] = fma(y[j], y[k], g[j * (j + 1) / 2 + k]);
+                        [[unroll]] for (int k = 0; k < kN; ++k) {
+                            if (k <= j) {
+                                g[j * (j + 1) / 2 + k] = fma(y[j], y[k], g[j * (j + 1) / 2 + k]);
+                            }
                         }
                     }
                 }
             }
         }
         [[unroll]] for (int j = 0; j < kN; ++j) {
-            [[unroll]] for (int k = 0; k <= j; ++k) {
-                const int e = j * (j + 1) / 2 + k;
-                const float sum = w_sum_up_f(g[e]);  // every lane of the segment, live or not
-                if (live && j < n && e % kN == lane) {
-                    Scratch(state).v[state_index(kGram, cls, j, k, width)] = sum;
-                    Scratch(state).v[state_index(kGram, cls, k, j, width)] = sum;
+            [[unroll]] for (int k = 0; k < kN; ++k) {
+                if (k <= j) {
+                    const int e = j * (j + 1) / 2 + k;
+                    const float sum = w_sum_up_f(g[e]);  // every lane of the segment, live or not
+                    if (live && j < n && e % kN == lane) {
+                        Scratch(state).v[state_index(kGram, cls, j, k, width)] = sum;
+                        Scratch(state).v[state_index(kGram, cls, k, j, width)] = sum;
+                    }
                 }
             }
         }

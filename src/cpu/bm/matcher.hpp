@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace nss::detail {
 
@@ -313,16 +314,51 @@ inline void assign_temporal_order(Match* matches, int count, int t, int referenc
     }
 }
 
+// Distinct candidates arrive in raster order within one temporal layer.
+// A later tie cannot win. Unordered comparisons go through match_less.
+template <int K>
+class SeedTopK {
+    static_assert(K == 1 || K == 2);
+
+public:
+    SeedTopK(Match* storage, int) : best_(storage) {}
+
+    void add(const Match& m) noexcept {
+        if (size_ == K && m.dist >= best_[K - 1].dist) return;
+        if (size_ == 0) {
+            best_[0] = m;
+            size_ = 1;
+        } else if (match_less(m, best_[0])) {
+            if constexpr (K == 2) best_[1] = best_[0];
+            best_[0] = m;
+            size_ = K;
+        } else if constexpr (K == 2) {
+            if (size_ == 1 || match_less(m, best_[1])) {
+                best_[1] = m;
+                size_ = 2;
+            }
+        }
+    }
+
+    int finish() const noexcept { return size_; }
+
+private:
+    Match* best_;
+    int size_ = 0;
+};
+
 // Shared predictive control flow. Each layer scans the raster-ordered union
 // of its windows: overlap cannot duplicate a candidate or depend on ps order.
-template <typename DistanceFn>
+template <int RowSeeds = 0, typename DistanceFn>
 int collect_temporal(int width, int height, int t0, int ntemp, const SearchConfig& cfg,
                      Match* out, int n, DistanceFn&& distance) {
     std::uint32_t ordinal = 0;
     assign_temporal_order(out, n, t0, t0, ordinal);
     if (n <= 0 || cfg.radius == 0 || ntemp == 1 || cfg.group == 1) return n;
-    Match seeds[kBmMaxGroup];
-    const int seed_count = std::min({n, cfg.ps_num, kBmMaxGroup});
+    constexpr int max_seeds = RowSeeds ? RowSeeds : kBmMaxGroup;
+    using LayerTopK = std::conditional_t<(RowSeeds > 0), SeedTopK<RowSeeds>, CandidateTopK>;
+    Match seeds[max_seeds];
+    const int seed_count = std::min({n, cfg.ps_num, max_seeds});
     std::copy_n(out, seed_count, seeds);
     // The true reference must remain in every group, including nonfinite tests.
     CandidateTopK global(out + 1, cfg.group - 1);
@@ -330,14 +366,14 @@ int collect_temporal(int width, int height, int t0, int ntemp, const SearchConfi
     const int first = std::max(0, cfg.valid_t_begin);
     const int last = cfg.valid_t_end < 0 ? ntemp : std::min(ntemp, cfg.valid_t_end);
     for (int sign : {-1, 1}) {
-        Match centers[kBmMaxGroup];
+        Match centers[max_seeds];
         std::copy_n(seeds, seed_count, centers);
         int nc = seed_count;
         for (int dt = 1; dt <= cfg.radius; ++dt) {
             const int t = t0 + sign * dt;
             if (t < first || t >= last) break;
-            Match local[kBmMaxGroup];
-            CandidateTopK top(local, std::min(cfg.ps_num, cfg.group));
+            Match local[max_seeds];
+            LayerTopK top(local, std::min(cfg.ps_num, cfg.group));
             int ymin = height, ymax = -1;
             for (int i = 0; i < nc; ++i) {
                 ymin = std::min(ymin, std::max(0, centers[i].y - cfg.ps_range));
@@ -345,18 +381,39 @@ int collect_temporal(int width, int height, int t0, int ntemp, const SearchConfi
             }
             std::uint32_t visit = 1;
             for (int y = ymin; y <= ymax; ++y) {
-                std::pair<int,int> intervals[kBmMaxGroup];
+                std::pair<int,int> intervals[max_seeds];
                 int ni = 0;
                 for (int i = 0; i < nc; ++i) {
                     if (std::abs(y - centers[i].y) <= cfg.ps_range)
                         intervals[ni++] = {std::max(0, centers[i].x - cfg.ps_range),
                                           std::min(width - cfg.block, centers[i].x + cfg.ps_range)};
                 }
-                std::sort(intervals, intervals + ni);
+                if constexpr (RowSeeds == 2) {
+                    if (ni == 2) {
+                        if (intervals[1] < intervals[0]) std::swap(intervals[0], intervals[1]);
+                        // A single scan across touching windows avoids a second
+                        // dispatch, anchor reload and scalar tail.
+                        if (intervals[1].first <= intervals[0].second + 1) {
+                            intervals[0].second = std::max(intervals[0].second, intervals[1].second);
+                            ni = 1;
+                        }
+                    }
+                } else if constexpr (RowSeeds == 0) {
+                    std::sort(intervals, intervals + ni);
+                }
                 int done = -1;
                 for (int i = 0; i < ni; ++i) {
-                    for (int x = std::max(done + 1, intervals[i].first); x <= intervals[i].second; ++x) {
-                        Match m{x,y,t,distance(t,x,y), visit++};
+                    const int left = std::max(done + 1, intervals[i].first);
+                    const int right = intervals[i].second;
+                    if (left > right) continue;
+                    // Each contributing window is at most 2 * ps_range + 1 wide.
+                    float distances[RowSeeds ? RowSeeds * (2 * kBmMaxRange + 1) : 1];
+                    if constexpr (RowSeeds > 0) distance(t, left, y, right - left + 1, distances);
+                    for (int x = left; x <= right; ++x) {
+                        float d;
+                        if constexpr (RowSeeds > 0) d = distances[x - left];
+                        else d = distance(t, x, y);
+                        Match m{x, y, t, d, visit++};
                         assign_temporal_order(&m, 1, t, t0, ordinal);
                         top.add(m);
                     }

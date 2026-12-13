@@ -49,12 +49,17 @@ void main() {
     const int n = min(Counts(pc.counts).c[r], pc.group);
     const uint64_t at = split_at(r);
     const int width = split_width(r);
+    // Give all triangular loops constant bounds. With a bound depending
+    // on the outer index, spirv-opt leaves dynamic matrix indices even with
+    // [[unroll]], and RADV lowers them to large selection trees.
     float g[kN * kN], v[kN * kN];
     [[unroll]] for (int j = 0; j < kN; ++j) {
-        [[unroll]] for (int k = 0; k <= j; ++k) {
-            const float value = Scratch(at).v[(j * (j + 1) / 2 + k) * width];
-            g[j * kN + k] = value;
-            g[k * kN + j] = value;
+        [[unroll]] for (int k = 0; k < kN; ++k) {
+            if (k <= j) {
+                const float value = Scratch(at).v[(j * (j + 1) / 2 + k) * width];
+                g[j * kN + k] = value;
+                g[k * kN + j] = value;
+            }
         }
     }
     [[unroll]] for (int i = 0; i < kN * kN; ++i) v[i] = (i / kN == i % kN) ? 1.0f : 0.0f;
@@ -63,12 +68,23 @@ void main() {
         float off = 0.0f, diag = 0.0f;
         [[unroll]] for (int i = 0; i < kN; ++i) {
             diag = fma(g[i * kN + i], g[i * kN + i], diag);
-            [[unroll]] for (int j = i + 1; j < kN; ++j) off = fma(g[i * kN + j], g[i * kN + j], off);
+            [[unroll]] for (int j = 0; j < kN; ++j) {
+                if (j > i) off = fma(g[i * kN + j], g[i * kN + j], off);
+            }
         }
         if (off <= 1e-13f * diag || off <= 1e-30f) break;
-        [[unroll]] for (int p = 0; p < kN - 1; ++p) {
-            [[unroll]] for (int q = p + 1; q < kN; ++q) JACOBI_ROTATE(p, q)
-        }
+        // Keep both rotation indices literal even when the optimizer
+        // declines to unroll this larger loop. The pair order is unchanged.
+        JACOBI_ROTATE(0, 1) JACOBI_ROTATE(0, 2) JACOBI_ROTATE(0, 3) JACOBI_ROTATE(0, 4)
+        JACOBI_ROTATE(0, 5) JACOBI_ROTATE(0, 6) JACOBI_ROTATE(0, 7)
+        JACOBI_ROTATE(1, 2) JACOBI_ROTATE(1, 3) JACOBI_ROTATE(1, 4) JACOBI_ROTATE(1, 5)
+        JACOBI_ROTATE(1, 6) JACOBI_ROTATE(1, 7)
+        JACOBI_ROTATE(2, 3) JACOBI_ROTATE(2, 4) JACOBI_ROTATE(2, 5) JACOBI_ROTATE(2, 6)
+        JACOBI_ROTATE(2, 7)
+        JACOBI_ROTATE(3, 4) JACOBI_ROTATE(3, 5) JACOBI_ROTATE(3, 6) JACOBI_ROTATE(3, 7)
+        JACOBI_ROTATE(4, 5) JACOBI_ROTATE(4, 6) JACOBI_ROTATE(4, 7)
+        JACOBI_ROTATE(5, 6) JACOBI_ROTATE(5, 7)
+        JACOBI_ROTATE(6, 7)
     }
     // The finish: value j's place in the descending order (equal values by
     // index), its gain, then M = V diag(gain) V^T.

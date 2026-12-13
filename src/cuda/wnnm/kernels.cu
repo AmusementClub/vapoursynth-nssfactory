@@ -6,11 +6,12 @@
 namespace nss_cuda {
 namespace {
 
+template <bool Uncentered>
 struct WnnmModel {
     float sigma;
     int residual;
     int adaptive;
-    __device__ bool center() const { return residual != 0; }
+    __device__ bool center() const { return !Uncentered && residual != 0; }
     // The block kernels' finish (gram_shrink_spectrum with codes) on the
     // group's N threads: lane i forms row i of C, gain_i v[:, i]^T. The
     // spectrum is walked in descending order and stops at the first value
@@ -30,7 +31,7 @@ struct WnnmModel {
     template <int N>
     __device__ float finish_lane(float* g, const float* v, const DeviceMatch*, int n, int area, int lane) const {
         const float constant = 8.f * sqrtf(2.f * static_cast<float>(n)) * sigma * sigma;
-        const int rank = min(area, n), start = min(residual ? 0 : 1, rank);
+        const int rank = min(area, n), start = min(center() ? 0 : 1, rank);
         float sv;
         const int place = singular_place<N>(g, lane, &sv);
         float gain = 0.f;
@@ -57,7 +58,7 @@ struct WnnmModel {
     __device__ float finish(float* g, const float* v, const DeviceMatch*, int n, int area, bool codes) const {
         const float constant = 8.f * sqrtf(2.f * static_cast<float>(n)) * sigma * sigma;
         if (codes) {
-            const int kept = gram_shrink_spectrum<N>(g, v, min(area, n), constant, residual ? 0 : 1, true);
+            const int kept = gram_shrink_spectrum<N>(g, v, min(area, n), constant, center() ? 0 : 1, true);
             return adaptive && kept > 0 ? 1.f / static_cast<float>(kept) : 1.f;
         }
         // The solve kernel (g and v in registers): gram_shrink_spectrum's
@@ -65,7 +66,7 @@ struct WnnmModel {
         // local memory). Value j is kept when its place in the descending
         // order is below `start`, or below the rank with s^2 - constant > 0,
         // as in finish_lane; M = V diag(gain) V^T in the same order.
-        const int rank = min(area, n), start = min(residual ? 0 : 1, rank);
+        const int rank = min(area, n), start = min(center() ? 0 : 1, rank);
         float s[N], gain[N];
 #pragma unroll
         for (int j = 0; j < N; ++j) {
@@ -108,7 +109,13 @@ struct WnnmModel {
 void wnnm_filter_groups(const WnnmGroupArgs& args, cudaStream_t stream) {
     const GramGroupArgs shell{args.src, args.pitch, args.matches, args.counts, args.batch,
                               args.block, args.group, args.values, args.patches, args.fused, args.scratch};
-    launch_gram_groups(shell, WnnmModel{args.sigma, args.residual, args.adaptive}, stream);
+    // Remove the row sum and mean from both pixel loops for uncentred
+    // groups. Keep a single set of the three small-group kernels.
+    if (args.group > 8 && !args.residual) {
+        launch_gram_blocks(shell, WnnmModel<true>{args.sigma, 0, args.adaptive}, stream);
+    } else {
+        launch_gram_groups(shell, WnnmModel<false>{args.sigma, args.residual, args.adaptive}, stream);
+    }
 }
 
 }  // namespace nss_cuda

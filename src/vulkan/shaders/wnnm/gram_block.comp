@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // WNNM, groups of 9 to 32 patches: nss_cuda's gram_block<N, WnnmModel>
-// (gram_group.cuh). N invocations a group and 32 / N groups a workgroup of
-// 32 (a workgroup's groups share the barriers and nothing else; its last
-// groups may lie beyond the batch: they run as empty groups and store
-// nothing). Invocation `lane` owns Gram row lane and output column lane. The
+// (gram_group.cuh). One group per workgroup of 32. At N = 16 each
+// segment handles half of every Gram row and half the output pixels. The
 // eigen step: N = 16 the round-robin parallel Jacobi (wnnm/block_jacobi.glsl),
 // N = 32 Householder and divide and conquer (wnnm/block_eigen.glsl, its
 // scratch in device memory); then WnnmModel::finish_lane (each lane its
@@ -33,13 +31,16 @@
 #include "common/warp.glsl"
 #include "wnnm/common.glsl"
 
+// Specialize away the pixel row sums when no mean is needed.
+layout(constant_id = 0) const int UNCENTERED = 0;
 layout(local_size_x = 32) in;
 
-const int kGroups = 32 / N;
+const int kGroups = 1;
 shared float s_g[kGroups * N * N], s_v[kGroups * N * N];
 #if N == 16
 shared float s_cs[kGroups * (N + 2)];
 shared int s_flag;
+#define WNNM_JACOBI_FULL_WARP
 #include "wnnm/block_jacobi.glsl"
 #else
 shared float s_fast[N + 20], s_slow[6 * N];
@@ -47,27 +48,35 @@ shared float s_fast[N + 20], s_slow[6 * N];
 #endif
 
 void main() {
+    const int r = w_workgroup();
+    if (r >= pc.batch) return;  // uniform, including the last split-dispatch row
+#if N == 16 && !WARP_EMULATED
+    // Each ballot segment must contain one copy of lanes 0..15.
+    const int tid = int(gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID);
+#else
     const int tid = int(gl_LocalInvocationID.x);
-    const int slot = tid / N, lane = tid % N;
-    const int gb = slot * N * N;
-    const int workgroup = w_workgroup();
-    // Whole workgroups past the batch (the last row of a split dispatch):
-    // nothing to do, and no scratch of theirs (uniform over the workgroup).
-    if (workgroup * kGroups >= pc.batch) return;
-    const bool live = workgroup * kGroups + slot < pc.batch;
-    const int r = live ? workgroup * kGroups + slot : pc.batch - 1;
+#endif
+    const int lane = tid % N;
+    const int gb = 0;
+    const int workgroup = r;
     const int area = pc.block * pc.block;
-    const int n = live ? min(Counts(pc.counts).c[r], pc.group) : 0;
+    const int n = min(Counts(pc.counts).c[r], pc.group);
     const int first = r * pc.group;
     uint64_t col[N];
     [[unroll]] for (int j = 0; j < N; ++j) col[j] = match_base(Matches(pc.matches).m[first + (j < n ? j : 0)]);
     // Column `lane` of the group, as col[lane] (a run-time index into col
     // would put it in Function storage).
     const uint64_t own = match_base(Matches(pc.matches).m[first + (lane < n ? lane : 0)]);
-    const bool center = wnnm_center();
+    const bool center = UNCENTERED == 0 && wnnm_center();
     // Gram row `lane`. The pixel's offset advances by a column counter.
     float acc[N];
-    [[unroll]] for (int k = 0; k < N; ++k) acc[k] = 0.0f;
+#if N == 16
+    const int cols = 8;
+    const int first_col = (tid / N) * cols;
+#else
+    const int cols = N, first_col = 0;
+#endif
+    [[unroll]] for (int k = 0; k < cols; ++k) acc[k] = 0.0f;
     for (int p = 0, c = 0, offset = 0; p < area; ++p) {
         float row[N];
         float sum = 0.0f;
@@ -81,17 +90,25 @@ void main() {
             [[unroll]] for (int j = 0; j < N; ++j) row[j] = j < n ? row[j] - mu : 0.0f;
             mine = lane < n ? mine - mu : 0.0f;
         }
-        [[unroll]] for (int k = 0; k < N; ++k) acc[k] = fma(mine, row[k], acc[k]);
+        [[unroll]] for (int k = 0; k < cols; ++k) {
+#if N == 16
+            // Constant indices keep the private row in registers.
+            const float v = tid < N ? row[k] : row[k + 8];
+#else
+            const float v = row[k];
+#endif
+            acc[k] = fma(mine, v, acc[k]);
+        }
         if (++c == pc.block) {
             c = 0;
             offset += pc.pitch - pc.block;
         }
         ++offset;
     }
-    [[unroll]] for (int k = 0; k < N; ++k) s_g[gb + lane * N + k] = acc[k];
+    [[unroll]] for (int k = 0; k < cols; ++k) s_g[gb + lane * N + first_col + k] = acc[k];
     barrier();
 #if N == 16
-    block_jacobi(gb, slot * (N + 2), lane, true);
+    block_jacobi(gb, 0, tid, true);
 #else
     // Householder and divide and conquer: the vectors come back as rows of
     // s_g, the values in s_slow; v takes the vectors as columns and g the
@@ -120,7 +137,10 @@ void main() {
     const float gain = wnnm_gain(sv, place, start, rank, constant, kept);
     const int count = w_count(kept);  // over the group's N lanes (the segment)
     barrier();  // every eigenvalue is read before C overwrites g
-    [[unroll]] for (int j = 0; j < N; ++j) s_g[gb + lane * N + j] = gain * s_v[gb + j * N + lane];
+    [[unroll]] for (int j = 0; j < cols; ++j) {
+        const int col = first_col + j;
+        s_g[gb + lane * N + col] = gain * s_v[gb + col * N + lane];
+    }
     const float weight = wnnm_weight(count);
     barrier();
 #if N == 32
@@ -129,7 +149,6 @@ void main() {
     // the divide and conquer's (k N + lane: a warp stores 32 consecutive
     // floats). Left here, the pixel loop's registers (the 32 column
     // addresses, the 32 terms of M and a row) set the whole kernel's, 255.
-    if (!live) return;  // no barriers below
     const uint64_t m_at = pc.scratch + (uint64_t(r) * uint64_t(group_floats()) + uint64_t(dc_floats())) * 4ul;
     [[unroll]] for (int k = 0; k < N; ++k) {
         float sum = 0.0f;
@@ -139,7 +158,7 @@ void main() {
     if (lane == 0) Scratch(m_at).v[N * N] = weight;
 }
 #else
-    if (!live || lane >= n) return;  // no barriers below
+    if (lane >= n) return;  // no barriers below
     const Match own_match = Matches(pc.matches).m[first + lane];
     const int64_t cell = fixed_patch_cell(pc.fused, own_match.t, own_match.y, own_match.x);
     if (cell < 0) return;
@@ -149,7 +168,12 @@ void main() {
         [[unroll]] for (int i = 0; i < N; ++i) sum = fma(s_v[gb + k * N + i], s_g[gb + i * N + lane], sum);
         acc[k] = sum;
     }
-    for (int p = 0, c = 0, offset = 0, target = 0; p < area; ++p) {
+    // The two segments apply identical M columns to disjoint patch rows.
+    const int split = (pc.block + 1) / 2;
+    const int begin = tid < N ? 0 : split;
+    const int end = tid < N ? split : pc.block;
+    for (int p = begin * pc.block, c = 0, offset = begin * pc.pitch, target = begin * pc.fused.pitch;
+         p < end * pc.block; ++p) {
         float row[N];
         float sum = 0.0f;
         [[unroll]] for (int j = 0; j < N; ++j) {
@@ -168,6 +192,6 @@ void main() {
         ++offset;
         ++target;
     }
-    fixed_add(pc.fused.den, cell, weight);
+    if (tid < N) fixed_add(pc.fused.den, cell, weight);
 }
 #endif

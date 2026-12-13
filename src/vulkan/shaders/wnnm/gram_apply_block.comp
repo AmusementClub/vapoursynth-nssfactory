@@ -19,6 +19,8 @@
 #endif
 #include "wnnm/common.glsl"
 
+// Specialize away the pixel row sums when no mean is needed.
+layout(constant_id = 0) const int UNCENTERED = 0;
 layout(local_size_x = 128) in;
 
 // wnnm/block_eigen.glsl's dc_floats and group_floats.
@@ -40,7 +42,7 @@ void main() {
     const float weight = Scratch(m_at).v[N * N];
     uint64_t col[N];
     [[unroll]] for (int j = 0; j < N; ++j) col[j] = match_base(Matches(pc.matches).m[first + (j < n ? j : 0)]);
-    const bool center = wnnm_center();
+    const bool center = UNCENTERED == 0 && wnnm_center();
     const int area = pc.block * pc.block;
     for (int p = 0, c = 0, offset = 0, target = 0; p < area; ++p) {
         float row[N];

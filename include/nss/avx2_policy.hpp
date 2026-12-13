@@ -26,9 +26,10 @@ inline unsigned avx2_policy(Avx2Algorithm algorithm, int block, int group,
             if (block == 12) result |= 4;
             if (block == 16) result |= 8;
         }
-    } else if (algorithm == Avx2Algorithm::WNNM && radius == 0) {
-        if (block == 8 && group == 32) result |= 1;
-        if (group == 16) {
+    } else if (algorithm == Avx2Algorithm::WNNM) {
+        // Predictive centers and spatial jobs left over after square runs.
+        if (block == 8 && (group == 16 || group == 32)) result |= 1;
+        if (radius == 0 && group == 16) {
             if (block == 12) result |= 4;
             if (block == 16) result |= 8;
         }

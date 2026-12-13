@@ -29,10 +29,16 @@ float copysign_one(float x) { return uintBitsToFloat(0x3f800000u | (floatBitsToU
 // g (row-major N x N at s_g[gb]) to its eigenvalues on the diagonal, v
 // (s_v[gb]) to the eigenvectors (column i for eigenvalue i), from v = I with
 // `identity`, else from the v given (MCWNNM's ADMM goes on from the last
-// step's vectors); lane: this invocation's index among the matrix's N.
+// step's vectors); lane: invocation index within the matrix
+// (N lanes normally, 32 for WNNM's N=16 full-workgroup path).
 void block_jacobi(int gb, int cb, int lane, bool identity) {
     const int k = N, hk = N / 2;
-    for (int e = lane; identity && e < k * k; e += k) s_v[gb + e] = (e / k == e % k) ? 1.0f : 0.0f;
+#ifdef WNNM_JACOBI_FULL_WARP
+    const int row_step = 4;  // 32 invocations, eight disjoint pairs
+#else
+    const int row_step = 2;
+#endif
+    for (int e = lane; identity && e < k * k; e += row_step * hk) s_v[gb + e] = (e / k == e % k) ? 1.0f : 0.0f;
     const float tolerance = 1e-7f;
     barrier();
     float trace = 0.0f;
@@ -70,8 +76,8 @@ void block_jacobi(int gb, int cb, int lane, bool identity) {
             const float c = s_cs[cb + 2 * mine], sn = s_cs[cb + 2 * mine + 1];
             int p, q;
             jacobi_schedule(round, mine, k, p, q);
-            [[unroll]] for (int i = 0; i < hk; ++i) {
-                const int row = row_first + 2 * i;
+            [[unroll]] for (int i = 0; i < k / row_step; ++i) {
+                const int row = row_first + row_step * i;
                 if (sn != 0.0f) {
                     const float vip = s_v[gb + row * k + p], viq = s_v[gb + row * k + q];
                     s_v[gb + row * k + p] = c * vip - sn * viq;

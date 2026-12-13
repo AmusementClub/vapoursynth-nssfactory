@@ -192,6 +192,12 @@ void lane_scan(uint64_t plane, int mx, int my, int lo, int hi, bool enabled, uin
     }
 }
 
+#if PAIR2 && SEEDED && !WARP_EMULATED
+layout(constant_id = 0) const uint SPLIT_SEEDS = 0u;
+#else
+const uint SPLIT_SEEDS = 0u;
+#endif
+
 #if PS2
 // The temporal layer needs only two keys. Every lane has the same candidate
 // after lane_tree, so keep the same best two on every lane instead of a
@@ -223,10 +229,17 @@ void lane_scan2(uint64_t plane, int mx, int my, int lo, int hi, bool enabled, ui
             const uint at = lane_position(x, y);
             const bool ok = col_ok && y >= 0 && y <= max_y && at != skip;
             const uint64_t key = ok ? (uint64_t(min(floatBitsToUint(sum), INF_BITS)) << 32 | uint64_t(at)) : EMPTY;
-            const bool fresh = key != best0 && key != best1;
             const bool first = key < best0;
-            const bool second = fresh && !first && key < best1;
-            best1 = first ? best0 : second ? key : best1;
+            if (SPLIT_SEEDS != 0u) {
+                // Each (x,y) in a single window occurs once. Repeated EMPTY
+                // keys leave the list unchanged, even for a clipped window.
+                const uint64_t runner = first ? best0 : key;
+                best1 = runner < best1 ? runner : best1;
+            } else {
+                const bool fresh = key != best0 && key != best1;
+                const bool second = fresh && !first && key < best1;
+                best1 = first ? best0 : second ? key : best1;
+            }
             best0 = first ? key : best0;
         }
     }
@@ -252,8 +265,21 @@ uint64_t scan2_direction(uint64_t plane, uint centers, int nc, bool enabled) {
     lane_scan2(plane, int(c0 & 0xffffu), int(c0 >> 16), pc.ps_range, pc.ps_range, 0 < nc && enabled, 0xffffffffu,
                best0, best1);
     const uint c1 = w_shfl(centers, 1);
+    uint64_t other0 = SPLIT_SEEDS != 0u ? EMPTY : best0;
+    uint64_t other1 = SPLIT_SEEDS != 0u ? EMPTY : best1;
     lane_scan2(plane, int(c1 & 0xffffu), int(c1 >> 16), pc.ps_range, pc.ps_range, 1 < nc && enabled, 0xffffffffu,
-               best0, best1);
+               other0, other1);
+    if (SPLIT_SEEDS != 0u) {
+        // The union's runner-up is the smaller local runner-up or the
+        // losing minimum, unless the two minima are the same position.
+        const uint64_t next = best1 < other1 ? best1 : other1;
+        const uint64_t loser = best0 < other0 ? other0 : best0;
+        best1 = best0 == other0 ? next : (next < loser ? next : loser);
+        best0 = best0 < other0 ? best0 : other0;
+    } else {
+        best0 = other0;
+        best1 = other1;
+    }
     return sub == 0 ? best0 : sub == 1 ? best1 : EMPTY;
 }
 

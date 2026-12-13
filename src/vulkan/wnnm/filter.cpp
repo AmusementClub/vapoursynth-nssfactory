@@ -63,8 +63,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // Tests: the emulated warp layer's kernels on a native device.
     const char* force = std::getenv("NSS_VK_FORCE_EMULATED_WARP");
     if (force && force[0] == '1') kernels->force_emulation(true);
-    config.prepare = [kernels](const GroupPlane& g, bool) { kernels->prepare(g.group); };
     const bool residual = p.residual != 0, adaptive = p.adaptive != 0;
+    config.prepare = [kernels, residual](const GroupPlane& g, bool) { kernels->prepare(g.group, residual); };
     config.launch = [kernels, residual, adaptive](const GroupLaunch& l) {
         WnnmGroupArgs args{};
         args.src = l.src;

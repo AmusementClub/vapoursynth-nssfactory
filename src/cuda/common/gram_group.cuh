@@ -432,6 +432,23 @@ __global__ void gram_apply_kernel(GramGroupArgs a, Model model) {
 }
 
 template <class Model>
+void launch_gram_blocks(const GramGroupArgs& args, const Model& model, cudaStream_t stream) {
+    if (args.batch <= 0) return;
+    const unsigned batch = static_cast<unsigned>(args.batch);
+    if (args.group <= 16) {
+        gram_block_kernel<16, Model><<<(batch + 1) / 2, 32, 0, stream>>>(args, model);
+    } else {
+        if constexpr (GramDivide<Model>::value) {
+            if (!args.scratch) throw std::logic_error("nss_cuda: groups above 16 need the eigen scratch");
+            gram_block_bounded_kernel<32, Model><<<batch, 32, 0, stream>>>(args, model);  // nss::kWnnmMaxGroup
+        } else {
+            gram_block_kernel<32, Model><<<batch, 32, 0, stream>>>(args, model);
+        }
+    }
+    NSS_CUDA_CHECK_LAUNCH();
+}
+
+template <class Model>
 void launch_gram_groups(const GramGroupArgs& args, const Model& model, cudaStream_t stream) {
     if (args.batch <= 0) return;
     const unsigned batch = static_cast<unsigned>(args.batch);
@@ -443,17 +460,10 @@ void launch_gram_groups(const GramGroupArgs& args, const Model& model, cudaStrea
         gram_solve_kernel<Model><<<(batch + kGramChunk - 1) / kGramChunk, kGramChunk, 0, stream>>>(args, model);
         NSS_CUDA_CHECK_LAUNCH();
         gram_apply_kernel<Model><<<(batch + per_block - 1) / per_block, kGramWarps * 32, 0, stream>>>(args, model);
-    } else if (args.group <= 16) {
-        gram_block_kernel<16, Model><<<(batch + 1) / 2, 32, 0, stream>>>(args, model);
+        NSS_CUDA_CHECK_LAUNCH();
     } else {
-        if constexpr (GramDivide<Model>::value) {
-            if (!args.scratch) throw std::logic_error("nss_cuda: groups above 16 need the eigen scratch");
-            gram_block_bounded_kernel<32, Model><<<batch, 32, 0, stream>>>(args, model);  // nss::kWnnmMaxGroup
-        } else {
-            gram_block_kernel<32, Model><<<batch, 32, 0, stream>>>(args, model);
-        }
+        launch_gram_blocks(args, model, stream);
     }
-    NSS_CUDA_CHECK_LAUNCH();
 }
 
 }  // namespace nss_cuda

@@ -145,20 +145,29 @@ const Pipeline& Matcher::pipeline(const MatchGeometry& g, bool predictive, int p
     const bool lane = lanes(g, ps_num);
     const bool emulate = emulated(g, ps_num);
     const bool paired = predictive && pair2 && pair2_fast(g, ps_num);
+    // Only the NVIDIA WNNM seed-7 route opts in. Keep a separate cache key:
+    // larger and smaller lists can share the same lane shader.
+    // Two local top-2 lists help on 1080p 4:2:0 chroma. The larger
+    // grids, including step 4 and 4K chroma, keep the streaming merge.
+    const bool split_seeds = split_pair_ && paired && seeded && !emulate && g.group == 8 &&
+                             g.lo() == 7 && g.hi() == 7 && 1LL * g.width * g.height <= 960 * 540;
     const std::string id =
         lane ? "match_lane_b" + std::to_string(g.block) + "_l" + std::to_string(lane_group(g, ps_num)) + "_c" +
                    std::to_string(g.channels) + (predictive ? "_p" : "_s") + (emulate ? "_e" : "_n") +
                    (predictive && ps_num == 1 ? "_ps1" : paired ? "_pair2" : predictive && ps2_fast(g, ps_num) ? "_ps2" : "") +
                    (seeded ? "_seed" : "")
              : "match_block_k" + std::to_string(block_k(g, ps_num)) + (predictive ? "_p" : "_s");
+    const std::string key = split_seeds ? id + "_split" : id;
     std::lock_guard lock(mutex_);
-    auto it = pipelines_.find(id);
+    auto it = pipelines_.find(key);
     if (it == pipelines_.end()) {
         // Native lanes: the widest selectable subgroup up to 32 (lanes divides it).
         const DeviceCaps& caps = device_->caps();
         const std::uint32_t width = !lane || emulate ? 0 : std::clamp<std::uint32_t>(32, caps.min_subgroup_size,
                                                                                     caps.max_subgroup_size);
-        it = pipelines_.emplace(id, Pipeline(device_, {id, sizeof(Push), width, {}})).first;
+        PipelineDesc desc{id, sizeof(Push), width, {}};
+        if (split_seeds) desc.constants = {1u};
+        it = pipelines_.emplace(key, Pipeline(device_, desc)).first;
     }
     return it->second;
 }
@@ -186,7 +195,8 @@ bool Matcher::window(const MatchGeometry& g) const {
 bool Matcher::window_seeds(const MatchGeometry& g, int ps_num) const {
     const WindowMode m = window_mode(g);
     return m == WindowMode::tree && window(g) && lanes(g, ps_num) &&
-           g.lo() + g.hi() + 1 >= window_min_side(m, g.block) + kWindowSeedMargin;
+           ((wnnm_seed7_ && g.block == 8 && g.group == 8 && ps_num <= 2 && g.lo() == 7 && g.hi() == 7) ||
+            g.lo() + g.hi() + 1 >= window_min_side(m, g.block) + kWindowSeedMargin);
 }
 
 const Pipeline& Matcher::window_pipeline(const MatchGeometry& g, bool temporal) {
