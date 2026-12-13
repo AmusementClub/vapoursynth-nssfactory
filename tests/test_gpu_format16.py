@@ -286,6 +286,11 @@ def main():
         # full-resolution plane. Exercise the unguided WNNM device ring.
         run_case(core, ns, args.gpu, "WNNM", YUV420, kind, (0, 1, 0), mode="rolling",
                  guided=False, sigma=[0, 7, 9], rolling_chunk=2)
+        if args.ns == "nss_cuda" and not args.gpu:
+            # Read the short final chunk first, then a miss and a hit in the
+            # first chunk. Check all three packed slices against the F32 path.
+            run_case(core, ns, False, "BM3D", YUV420, kind, (0, 1, 0), mode="rolling",
+                     guided=False, sigma=[3, 5, 7], rolling_chunk=2, num_streams=2)
         check_packed_paths(core, ns, names, kind, args.gpu)
     run_case(core, ns, args.gpu, "PNLM", YUV444, vs.INTEGER, 0)
     run_case(core, ns, args.gpu, "PNLM", GRAY, vs.INTEGER, 0)
