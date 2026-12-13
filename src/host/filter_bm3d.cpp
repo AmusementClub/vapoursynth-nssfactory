@@ -97,6 +97,9 @@ void process_planes_batched(const float* const* match, const int* match_strides,
     cfg.valid_t_end = radius + std::min(radius + 1, frame_count - center);
     cfg.ps_num = ps_num;
     cfg.ps_range = ps_range;
+#if NSS_BM_EXPERIMENT != 0
+    cfg.use_seed_rows = radius > 0;
+#endif
 
 #if NSS_BM_RASTER
     const nss::GroupKey key{block*block,group,1,nss::GroupAlgorithm::BM3D,!wiener,false};

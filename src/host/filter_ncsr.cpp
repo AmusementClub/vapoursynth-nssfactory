@@ -143,6 +143,9 @@ const VSFrame* VS_CC ncsrGetFrame(int n, int activationReason, void* instanceDat
         cfg.valid_t_end = d->radius + std::min(d->radius + 1, d->vi.numFrames - n);
         cfg.ps_num = d->ps_num;
         cfg.ps_range = d->ps_range;
+#if NSS_BM_EXPERIMENT != 0
+        cfg.use_seed_rows = d->radius > 0;
+#endif
 
         nss::ResourceVector<const float*> est_refs(static_cast<std::size_t>(ntemp));
         int est_strides[nss::kBmMaxRadius * 2 + 1];

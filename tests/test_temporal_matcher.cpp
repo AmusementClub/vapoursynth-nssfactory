@@ -72,26 +72,26 @@ int production_control(const std::vector<const float*>& refs, const std::vector<
 }
 #endif
 #ifndef NSS_TEMPORAL_TEST_MASK
-// Exercise the production WNNM row scan against the single-candidate path.
+// Exercise the shared BM3D, WNNM and NCSR row scan against the single-candidate path.
 // Include short groups, edge clipping, merged spans wider than 129, ties,
 // distinct slot strides and layers in which every candidate is nonfinite.
-static void check_wnnm_match_paths() {
+static void check_seed_row_paths() {
     std::mt19937 rng(6139);
-    constexpr int nt = 5, t0 = 2;
+    constexpr int nt = 7, t0 = 3;
     for (int trial = 0; trial < 1024; ++trial) {
         const bool wide = trial % 31 == 0;
         const int w = wide ? 272 : 8 + rng() % 28;
         const int h = 8 + rng() % 16;
         nss::SearchConfig cfg;
         cfg.block = 8;
-        cfg.group = std::array<int, 6>{2, 7, 8, 15, 16, 32}[trial % 6];
-        cfg.radius = 2;
-        cfg.ps_num = 1 + (trial / 6) % 2;
+        cfg.group = std::array<int, 7>{2, 7, 8, 15, 16, 32, 64}[trial % 7];
+        cfg.radius = 1 + (trial / 14) % 3;
+        cfg.ps_num = 1 + (trial / 7) % 2;
         if (trial % 17 == 0 && cfg.group > 2) cfg.ps_num = 3;
         if (wide) cfg.bm_range = 64;
         cfg.ps_range = wide ? 64 : trial % 9;
-        cfg.valid_t_begin = trial % 3;
-        cfg.valid_t_end = nt - (trial / 3) % 3;
+        cfg.valid_t_begin = t0 - cfg.radius + trial % (cfg.radius + 1);
+        cfg.valid_t_end = t0 + 1 + (trial / 3) % (cfg.radius + 1);
         std::array<std::vector<float>, nt> data;
         std::array<const float*, nt> refs;
         std::array<int, nt> strides;
@@ -100,7 +100,7 @@ static void check_wnnm_match_paths() {
             data[t].resize(strides[t] * h);
             for (float& f : data[t]) {
                 f = trial % 5 == 0 ? 0.f : static_cast<float>(rng() % 1024) / 1023.f;
-                if (trial % 7 == 0 && t == 3) f = std::numeric_limits<float>::quiet_NaN();
+                if (trial % 11 == 0 && t == t0 + 1) f = std::numeric_limits<float>::quiet_NaN();
             }
             refs[t] = data[t].data();
         }
@@ -115,13 +115,13 @@ static void check_wnnm_match_paths() {
             return nss::detail::avx2_policy(nss::detail::Avx2Algorithm::WNNM, cfg.block, cfg.group, radius);
         };
         const auto compare = [&](int count) {
-            if (count != n || n < 1) throw std::runtime_error("WNNM match count mismatch");
+            if (count != n || n < 1) throw std::runtime_error("predictive match count mismatch");
             for (int i = 0; i < n; ++i) {
                 const auto& a = expected[i];
                 const auto& b = got[i];
                 if (a.x != b.x || a.y != b.y || a.t != b.t || a.ordinal != b.ordinal ||
                     std::bit_cast<std::uint32_t>(a.dist) != std::bit_cast<std::uint32_t>(b.dist))
-                    throw std::runtime_error("WNNM match mismatch");
+                    throw std::runtime_error("predictive match mismatch");
             }
         };
         compare(run(got, policy(cfg.radius)));
@@ -138,7 +138,7 @@ static void check_wnnm_match_paths() {
 
 int main(){std::mt19937 rng(3917);long candidates=0,visits=0;
 #ifndef NSS_TEMPORAL_TEST_MASK
- check_wnnm_match_paths();
+ check_seed_row_paths();
 #endif
  for(int test=0;test<1500;++test){
   int nc=test%3+1,b=std::array<int,6>{1,2,4,8,12,16}[rng()%6],w=b+int(rng()%12),h=b+int(rng()%9),r=rng()%4,nt=2*r+1,t0=r;
