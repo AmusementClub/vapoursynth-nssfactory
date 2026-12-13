@@ -112,7 +112,8 @@ jobs:
   windows:
     # The CPU release toolchain: GNU-driver clang++ targeting the MSVC ABI.
     name: windows-vk-clang
-    runs-on: windows-latest
+    # VS 2026 headers require Clang 22. The runner supplies Clang 20.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
