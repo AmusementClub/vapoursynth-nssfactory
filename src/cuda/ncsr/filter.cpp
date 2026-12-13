@@ -25,7 +25,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     config.model = nss::Model::NCSR;
     config.node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     config.vi = *vsapi->getVideoInfo(config.node);
-    const nss::NcsrParams p = nss::frontend::parse_ncsr(vsapi, in, config.vi, "nss_cuda");
+    const auto working = nss::frontend::working_info(config.vi, core, vsapi);
+    const nss::NcsrParams p = nss::frontend::parse_ncsr(vsapi, in, working, "nss_cuda");
     int err = 0;
     config.guide = nss::get_node(vsapi, in, "rclip", 0, &err);
     if (err) {

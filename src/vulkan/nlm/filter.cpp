@@ -27,6 +27,7 @@
 #include "vulkan/runtime/context.hpp"
 #include "vulkan/runtime/frame_memory.hpp"
 #include "vulkan/runtime/gpu_frames.hpp"
+#include "vulkan/runtime/host16.hpp"
 #include "vulkan/runtime/memory.hpp"
 #include "vulkan/runtime/pipeline.hpp"
 #include "vulkan/runtime/slot.hpp"
@@ -122,6 +123,7 @@ struct FinishPush {
 
 struct TileSlot {
     Slot slot;
+    DownloadPlane packed_out;
     DownloadPlane out;  // nc planes stacked
     TileSlot(const std::shared_ptr<Device>& device, std::size_t row_bytes, int rows,
              const std::shared_ptr<nss::ResourceBudget>& budget, bool gpu)
@@ -224,8 +226,9 @@ private:
 // the row sums of the two pairs, the sums and the output.
 struct PlaneSlot {
     Slot slot;
-    PlaneStore frames;
+    PlaneStore frames, packed_frames;
     Buffer hsum_bwd, hsum_fwd, sums;
+    DownloadPlane packed_out;
     DownloadPlane out;
     void settle() noexcept { slot.settle(); }
     PlaneSlot(const std::shared_ptr<Device>& device, std::size_t frame_bytes, int region_count,
@@ -253,6 +256,7 @@ struct NlmData : nss::NlmParams {
     Pipeline tile;
     std::unique_ptr<SlotPool<TileSlot>> tile_pool;
     WindowCache window;
+    PlaneStore packed_window;
     WeightCache weights;
     // Plane path.
     Pipeline hsum, accumulate, reset, finish;
@@ -264,7 +268,7 @@ struct NlmData : nss::NlmParams {
     std::unique_ptr<SlotPool<OutputPermit>> outputs;
     TimingStats timing;
     // GPU frames (VapourSynth's device), else null.
-    std::unique_ptr<GpuFrames> gpu;
+    std::unique_ptr<GpuFrames> gpu, host16;
     // Last: destroyed first, so that its imports go before the device can.
     std::unique_ptr<FrameMemory> frame_memory;
 };
@@ -300,13 +304,18 @@ struct PlaneUpload {
 // `region` of `store`: the host writes the planes that are not imported, and
 // `uploads` gets the copies the upload stage makes. The frames are held until
 // the slot's wait.
-void write_frame(const NlmData& d, PlaneStore& store, int region, const Frames& srcf, const Frames& reff, int t,
+void write_frame(const NlmData& d, PlaneStore& store, PlaneStore& packed, int region, const Frames& srcf, const Frames& reff, int t,
                  const VSAPI* vsapi, std::vector<PlaneUpload>& uploads) {
     const std::size_t row_bytes = static_cast<std::size_t>(d.width) * sizeof(float);
     const auto write = [&](const VSFrame* frame, int plane, int index) {
         const std::size_t offset = d.plane_bytes * static_cast<std::size_t>(index);
         if (d.gpu) {
             uploads.push_back({region, offset, {}, frame, plane, true});
+            return;
+        }
+        if (d.host16) {
+            const auto host = stage_host16(packed, *d.frame_memory, frame, plane, region, offset, d.width, d.height, vsapi);
+            uploads.push_back({region, offset, host, frame, plane, false});
             return;
         }
         const std::uint8_t* data = vsapi->getReadPtr(frame, plane);
@@ -325,13 +334,16 @@ void write_frame(const NlmData& d, PlaneStore& store, int region, const Frames& 
 }
 
 // The copies of the upload stage; the slot keeps the imported frames until they are done.
-void record_uploads(const NlmData& d, const PlaneStore& store, const std::vector<PlaneUpload>& uploads, Slot& slot,
+void record_uploads(const NlmData& d, const PlaneStore& store, const PlaneStore& packed, const std::vector<PlaneUpload>& uploads, Slot& slot,
                     const VSAPI* vsapi, FrameTimer& timer) {
     timer.upload_begin();
     VkCommandBuffer commands = slot.commands(Slot::Upload);
     const std::size_t row_bytes = static_cast<std::size_t>(d.width) * sizeof(float);
     for (const PlaneUpload& u : uploads) {
-        if (u.gpu) {
+        if (d.host16) {
+            record_host16(*d.host16, packed, store, u.source, u.frame, u.plane, u.region, u.offset,
+                          d.width, d.height, slot, vsapi);
+        } else if (u.gpu) {
             const VkDeviceSize at = store.region_bytes() * static_cast<std::size_t>(u.region) + u.offset;
             d.gpu->read(slot, Slot::Upload, u.frame, u.plane, store.buffer(), store.address(), at, row_bytes, d.height);
         } else if (u.source) {
@@ -347,7 +359,7 @@ void record_uploads(const NlmData& d, const PlaneStore& store, const std::vector
 // through the readback buffer). Takes the write pointers.
 using DirectOut = std::array<HostPlane, 3>;
 DirectOut direct_out(const NlmData& d, VSFrame* dst, const VSAPI* vsapi) {
-    const std::size_t row_bytes = static_cast<std::size_t>(d.width) * sizeof(float);
+    const std::size_t row_bytes = d.host16 ? host16_pitch(d.width) : static_cast<std::size_t>(d.width) * sizeof(float);
     DirectOut direct{};
     if (d.gpu) return direct;  // record_result writes GPU frames
     for (int c = 0; c < d.nc; ++c) {
@@ -359,7 +371,7 @@ DirectOut direct_out(const NlmData& d, VSFrame* dst, const VSAPI* vsapi) {
 }
 
 // The download stage's copies; the slot keeps the output frame until they are done when they write it.
-void record_result(const NlmData& d, const DownloadPlane& out, const DirectOut& direct, VSFrame* dst, Slot& slot,
+void record_result(const NlmData& d, const DownloadPlane& out, const DownloadPlane& packed, const DirectOut& direct, VSFrame* dst, Slot& slot,
                    const VSAPI* vsapi) {
     if (d.gpu) {
         const std::size_t row_bytes = static_cast<std::size_t>(d.width) * sizeof(float);
@@ -370,12 +382,21 @@ void record_result(const NlmData& d, const DownloadPlane& out, const DirectOut& 
         }
         return;
     }
+    if (d.host16) {
+        compute_barrier(slot.device(), slot.commands(Slot::Compute));
+        for (int c = 0; c < d.nc; ++c)
+            d.host16->record16(slot.commands(Slot::Compute), dst, d.first_plane + c, true,
+                              out.address() + out.pitch() * c * d.height, out.pitch(),
+                              packed.address() + packed.pitch() * c * d.height, packed.pitch(),
+                              static_cast<std::size_t>(d.width) * sizeof(float), d.height);
+    }
+    const auto& target = d.host16 ? packed : out;
     VkCommandBuffer commands = slot.commands(Slot::Download);
     if (std::any_of(direct.begin(), direct.end(), [](const HostPlane& p) { return static_cast<bool>(p); })) {
         slot.retain(dst, vsapi);
     }
-    for (int c = 0; c < d.nc; ++c) out.record_download(commands, c * d.height, d.height, direct[c].buffer, direct[c].offset);
-    out.record_host_barrier(commands);
+    for (int c = 0; c < d.nc; ++c) target.record_download(commands, c * d.height, d.height, direct[c].buffer, direct[c].offset);
+    target.record_host_barrier(commands);
 }
 
 // After the submission: a GPU frame's planes have the slot as their producer.
@@ -385,13 +406,13 @@ void publish_result(const NlmData& d, const Slot& slot, const VSFrame* dst) {
 }
 
 // After the slot's wait: the planes the copies did not write.
-void read_result(const NlmData& d, const DownloadPlane& out, const DirectOut& direct, VSFrame* dst, const VSAPI* vsapi) {
+void read_result(const NlmData& d, const DownloadPlane& out, const DownloadPlane& packed, const DirectOut& direct, VSFrame* dst, const VSAPI* vsapi) {
     if (d.gpu) return;
-    const std::size_t row_bytes = static_cast<std::size_t>(d.width) * sizeof(float);
+    const std::size_t row_bytes = static_cast<std::size_t>(d.width) * (d.host16 ? 2 : sizeof(float));
     for (int c = 0; c < d.nc; ++c) {
         if (direct[c]) continue;
         const int plane = d.first_plane + c;
-        out.read(vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), row_bytes, c * d.height, d.height);
+        (d.host16 ? packed : out).read(vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), row_bytes, c * d.height, d.height);
     }
 }
 
@@ -425,8 +446,8 @@ void plane_frame(NlmData& d, const Frames& srcf, const Frames& reff, const MakeO
     const VkDeviceAddress frames = p.frames.address();
     auto upload = [&](int region, int t) {
         std::vector<PlaneUpload> uploads;
-        write_frame(d, p.frames, region, srcf, reff, t, vsapi, uploads);
-        if (!uploads.empty()) record_uploads(d, p.frames, uploads, slot, vsapi, timer);
+        write_frame(d, p.frames, p.packed_frames, region, srcf, reff, t, vsapi, uploads);
+        if (!uploads.empty()) record_uploads(d, p.frames, p.packed_frames, uploads, slot, vsapi, timer);
     };
     upload(0, d.d);
     timer.compute_begin();
@@ -469,7 +490,7 @@ void plane_frame(NlmData& d, const Frames& srcf, const Frames& reff, const MakeO
             timer.aggregate_end();
             timer.next_stage();
             timer.download_begin();
-            record_result(d, p.out, direct, dst, slot, vsapi);
+            record_result(d, p.out, p.packed_out, direct, dst, slot, vsapi);
             timer.download_end();
         }
         timer.upload_end();
@@ -477,7 +498,7 @@ void plane_frame(NlmData& d, const Frames& srcf, const Frames& reff, const MakeO
         if (i == 0) publish_result(d, slot, dst);
         timer.wait();
     }
-    read_result(d, p.out, direct, dst, vsapi);
+    read_result(d, p.out, p.packed_out, direct, dst, vsapi);
     d.timing.add(timer.values());
 }
 
@@ -496,7 +517,7 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
     for (WindowFrame* f : window.uploads()) {
         int t = 0;
         while (&window.slot(t) != f) ++t;
-        write_frame(d, store, f->region, srcf, reff, t, vsapi, uploads);
+        write_frame(d, store, d.packed_window, f->region, srcf, reff, t, vsapi, uploads);
     }
     // With BAR memory the frames the host wrote are on the device: the
     // requests that share them need not wait for this one's slot and
@@ -513,7 +534,7 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
     FrameTimer timer(slot);
     if (staged) {
         for (const auto& [semaphore, value] : window.previous_uses()) slot.wait_for(Slot::Upload, semaphore, value);
-        record_uploads(d, store, uploads, slot, vsapi, timer);
+        record_uploads(d, store, d.packed_window, uploads, slot, vsapi, timer);
     }
     // Frames other requests upload: wait for their upload stages on the device.
     for (WindowFrame* f : window.pinned()) {
@@ -546,19 +567,19 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
     // The fused tile has no separate match or aggregate stage.
     timer.filter_end();
     timer.download_begin();
-    record_result(d, lease->out, direct, dst, slot, vsapi);
+    record_result(d, lease->out, lease->packed_out, direct, dst, slot, vsapi);
     timer.download_end();
     timer.upload_end();
     slot.submit();
     publish_result(d, slot, dst);
     weights.submitted(n, slot);
     if (staged) {
-        const auto uploaded = slot.done(Slot::Upload);
+        const auto uploaded = slot.done(d.host16 ? Slot::Compute : Slot::Upload);
         window.mark_queued(uploaded.first, uploaded.second);
     }
     window.read_by(slot.done(Slot::Compute));
     timer.wait();
-    read_result(d, lease->out, direct, dst, vsapi);
+    read_result(d, lease->out, lease->packed_out, direct, dst, vsapi);
     d.timing.add(timer.values());
 }
 
@@ -636,7 +657,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     auto d = std::make_unique<NlmData>();
     d->node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     d->vi = *vsapi->getVideoInfo(d->node);
-    static_cast<nss::NlmParams&>(*d) = nss::frontend::parse_nlm(vsapi, in, d->vi, "nss_vk");
+    const auto working = nss::frontend::working_info(d->vi, core, vsapi);
+    static_cast<nss::NlmParams&>(*d) = nss::frontend::parse_nlm(vsapi, in, working, "nss_vk");
     int err = 0;
     d->rclip = nss::get_node(vsapi, in, "rclip", 0, &err);
     if (err) {
@@ -650,13 +672,14 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     d->device = gpu_api ? acquire_core_device(d->backend, "NLM", core, vsapi, gpu_api)
                         : acquire_device(d->backend.device_id, "NLM", core, vsapi);
     d->budget = nss::current_budget();
-    if (gpu_api) d->gpu = std::make_unique<GpuFrames>(d->device, vsapi);
-    d->frame_memory = std::make_unique<FrameMemory>(d->device, core, vsapi);
+    if (gpu_api) d->gpu = std::make_unique<GpuFrames>(d->device, vsapi, d->vi.format.bitsPerSample == 16);
+    else d->frame_memory = std::make_unique<FrameMemory>(d->device, core, vsapi);
 
     const bool uv = d->channels == nss::ChannelMode::UV;
     d->width = uv ? d->vi.width >> d->vi.format.subSamplingW : d->vi.width;
     d->height = uv ? d->vi.height >> d->vi.format.subSamplingH : d->vi.height;
     d->nc = d->channels == nss::ChannelMode::Y ? 1 : uv ? 2 : 3;
+    if (!d->gpu && d->vi.format.bitsPerSample == 16) d->host16 = std::make_unique<GpuFrames>(d->device, vsapi, true);
     d->first_plane = uv ? 1 : 0;
     d->distance = d->channels == nss::ChannelMode::Y     ? Distance::Luma
                   : uv                                   ? Distance::Chroma
@@ -673,7 +696,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     const std::size_t limit = d->budget ? d->budget->snapshot().limit : SIZE_MAX;
     std::size_t output_bytes = 0;
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
-        const std::size_t row = (static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float) + 63) & ~std::size_t{63};
+        // FrameScope accounts for every output plane, including shared ones.
+        const std::size_t bytes = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * d->vi.format.bytesPerSample;
+        const std::size_t row = (bytes + 63) & ~std::size_t{63};
         output_bytes += row * static_cast<std::size_t>(nss::plane_height(d->vi, plane));
     }
     // Tile path: the cache holds a window at least; by default every frame in
@@ -694,8 +719,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     std::size_t extra_outputs = kExtraOutputs;
     if (weight_sets * span * span * d->plane_bytes > d->device->caps().device_local_bytes / 4) weight_sets = 0;
     auto tile_bytes = [&] {
-        return frame_bytes * cached * (staged ? 2 : 1) +
-               d->plane_bytes * slots * (d->gpu ? 1 : 2) * static_cast<std::size_t>(d->nc) +
+        return frame_bytes * cached * (d->host16 ? 3 : staged ? 2 : 1) +
+               d->plane_bytes * slots * (d->host16 ? 4 : d->gpu ? 1 : 2) * static_cast<std::size_t>(d->nc) +
                (slots + extra_outputs) * output_bytes +
                d->plane_bytes * weight_sets * span * span;
     };
@@ -718,13 +743,12 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         d->tiles = tile_bytes() <= limit;
     }
     if (!d->tiles) {
-        // Per slot: three frames (with staging), row sums, sums, output (with
-        // readback) and an output frame; kExtraOutputs output frames besides
-        // where they fit.
+        // Resident frames need neither upload staging nor a readback mirror.
+        // The working output is F32 even when the VS frame is packed.
         const int regions = d->d > 0 ? 3 : 1;
         extra_outputs = kExtraOutputs;  // whatever the tile path's plan gave up
-        const std::size_t need = frame_bytes * regions * (staged ? 2 : 1) +
-                                 d->plane_bytes * (2 + (2 + d->nc) + 2 * d->nc) + output_bytes;
+        const std::size_t need = frame_bytes * regions * (d->host16 ? 3 : staged ? 2 : 1) +
+                                 d->plane_bytes * (2 + (2 + d->nc) + (d->host16 ? 4 : d->gpu ? 1 : 2) * d->nc) + output_bytes;
         if (!d->backend.streams_explicit) {
             d->backend.num_streams = static_cast<int>(std::clamp<std::size_t>(limit / need, 1, kDefaultStreams));
         }
@@ -752,7 +776,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         spec.push_back(static_cast<std::uint32_t>(windows ? shared_all : shared_maps));
         d->tile = Pipeline(d->device, {id, sizeof(TilePush), 0, spec});
         d->window.store = PlaneStore(d->device, frame_bytes, static_cast<int>(cached), d->budget,
-                                     d->gpu ? UploadPlane::Mode::device : UploadPlane::Mode::automatic);
+                                     (d->gpu || d->host16) ? UploadPlane::Mode::device : UploadPlane::Mode::automatic);
+        if (d->host16) d->packed_window = PlaneStore(d->device, frame_bytes, static_cast<int>(cached), d->budget,
+                                                       UploadPlane::Mode::staging);
         for (std::size_t i = 0; i < cached; ++i) {
             auto frame = std::make_unique<WindowFrame>();
             frame->region = static_cast<int>(i);
@@ -761,8 +787,10 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         std::vector<std::unique_ptr<TileSlot>> leases;
         for (std::size_t i = 0; i < slots; ++i) {
             leases.push_back(
-                std::make_unique<TileSlot>(d->device, row_bytes, d->height * d->nc, d->budget, d->gpu != nullptr));
+                std::make_unique<TileSlot>(d->device, row_bytes, d->height * d->nc, d->budget, d->gpu != nullptr || d->host16 != nullptr));
         }
+        if (d->host16) for (auto& lease : leases)
+            lease->packed_out = DownloadPlane(d->device, host16_pitch(d->width), d->height * d->nc, d->budget);
         d->tile_pool = std::make_unique<SlotPool<TileSlot>>(std::move(leases));
         d->outputs = output_permits(slots + extra_outputs);
         // The maps only save work: a device without room for them runs without.
@@ -783,7 +811,11 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         std::vector<std::unique_ptr<PlaneSlot>> leases;
         for (int i = 0; i < d->backend.num_streams; ++i) {
             leases.push_back(std::make_unique<PlaneSlot>(d->device, frame_bytes, d->d > 0 ? 3 : 1, d->plane_bytes,
-                                                         d->nc, d->height, d->budget, d->gpu != nullptr));
+                                                         d->nc, d->height, d->budget, d->gpu != nullptr || d->host16 != nullptr));
+        }
+        if (d->host16) for (auto& lease : leases) {
+            lease->packed_frames = PlaneStore(d->device, frame_bytes, d->d > 0 ? 3 : 1, d->budget, UploadPlane::Mode::staging);
+            lease->packed_out = DownloadPlane(d->device, host16_pitch(d->width), d->height * d->nc, d->budget);
         }
         d->pool = std::make_unique<SlotPool<PlaneSlot>>(std::move(leases));
         d->outputs = output_permits(static_cast<std::size_t>(d->backend.num_streams) + extra_outputs);

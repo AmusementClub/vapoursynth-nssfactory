@@ -45,8 +45,9 @@ __device__ __forceinline__ void jacobi_schedule(int round, int pair, int K, int&
 // round and takes every second row, so the walk is unrolled with the size a
 // constant and the pair's rotation read once a round: 1.17-1.30x over the
 // run-time-sized loop at 16 and 32 with the same bits.
-template <class Real, int KN>
+template <class Real, int KN, bool SingleWarp = false>
 __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identity, int lane) {
+    static_assert(!SingleWarp || KN == 16, "one warp holds two 16-column matrices");
     static_assert(KN >= 2 && KN % 2 == 0, "an even matrix size");
     constexpr int k = KN, half = KN / 2;
     for (int e = lane; identity && e < k * k; e += k) v[e] = (e / k == e % k) ? Real(1) : Real(0);
@@ -57,9 +58,13 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
     const Real floor = tolerance * trace / k;
     const int row_first = lane / half, mine = lane % half;
     for (int sweep = 0; sweep < 30; ++sweep) {
-        if (lane == 0) *flag = 0;  // the same value from every matrix's lane 0
-        __syncthreads();
+        bool sweep_rotated = false;
+        if constexpr (!SingleWarp) {
+            if (lane == 0) *flag = 0;
+            __syncthreads();
+        }
         for (int round = 0; round < k - 1; ++round) {
+            bool pair_rotated = false;
             if (lane < half) {
                 int p, q;
                 jacobi_schedule(round, lane, k, p, q);
@@ -70,17 +75,25 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
                     const Real t = copysign(Real(1), theta) / (fabs(theta) + sqrt(theta * theta + Real(1)));
                     c = Real(1) / sqrt(t * t + Real(1));
                     sn = t * c;
-                    *flag = round + 1;
+                    if constexpr (SingleWarp) pair_rotated = true;
+                    else *flag = round + 1;
                 }
                 cs[2 * lane] = c;
                 cs[2 * lane + 1] = sn;
             }
-            __syncthreads();
-            // No pair of this round rotates (late sweeps): nothing to apply. The
-            // barrier stays: the next round writes what this test reads.
-            if (*flag != round + 1) {
+            if constexpr (SingleWarp) {
+                // Every thread participates, including both halves of
+                // the last warp when only one matrix in it is live.
+                __syncwarp();
+                const bool any = __any_sync(0xffffffffu, pair_rotated);
+                sweep_rotated |= any;
+                if (!any) continue;
+            } else {
                 __syncthreads();
-                continue;
+                if (*flag != round + 1) {
+                    __syncthreads();
+                    continue;
+                }
             }
             const Real c = cs[2 * mine], sn = cs[2 * mine + 1];
             int p, q;
@@ -118,12 +131,16 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
                     }
                 }
             }
-            __syncthreads();
+            if constexpr (SingleWarp) __syncwarp();
+            else __syncthreads();
         }
-        // Every thread takes the sweep's verdict before thread 0 may reset it.
-        const int rotated = *flag;
-        __syncthreads();
-        if (!rotated) break;
+        if constexpr (SingleWarp) {
+            if (!sweep_rotated) break;
+        } else {
+            const int rotated = *flag;
+            __syncthreads();
+            if (!rotated) break;
+        }
     }
 }
 

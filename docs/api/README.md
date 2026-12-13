@@ -91,7 +91,7 @@ fat = core.nss_vk.WNNM(src, sigma=5, radius=1, temporal_mode="legacy")
 finished = core.nss.VAggregate(fat, src, radius=1)
 ```
 
-A 16-bit input is converted once on entry to a filter. Its numerical
+A filter unpacks 16-bit samples before processing. Its numerical
 pipeline keeps the existing F32 working format through matching, estimation
 and aggregation. The final frame uses the original sample type. Skipped
 planes come from the original clip (the guide for DA3D). For multiple
@@ -112,10 +112,22 @@ The per-frame `_Range` property takes precedence (1 full, 0 limited).
 The older `_ColorRange` has the opposite polarity. Untagged YUV defaults
 to limited range and untagged Gray or RGB defaults to full range.
 
-Host input uses host conversion. GPU-resident input uses device conversion
-on supported cores. The conversion nodes allocate VapourSynth frames, so
-the frame cache may hold both 16-bit and F32 frames. The denoiser's
-`memory_limit_mb` and resource properties describe the inner F32 filter.
+With GPU-resident clips, each CUDA and Vulkan denoiser reads 16-bit
+samples directly into its F32 working buffers and packs the finished output
+on the device. A skipped plane can still participate in joint matching.
+Its output retains the original samples. Rolling filters keep F32 sums and
+weights until normalization.
+
+For spatial and rolling output from host frames, both GPU backends transfer
+U16 and F16 samples in their original storage format. Conversion happens on
+the device. Host input still produces host output. On vapoursynth-classic,
+eligible planes can use direct DMA via VSFrameMemory. Other planes use
+staging. No frame allocator or explicit upload node is required.
+
+Legacy temporal output keeps the F32 intermediate for VAggregate. This
+path and the CUDA R80 GPU download fallback use conversion nodes. The
+denoiser's `memory_limit_mb` and resource properties describe its working
+buffers. Packed transfers can change staging and device memory usage.
 A half-sized input does not halve the solver workspace.
 
 ## Temporal output

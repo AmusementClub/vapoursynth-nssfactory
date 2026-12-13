@@ -46,14 +46,15 @@ def source(core, layout, kind, range_prop, seed, reference):
     def fill(n, f):
         out = f.copy()
         out.props["_Format16Frame"] = n + seed
-        if range_prop is not None:
-            out.props["_Range"] = range_prop
+        frame_range = range_prop[n] if isinstance(range_prop, tuple) else range_prop
+        if frame_range is not None:
+            out.props["_Range"] = frame_range
         elif "_Range" in out.props:
             del out.props["_Range"]
         for p in range(fmt.num_planes):
             dst = np.asarray(out[p])
             rng = np.random.default_rng(seed + 3 * n + p)
-            off, scale = levels(family, p, range_prop)
+            off, scale = levels(family, p, frame_range)
             centre = 0 if family == vs.YUV and p else 0.5
             samples = rng.normal(centre, 0.04, dst.shape)
             if kind == vs.INTEGER:
@@ -69,25 +70,41 @@ def source(core, layout, kind, range_prop, seed, reference):
     return blank.std.ModifyFrame(blank, fill)
 
 
-def run_case(core, ns, gpu, name, layout, kind, range_prop=None, mode="spatial", basic=False):
+def run_case(core, ns, gpu, name, layout, kind, range_prop=None, mode="spatial", *,
+             guided=True, guide_range=None, **overrides):
     family, sw, sh, w, h = layout
     fat = mode == "legacy"
     options = OPTIONS.get(name, {}).copy()
-    if name == "NLM":
-        bypass = {0}
-    else:
+    if name != "NLM":
         options["sigma"] = [7] if family == vs.GRAY else [7, 0, 5]
-        bypass = set() if family == vs.GRAY else {1}
     if mode != "spatial":
         options.update(radius=1, temporal_mode=mode)
+    options.update(overrides)
+    if name == "NLM":
+        bypass = {"Y": {1, 2}, "UV": {0}, "YUV": set(), "RGB": set(),
+                  "AUTO": set() if family == vs.RGB else {1, 2}}[options["channels"]]
+    else:
+        bypass = {p for p, sigma in enumerate(options["sigma"]) if sigma == 0}
+    guide_key = None
+    if name == "DA3D" or (guided and name == "BM3D" and not options.get("final")):
+        guide_key = "ref"
+    elif guided and name in GUIDED:
+        guide_key = "rclip"
+    if guide_range is None:
+        guide_range = range_prop
 
     def run(reference):
         src = source(core, layout, kind, range_prop, 103, reference)
         kw = options.copy()
-        if name in GUIDED or name == "DA3D" or (name == "BM3D" and not basic):
-            guide = source(core, layout, kind, range_prop, 907, reference)
-            kw["rclip" if name in GUIDED else "ref"] = guide.std.GPUUpload() if gpu else guide
-        out = getattr(ns, name)(src.std.GPUUpload() if gpu else src, **kw)
+        if guide_key:
+            guide = source(core, layout, kind, guide_range, 907, reference)
+            kw[guide_key] = guide.std.GPUUpload() if gpu else guide
+        clip = src.std.GPUUpload() if gpu else src
+        if gpu:
+            assert clip.gpu_resident and clip.format.id == src.format.id
+            if guide_key:
+                assert kw[guide_key].gpu_resident and kw[guide_key].format.id == src.format.id
+        out = getattr(ns, name)(clip, **kw)
         expected = core.query_video_format(family, vs.FLOAT, 32, sw, sh) if fat else src.format
         assert out.format.id == expected.id, (out.format.name, expected.name)
         assert (out.width, out.height, out.num_frames) == (w, h * (6 if fat else 1), 3)
@@ -95,19 +112,25 @@ def run_case(core, ns, gpu, name, layout, kind, range_prop=None, mode="spatial",
         return (guide if name == "DA3D" else src), out.std.GPUDownload() if gpu else out
 
     label = f"{name} {layout} {'U16' if kind == vs.INTEGER else 'F16'} range={range_prop} {mode}"
+    label += f" guide={guide_range if guide_key else 'off'} {options}"
     print(label, flush=True)
     src, actual = run(False)
     _, reference = run(True)
-    for n in ((2, 0, 1) if mode == "rolling" else (1,)):
+    # Start with the incomplete last chunk, then consume both frames of the first.
+    edges = mode == "rolling" or options.get("d", 0) or name == "BM4D"
+    for n in ((2, 0, 1) if edges else (1,)):
         original, got, want = src.get_frame(n), actual.get_frame(n), reference.get_frame(n)
         assert got.props["_Format16Frame"] == n + 103, label
-        if range_prop is not None:
-            assert got.props["_Range"] == range_prop, label
+        frame_range = range_prop[n] if isinstance(range_prop, tuple) else range_prop
+        if frame_range is not None:
+            assert got.props["_Range"] == frame_range, label
         if fat:
             for key in ("_NSSFatLayout", "_NSSFatVersion", "_NSSFatRadius", "_NSSFatCenter",
                         "_NSSModel", "_NSSModelVersion", "_NSSNoiseProfile"):
                 assert got.props[key] == want.props[key], (label, key)
             assert got.props["_NSSFatRadius"] == 1 and got.props["_NSSFatCenter"] == n
+        else:
+            assert "_NSSFatRadius" not in got.props, label
         for p in range(got.format.num_planes):
             pixels = np.asarray(got[p])
             expected = np.asarray(want[p])
@@ -115,7 +138,7 @@ def run_case(core, ns, gpu, name, layout, kind, range_prop=None, mode="spatial",
             if not fat and p in bypass:
                 expected = np.asarray(original[p])
             elif not fat and kind == vs.INTEGER:
-                off, scale = levels(family, p, range_prop)
+                off, scale = levels(family, p, frame_range)
                 expected = np.rint(expected * scale + off).clip(0, 65535).astype(np.uint16)
             elif not fat:
                 expected = expected.astype(np.float16)
@@ -127,6 +150,38 @@ def run_case(core, ns, gpu, name, layout, kind, range_prop=None, mode="spatial",
                 y, x = np.argwhere(different)[0]
                 raise AssertionError(f"{label} frame={n} plane={p}: {different.sum()} mismatches, "
                                      f"first at ({x},{y}): {pixels[y, x]} != {expected[y, x]}")
+
+
+def check_packed_paths(core, ns, names, kind, gpu):
+    # The source and guide can have different ranges, even for the same frame.
+    # Decode them independently and encode using the requested output frame.
+    ranges = (0, 1, 0)
+    guide = (1, 0, 1)
+    for name in names:
+        if name in TEMPORAL:
+            layout = RGB if name == "MCWNNM" else YUV420
+            run_case(core, ns, gpu, name, layout, kind, ranges, mode="rolling",
+                     guide_range=guide, rolling_chunk=2)
+
+    # Internal basic -> Wiener must keep the basic result in float. In the
+    # joint case luma guides all planes but is bypassed in the final output.
+    run_case(core, ns, gpu, "BM3D", YUV420, kind, 0, final=1)
+    run_case(core, ns, gpu, "BM3D", YUV444, kind, ranges, mode="rolling", rolling_chunk=2,
+             final=1, chroma=1, sigma=[0, 7, 9], sigma_basic=[6, 7, 8])
+    run_case(core, ns, gpu, "BM3D", YUV444, kind, 1, chroma=1, guide_range=0)
+
+    # The common case already exercises UV. Include both joint layouts, a
+    # luma-only plane path and the default channel mapping without a guide.
+    for layout, channels in ((YUV420, "Y"), (YUV444, "YUV"), (RGB, "RGB"), (YUV420, "AUTO")):
+        run_case(core, ns, gpu, "NLM", layout, kind, ranges, channels=channels,
+                 guided=channels != "AUTO", guide_range=guide, s=30 if channels == "Y" else 1)
+    run_case(core, ns, gpu, "PNLM", RGB, kind, ranges, a=5, group_size=17)
+    run_case(core, ns, gpu, "MCWNNM", RGB, kind, 1, sigma=[0, 0, 0], guided=False)
+    if "BM4D" in names:
+        # The packed cache has to encode each output with its own source range.
+        run_case(core, ns, gpu, "BM4D", YUV420, kind, ranges, sigma=[0, 8, 0])
+        run_case(core, ns, gpu, "DA3D", YUV420, kind, ranges, guide_range=guide)
+        run_case(core, ns, gpu, "LSSC", YUV420, kind, ranges, sigma=[0, 8, 0])
 
 
 def reject_lower(core, ns, gpu, names):
@@ -208,6 +263,14 @@ def main():
             print("format16 SKIP: R81 GPU frames unavailable")
             return 77
         core.set_vulkan_device(0)
+        if args.ns == "nss_cuda":
+            # Device-resident rolling WNNM imports source and guide directly.
+            # ResourceKind::Pinned is the third entry in the budget snapshot.
+            for fmt in (vs.YUV420P16, vs.YUV420PH, vs.YUV420PS):
+                src = core.std.BlankClip(width=66, height=50, length=5, format=fmt).std.GPUUpload()
+                out = ns.WNNM(src, rclip=src, sigma=[0, 3, 3], radius=1, rolling_chunk=2)
+                assert out.gpu_resident and out.format.id == fmt
+                assert out.get_frame(2).props["_NSSResourceBytes"][2] == 0
     reject_lower(core, ns, args.gpu, names)
     for kind in (vs.INTEGER, vs.FLOAT):
         if args.cpu:
@@ -217,8 +280,13 @@ def main():
             run_case(core, ns, args.gpu, name, layout, kind)
             if name in TEMPORAL:
                 run_case(core, ns, args.gpu, name, layout, kind, mode="legacy")
-        run_case(core, ns, args.gpu, "BM3D", GRAY, kind, basic=True)
+        run_case(core, ns, args.gpu, "BM3D", GRAY, kind, guided=False)
         run_case(core, ns, args.gpu, "WNNM", YUV420, kind, 1, mode="rolling")
+        # Odd chroma widths, mixed ranges within one chunk, and a bypassed
+        # full-resolution plane. Exercise the unguided WNNM device ring.
+        run_case(core, ns, args.gpu, "WNNM", YUV420, kind, (0, 1, 0), mode="rolling",
+                 guided=False, sigma=[0, 7, 9], rolling_chunk=2)
+        check_packed_paths(core, ns, names, kind, args.gpu)
     run_case(core, ns, args.gpu, "PNLM", YUV444, vs.INTEGER, 0)
     run_case(core, ns, args.gpu, "PNLM", GRAY, vs.INTEGER, 0)
     print(f"{args.ns} format16 OK: {len(names)} filters, GPU input={args.gpu}")

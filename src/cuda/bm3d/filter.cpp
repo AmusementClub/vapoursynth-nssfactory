@@ -31,8 +31,11 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     int err = 0;
     config.guide = nss::get_node(vsapi, in, "ref", 0, &err);
     if (err) config.guide = nullptr;
+    const auto working = nss::frontend::working_info(config.vi, core, vsapi);
+    // The packed frontend checked that ref and clip match before dispatch.
     const VSVideoInfo* ref_vi = config.guide ? vsapi->getVideoInfo(config.guide) : nullptr;
-    const nss::Bm3dParams p = nss::frontend::parse_bm3d(vsapi, in, config.vi, ref_vi, "nss_cuda");
+    if (ref_vi && config.vi.format.bytesPerSample == 2) ref_vi = &working;
+    const nss::Bm3dParams p = nss::frontend::parse_bm3d(vsapi, in, working, ref_vi, "nss_cuda");
     config.gpu_api = take_clips("BM3D", {{"clip", &config.node}, {"ref", &config.guide}}, core, vsapi);
     if (rolling) config.rolling = nss::frontend::parse_rolling(vsapi, in, p.radius, "BM3D", "nss_cuda", kRollingCache);
     // final: the driver keeps the first stage's estimate on the device for

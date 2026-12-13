@@ -87,8 +87,8 @@ public:
                int rows);
     void write_rows(const void* device, std::size_t device_pitch, VSFrame* frame, int plane, std::size_t row_bytes,
                     int rows, int first_row);
-    void copy(const VSFrame* source, int source_plane, VSFrame* target, int target_plane, std::size_t row_bytes,
-              int rows);
+    // Raw passthrough uses the frame format. read/write use F32 device rows.
+    void copy_plane(const VSFrame* source, VSFrame* target, int plane);
     void copy_rows(const VSFrame* source, int source_plane, int source_first_row, VSFrame* target, int target_plane,
                    int target_first_row, std::size_t row_bytes, int rows);
     void convert16(const VSFrame* source, VSFrame* target, int plane, int width, int height, bool pack,

@@ -120,6 +120,7 @@ struct TemporalWindow {
     int valid_end;    // one past the last usable index
     int ps_num;
     int ps_range;
+    bool paired_ssd = false;  // WNNM B8 G8, two radius-four prediction windows
 };
 
 void predictive_match(const MatchGeometry& geometry, const TemporalWindow& window, const RasterGrid& grid,

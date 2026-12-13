@@ -18,6 +18,7 @@
 #include "cuda/nlm/kernels.hpp"
 #include "cuda/runtime/context.hpp"
 #include "cuda/runtime/frame_io.hpp"
+#include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "cuda/runtime/memory.hpp"
@@ -57,6 +58,7 @@ struct FramePlanes {
 struct Slot {
     Stream stream;
     std::unique_ptr<GpuStream> gpu;
+    DeviceBuffer packed;
     FramePlanes center, bwd, fwd;
     DeviceBuffer hsum_bwd, hsum_fwd, weight, max_weight;
     std::array<DeviceBuffer, 3> wdst, out;
@@ -97,6 +99,7 @@ struct WindowCache {
 struct TileSlot {
     Stream stream;
     std::unique_ptr<GpuStream> gpu;
+    DeviceBuffer packed;
     std::array<DeviceBuffer, 3> out;
 };
 
@@ -211,6 +214,7 @@ struct NlmData : nss::NlmParams {
     std::shared_ptr<GpuFrames> gpu;
     std::unique_ptr<SlotPool<Slot>> pool;  // plane path
     bool tiles = false;
+    bool packed_host = false;
     std::unique_ptr<SlotPool<TileSlot>> tile_pool;
     std::unique_ptr<SlotPool<TileStage>> tile_stages;
     WindowCache window;
@@ -221,17 +225,18 @@ struct NlmData : nss::NlmParams {
 // Staging regions (one plane each): centre, backward, forward uploads for
 // src and ref, then the outputs.
 int regions_per_frame(const NlmData& d) { return d.nc * (d.rclip ? 2 : 1); }
-int staging_regions(const NlmData& d) { return regions_per_frame(d) * (d.d > 0 ? 3 : 1) + d.nc; }
+int staging_regions(const NlmData& d) { return d.gpu ? 0 : regions_per_frame(d) * (d.d > 0 ? 3 : 1) + d.nc; }
 int device_regions(const NlmData& d) { return regions_per_frame(d) * (d.d > 0 ? 3 : 1) + 4 + 2 * d.nc; }
 
 std::size_t slot_bytes(const NlmData& d) {
-    return d.plane_bytes * (device_regions(d) + staging_regions(d));
+    return d.plane_bytes * (device_regions(d) + staging_regions(d)) + (d.packed_host ? d.plane_bytes / 2 : 0);
 }
 
 std::size_t slot_device_bytes(const NlmData& d) { return d.plane_bytes * device_regions(d); }
 
 std::unique_ptr<Slot> make_slot(const NlmData& d) {
     auto s = std::make_unique<Slot>();
+    if (d.packed_host) s->packed = DeviceBuffer(d.plane_bytes / 2, d.budget);
     auto frame = [&](FramePlanes& f) {
         for (int c = 0; c < d.nc; ++c) {
             f.src[c] = DeviceBuffer(d.plane_bytes, d.budget);
@@ -306,7 +311,12 @@ void plane_frame(const NlmData& d, const Frames& srcf, const Frames& reff, const
     const int per_frame = regions_per_frame(d);
     // The frames are held until the stream has synchronized below.
     const auto upload = [&](const VSFrame* frame, int plane, int region, void* device) {
-        if (s.gpu) {
+        if (d.packed_host) {
+            const bool direct = d.frame_memory->pinned(frame, plane);
+            void* stage = staging + d.plane_bytes * region;
+            if (!direct) stage_plane(vsapi->getReadPtr(frame, plane), vsapi->getStride(frame, plane), row_bytes / 2, h, stage);
+            unpack_host16(frame, plane, d.vi.format, vsapi, stage, direct, s.packed.get(), device, w, h, s.stream);
+        } else if (s.gpu) {
             s.gpu->read(frame, plane, device, row_bytes, row_bytes, h);
         } else if (d.frame_memory->pinned(frame, plane)) {
             upload_direct(vsapi->getReadPtr(frame, plane), vsapi->getStride(frame, plane), row_bytes, h, device,
@@ -384,7 +394,14 @@ void plane_frame(const NlmData& d, const Frames& srcf, const Frames& reff, const
             continue;
         }
         direct_out[c] = d.frame_memory->pinned(dst, plane);
-        if (direct_out[c]) {
+        if (d.packed_host) {
+            pack_host16(srcf[d.d], plane, d.vi.format, vsapi, s.out[c].get(), s.packed.get(), w, h, s.stream);
+            if (direct_out[c])
+                download_direct(s.packed.get(), row_bytes / 2, row_bytes / 2, h, vsapi->getWritePtr(dst, plane),
+                                vsapi->getStride(dst, plane), s.stream);
+            else
+                begin_download(s.packed.get(), row_bytes / 2, row_bytes / 2, h, staging + d.plane_bytes * (out_region + c), s.stream);
+        } else if (direct_out[c]) {
             download_direct(s.out[c].get(), row_bytes, row_bytes, h, vsapi->getWritePtr(dst, plane),
                             vsapi->getStride(dst, plane), s.stream);
         } else {
@@ -395,9 +412,7 @@ void plane_frame(const NlmData& d, const Frames& srcf, const Frames& reff, const
     if (s.gpu) {
         for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
             if (plane >= d.first_plane && plane < d.first_plane + nc) continue;
-            s.gpu->copy(srcf[d.d], plane, dst, plane,
-                        static_cast<std::size_t>(nss::plane_width(d.vi, plane)) * sizeof(float),
-                        nss::plane_height(d.vi, plane));
+            s.gpu->copy_plane(srcf[d.d], dst, plane);
         }
         s.gpu->publish(dst, output_planes.data(), d.vi.format.numPlanes);
     }
@@ -406,7 +421,7 @@ void plane_frame(const NlmData& d, const Frames& srcf, const Frames& reff, const
     for (int c = 0; c < nc; ++c) {
         if (s.gpu || direct_out[c]) continue;
         const int plane = d.first_plane + c;
-        finish_download(staging + d.plane_bytes * (out_region + c), row_bytes, h, vsapi->getWritePtr(dst, plane),
+        finish_download(staging + d.plane_bytes * (out_region + c), d.packed_host ? row_bytes / 2 : row_bytes, h, vsapi->getWritePtr(dst, plane),
                         vsapi->getStride(dst, plane));
     }
 }
@@ -513,7 +528,7 @@ private:
 
 void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const MakeOutput& make_output,
                 Held& held, const VSAPI* vsapi) {
-    const int h = d.height, nc = d.nc;
+    const int w = d.width, h = d.height, nc = d.nc;
     const std::size_t row_bytes = static_cast<std::size_t>(d.width) * sizeof(float);
     // Stages and streams go to the waiting requests in frame order: windows
     // then move through the cache as the clip does (in the order VapourSynth's
@@ -529,18 +544,20 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
     // directly (page-locked; held until the stage's event has passed)
     // instead of from the staging.
     std::vector<std::array<const VSFrame*, 6>> direct_in(uploads.size());
+    std::vector<int> upload_time(uploads.size());
     {
         NSS_CUDA_RANGE("nlm.stage_in");
         for (std::size_t i = 0; i < uploads.size(); ++i) {
             int t = 0;
             while (&window.slot(t) != uploads[i]) ++t;
+            upload_time[i] = t;
             auto* staging = uploads[i]->staging.as<std::uint8_t>();
             const auto stage_in = [&](const VSFrame* frame, int plane, int region) {
                 if (d.gpu || d.frame_memory->pinned(frame, plane)) {
                     direct_in[i][static_cast<std::size_t>(region)] = frame;
                     return;
                 }
-                stage_plane(vsapi->getReadPtr(frame, plane), vsapi->getStride(frame, plane), row_bytes, h,
+                stage_plane(vsapi->getReadPtr(frame, plane), vsapi->getStride(frame, plane), d.packed_host ? row_bytes / 2 : row_bytes, h,
                             staging + d.plane_bytes * region);
             };
             for (int c = 0; c < nc; ++c) {
@@ -572,7 +589,12 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
             WindowFrame* f = uploads[i];
             auto* staging = f->staging.as<std::uint8_t>();
             const auto upload = [&](int plane, int region, void* device) {
-                if (s.gpu) {
+                if (d.packed_host) {
+                    const VSFrame* frame = region < nc ? srcf[upload_time[i]] : reff[upload_time[i]];
+                    unpack_host16(frame, plane, d.vi.format, vsapi, staging + d.plane_bytes * region,
+                                  direct_in[i][static_cast<std::size_t>(region)] != nullptr,
+                                  s.packed.get(), device, w, h, s.stream);
+                } else if (s.gpu) {
                     s.gpu->read(direct_in[i][static_cast<std::size_t>(region)], plane, device, row_bytes, row_bytes, h);
                 } else if (const VSFrame* frame = direct_in[i][static_cast<std::size_t>(region)]) {
                     upload_direct(vsapi->getReadPtr(frame, plane), vsapi->getStride(frame, plane), row_bytes, h,
@@ -618,6 +640,13 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
             if (s.gpu) {
                 s.gpu->write(s.out[c].get(), row_bytes, dst, plane, row_bytes, h);
                 s.gpu->publish(dst, &plane, 1);
+            } else if (d.packed_host) {
+                pack_host16(srcf[d.d], plane, d.vi.format, vsapi, s.out[c].get(), s.packed.get(), w, h, s.stream);
+                if (direct_out[c])
+                    download_direct(s.packed.get(), row_bytes / 2, row_bytes / 2, h, vsapi->getWritePtr(dst, plane),
+                                    vsapi->getStride(dst, plane), s.stream);
+                else
+                    begin_download(s.packed.get(), row_bytes / 2, row_bytes / 2, h, out + d.plane_bytes * c, s.stream);
             } else if (direct_out[c]) {
                 download_direct(s.out[c].get(), row_bytes, row_bytes, h, vsapi->getWritePtr(dst, plane),
                                 vsapi->getStride(dst, plane), s.stream);
@@ -628,8 +657,7 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
         if (s.gpu) {
             for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
                 if (plane >= d.first_plane && plane < d.first_plane + nc) continue;
-                const std::size_t row = static_cast<std::size_t>(nss::plane_width(d.vi, plane)) * sizeof(float);
-                s.gpu->copy(srcf[d.d], plane, dst, plane, row, nss::plane_height(d.vi, plane));
+                s.gpu->copy_plane(srcf[d.d], dst, plane);
                 s.gpu->publish(dst, &plane, 1);
             }
         }
@@ -647,11 +675,12 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
         const int plane = d.first_plane + c;
         // Three planes go out with non-temporal stores: RGB 1080p 236 -> 250 fps in three sessions, where
         // one plane lost 2% with them (docs/archive/cuda-head-r2-20261020.md).
+        const auto host_row = d.packed_host ? row_bytes / 2 : row_bytes;
         if (nc == 3) {
-            copy_to_frame(out + d.plane_bytes * c, static_cast<std::ptrdiff_t>(row_bytes), vsapi->getWritePtr(dst, plane),
-                          vsapi->getStride(dst, plane), row_bytes, h);
+            copy_to_frame(out + d.plane_bytes * c, static_cast<std::ptrdiff_t>(host_row), vsapi->getWritePtr(dst, plane),
+                          vsapi->getStride(dst, plane), host_row, h);
         } else {
-            finish_download(out + d.plane_bytes * c, row_bytes, h, vsapi->getWritePtr(dst, plane),
+            finish_download(out + d.plane_bytes * c, host_row, h, vsapi->getWritePtr(dst, plane),
                             vsapi->getStride(dst, plane));
         }
     }
@@ -741,7 +770,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     auto d = std::make_unique<NlmData>();
     d->node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     d->vi = *vsapi->getVideoInfo(d->node);
-    static_cast<nss::NlmParams&>(*d) = nss::frontend::parse_nlm(vsapi, in, d->vi, "nss_cuda");
+    const auto working = nss::frontend::working_info(d->vi, core, vsapi);
+    static_cast<nss::NlmParams&>(*d) = nss::frontend::parse_nlm(vsapi, in, working, "nss_cuda");
     int err = 0;
     d->rclip = nss::get_node(vsapi, in, "rclip", 0, &err);
     if (err) {
@@ -755,6 +785,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                         : acquire_device(d->backend.device_id, "NLM", core, vsapi);
     d->budget = nss::current_budget();
     if (gpu_api) d->gpu = std::make_shared<GpuFrames>(core, gpu_api, vsapi);
+    d->packed_host = !d->gpu && d->vi.format.bitsPerSample == 16;
     d->frame_memory = std::make_unique<FrameMemory>(core, vsapi);
 
     const bool uv = d->channels == nss::ChannelMode::UV;
@@ -798,9 +829,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         if (weight_sets * span * span * d->plane_bytes > d->device.total_memory / kWeightShare) weight_sets = 0;
     };
     auto tile_bytes = [&] {
-        return d->plane_bytes * (cached * 2 * regions_per_frame(*d) + streams * d->nc +
-                                 stages * d->nc + weight_sets * span * span) +
-               stages * output_bytes;
+        return d->plane_bytes * (cached * (d->gpu ? 1 : 2) * regions_per_frame(*d) + streams * d->nc +
+                                 (d->gpu ? 0 : stages * d->nc) + weight_sets * span * span) +
+               stages * output_bytes + (d->packed_host ? streams * d->plane_bytes / 2 : 0);
     };
     d->tiles = nlm_tile_supported(d->d, d->a, d->s);
     if (d->tiles) {
@@ -838,12 +869,13 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                 frame->planes.src[c] = DeviceBuffer(d->plane_bytes, d->budget);
                 if (d->rclip) frame->planes.ref[c] = DeviceBuffer(d->plane_bytes, d->budget);
             }
-            frame->staging = PinnedBuffer(frame_bytes, d->budget);
+            if (!d->gpu) frame->staging = PinnedBuffer(frame_bytes, d->budget);
             d->window.frames.push_back(std::move(frame));
         }
         std::vector<std::unique_ptr<TileSlot>> slots;
         for (std::size_t i = 0; i < streams; ++i) {
             slots.push_back(std::make_unique<TileSlot>());
+            if (d->packed_host) slots.back()->packed = DeviceBuffer(d->plane_bytes / 2, d->budget);
             if (d->gpu) slots.back()->gpu = std::make_unique<GpuStream>(d->gpu, slots.back()->stream);
             for (int c = 0; c < d->nc; ++c) slots.back()->out[c] = DeviceBuffer(d->plane_bytes, d->budget);
         }
@@ -861,7 +893,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         std::vector<std::unique_ptr<TileStage>> staged;
         for (std::size_t i = 0; i < stages; ++i) {
             staged.push_back(std::make_unique<TileStage>());
-            staged.back()->bytes = PinnedBuffer(d->plane_bytes * d->nc, d->budget);
+            if (!d->gpu) staged.back()->bytes = PinnedBuffer(d->plane_bytes * d->nc, d->budget);
         }
         d->tile_stages = std::make_unique<SlotPool<TileStage>>(std::move(staged));
     } else {

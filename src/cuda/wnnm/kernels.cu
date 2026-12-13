@@ -28,6 +28,8 @@ struct WnnmModel {
     // lanes' finish). Against the clean image the same within 0.01 dB at a
     // tuned sigma; against the CPU 76.6 dB or more where the Jacobi kept 95.
     static constexpr bool kDivideAndConquer = true;
+    static constexpr bool kWarpJacobi16 = true;
+    static constexpr bool kSharedDc32 = true;
     template <int N>
     __device__ float finish_lane(float* g, const float* v, const DeviceMatch*, int n, int area, int lane) const {
         const float constant = 8.f * sqrtf(2.f * static_cast<float>(n)) * sigma * sigma;

@@ -147,8 +147,9 @@ const Pipeline& Matcher::pipeline(const MatchGeometry& g, bool predictive, int p
     const bool paired = predictive && pair2 && pair2_fast(g, ps_num);
     // Only the NVIDIA WNNM seed-7 route opts in. Keep a separate cache key:
     // larger and smaller lists can share the same lane shader.
-    // Two local top-2 lists help on 1080p 4:2:0 chroma. The larger
-    // grids, including step 4 and 4K chroma, keep the streaming merge.
+    // On small planes this selects distributed SSD reduction for radius-4
+    // prediction, separate top-2 lists otherwise. Keep denser grids on
+    // the streaming merge (including step 4 and 4K chroma).
     const bool split_seeds = split_pair_ && paired && seeded && !emulate && g.group == 8 &&
                              g.lo() == 7 && g.hi() == 7 && 1LL * g.width * g.height <= 960 * 540;
     const std::string id =

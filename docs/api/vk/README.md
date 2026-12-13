@@ -129,6 +129,12 @@ cost in speed for those shapes.
   software device (lavapipe, 32 KiB) runs it `emulated`, very slowly.
 - **No loader needed to load.** The plugin finds the Vulkan loader when a
   filter is created; without one, `Backend()` says so.
+- **Host device lifetime.** CPU-frame filters on a physical device share a
+  Vulkan device. Each active core retains a cache reference across filter
+  creations. A VS log handler releases that reference when the core removes
+  its handlers. The device closes after the last core and filter release it.
+  The handler does not collect messages. On hosts that print to stderr only
+  when no handler is present, install a log handler to keep receiving messages.
 - **Pipeline cache.** Compiled kernels are kept on disk per device and driver
   (`~/.cache/nssfactory/vk`, `%LOCALAPPDATA%\nssfactory\vk` on Windows), so
   only the first filter creation after an update compiles them.

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // The logical device every nss_vk filter on one physical device shares, and
 // the filter-creation helpers (backend argument tail, device acquisition with
-// the D22/D23 support policy). The counterpart of nss_cuda's context.hpp plus
-// its primary context: one VkDevice per physical device and process, created
-// on first use and kept for the life of the process.
+// the D22/D23 support policy). Host filters share a VkDevice per physical
+// device while their VS cores or active filter instances hold it.
 #pragma once
 
 #include "nss/params/temporal.hpp"

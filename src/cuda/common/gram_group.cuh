@@ -191,10 +191,10 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
         if (heev_info != 0) {
             for (int e = lane; e < N * N; e += N) g[e] = v[e];
             __syncthreads();
-            block_eigen<float, true>(g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * kGramDcFloats);
+            block_eigen<float, true, Model::kSharedDc32>(g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * kGramDcFloats);
         }
 #else
-        block_eigen<float, true>(g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * kGramDcFloats);
+        block_eigen<float, true, Model::kSharedDc32>(g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * kGramDcFloats);
 #endif
         __syncthreads();
         for (int e = lane; e < N * N; e += N) v[e] = g[(e % N) * N + e / N];
@@ -202,7 +202,8 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
         for (int e = lane; e < N * N; e += N) g[e] = e / N == e % N ? values[e / N] : 0.f;
         __syncthreads();
     } else {
-        block_jacobi<float, N>(g, v, cs, &flag, true, lane);
+        // N=16 has exactly two matrices in one full 32-thread CTA.
+        block_jacobi<float, N, N == 16 && Model::kWarpJacobi16>(g, v, cs, &flag, true, lane);
     }
     if constexpr (GramLaneFinish<Model>::value && N <= GramLaneFinishMax<Model>::value) {
         const float w = model.template finish_lane<N>(g, v, m, n, area, lane);

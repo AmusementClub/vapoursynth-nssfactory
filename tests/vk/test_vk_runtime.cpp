@@ -2,7 +2,7 @@
 // V2 runtime test: budget charging, plane round trips through BAR and staging
 // uploads, slots chained on timeline semaphores, frames abandoned by an
 // exception, frames in flight under a memory limit, create/free without
-// growth, the on-disk pipeline cache, timestamps and the process-lifetime device.
+// growth, the on-disk pipeline cache, timestamps and device lifetime.
 // Exits 77 when no device is supported; device creation errors fail.
 //
 // usage: test_vk_runtime [device_id]   (an explicit id may name an
@@ -38,6 +38,62 @@ void expect(bool condition, const std::string& what) {
         std::fprintf(stderr, "FAIL: %s\n", what.c_str());
         ++failures;
     }
+}
+
+// Model only the lifecycle callback of the VS core. Each registration
+// has independent storage and its release may precede a filter's release.
+struct TestCore {
+    VSLogHandlerFree cleanup = nullptr;
+    void* data = nullptr;
+    bool reject = false;
+    int registrations = 0;
+
+    VSCore* handle() { return reinterpret_cast<VSCore*>(this); }
+    void close() {
+        if (cleanup) cleanup(data);
+        cleanup = nullptr;
+    }
+    ~TestCore() { close(); }
+};
+
+VSLogHandle* VS_CC add_handler(VSLogHandler, VSLogHandlerFree callback, void* data, VSCore* core) noexcept {
+    auto& owner = *reinterpret_cast<TestCore*>(core);
+    ++owner.registrations;
+    if (owner.reject || owner.cleanup) return nullptr;
+    owner.cleanup = callback;
+    owner.data = data;
+    return reinterpret_cast<VSLogHandle*>(core);
+}
+
+void VS_CC log_message(int, const char*, VSCore*) noexcept {}
+
+void check_device_lifetime(int index) {
+    VSAPI api{};
+    api.addLogHandler = add_handler;
+    api.logMessage = log_message;
+    TestCore a, b;
+    auto first = acquire_device(index, "test", a.handle(), &api);
+    std::weak_ptr<Device> weak = first;
+    first.reset();
+    expect(!weak.expired(), "core keeps its device between filters");
+    auto second = acquire_device(index, "test", a.handle(), &api);
+    expect(weak.lock() == second && a.registrations == 1, "reused core lease");
+    auto other = acquire_device(index, "test", b.handle(), &api);
+    expect(second == other && b.registrations == 1, "overlapping cores share one device");
+    second.reset();
+    a.close();
+    b.close();
+    expect(!weak.expired(), "live filter owns the device after core release");
+    other.reset();
+    expect(weak.expired(), "last user closes the host device");
+    a.reject = true;
+    weak = acquire_device(index, "test", a.handle(), &api);
+    expect(weak.expired(), "failed registration leaves no permanent cache entry");
+    a.reject = false;
+    weak = acquire_device(index, "test", a.handle(), &api);
+    expect(!weak.expired(), "a recycled core address can acquire a fresh lease");
+    a.close();
+    expect(weak.expired(), "new lease is released with its core");
 }
 
 // UTF-8 text of a path (std::filesystem::path::string() may throw on Windows).
@@ -318,13 +374,13 @@ int main(int argc, char** argv) {
                std::to_string(after.block_bytes) + " vs " + std::to_string(baseline.allocations) + " / " +
                std::to_string(baseline.block_bytes) + ")");
 
-    // The device lives for the process: released by every filter, opening it
-    // again returns the same one, still usable.
-    const Device* first = device.get();
-    device.reset();
+    // Share while in use, then close and reopen after the final release.
     try {
+        const std::weak_ptr<Device> first = device;
+        expect(Device::open(index, argc > 1) == device, "live users share the device");
+        device.reset();
+        expect(first.expired(), "the last owner releases the device");
         device = Device::open(index, argc > 1);
-        expect(device.get() == first, "the device is kept for the process");
         Work w(device, nullptr, UploadPlane::Mode::automatic);
         Pipeline p(device, {"runtime_plane_scale", sizeof(Push), 0, {}});
         const std::vector<float> input = host_plane(6.0f);
@@ -335,6 +391,10 @@ int main(int argc, char** argv) {
         expect(false, std::string("reopening the device: ") + error.what());
     }
 
+    if (device && device->support().support != Support::unsupported) {
+        device.reset();
+        check_device_lifetime(index);
+    }
     std::filesystem::remove_all(cache_dir, ignored);
     if (failures) return EXIT_FAILURE;
     std::printf("vk runtime OK\n");

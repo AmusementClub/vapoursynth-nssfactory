@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "frontend/format16.hpp"
 #include "frontend/vaggregate_args.hpp"
+#include "frontend/temporal_args.hpp"
 
 #include <bit>
 #include <cmath>
@@ -168,16 +169,33 @@ VSNode* convert_host16(VSNode* src, VSNode* bypass, unsigned passthrough, const 
     return node;
 }
 
-void run_format16(VSPublicFunction create, Planes16 policy, Converter16 convert, const NodeRef& src,
-                  const NodeRef& guide, const char* guide_key, const VSMap* in, VSMap* out,
-                  void* data, VSCore* core, const VSAPI* api) {
-    Format16Scope scope;
-    const auto original = *api->getVideoInfo(src);
+VSVideoInfo working_info(const VSVideoInfo& original, VSCore* core, const VSAPI* api) {
+    if (original.format.bitsPerSample == 32) return original;
     auto working = original;
     const auto& fmt = original.format;
     if (!api->queryVideoFormat(&working.format, fmt.colorFamily, stFloat, 32, fmt.subSamplingW, fmt.subSamplingH, core) ||
         !is_const_32f(working))
         throw std::invalid_argument("nss: expected constant Gray/YUV/RGB U16, F16 or F32");
+    return working;
+}
+
+void run_format16(VSPublicFunction create, Planes16 policy, Converter16 convert, bool direct_host,
+                  const NodeRef& src,
+                  const NodeRef& guide, const char* guide_key, const VSMap* in, VSMap* out,
+                  void* data, VSCore* core, const VSAPI* api) {
+    Format16Scope scope;
+    const auto original = *api->getVideoInfo(src);
+    // Drivers that accept packed host frames share the resident I/O
+    // boundary. Legacy temporal outputs still need F32 numerator/weight slices.
+    if (direct_host || convert != convert_host16) {
+        const int radius = map_int(api, in, "radius", 0);
+        if (radius <= 0 || api->mapNumElements(in, "temporal_mode") <= 0 ||
+            parse_temporal_mode(api, in, radius, "Convert16", "nss", TemporalMode::Rolling) == TemporalMode::Rolling) {
+            create(in, out, data, core, api);
+            return;
+        }
+    }
+    const auto working = working_info(original, core, api);
     std::unique_ptr<VSMap, decltype(api->freeMap)> args(api->createMap(), api->freeMap);
     if (!args) throw std::bad_alloc();
     api->copyMap(in, args.get());

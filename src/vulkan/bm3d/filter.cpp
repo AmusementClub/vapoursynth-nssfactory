@@ -14,6 +14,7 @@
 #include "vulkan/runtime/gpu_frames.hpp"
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace nss_vk {
@@ -34,7 +35,14 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     config.guide = nss::get_node(vsapi, in, "ref", 0, &err);
     if (err) config.guide = nullptr;
     const VSVideoInfo* ref_vi = config.guide ? vsapi->getVideoInfo(config.guide) : nullptr;
-    const nss::Bm3dParams p = nss::frontend::parse_bm3d(vsapi, in, config.vi, ref_vi, "nss_vk");
+    const auto working = nss::frontend::working_info(config.vi, core, vsapi);
+    if (ref_vi && config.vi.format.bitsPerSample == 16) {
+        // Check storage as well as geometry before presenting the matching
+        // F32 layouts to the parameter parser.
+        if (!nss::same_video(config.vi, *ref_vi)) throw std::invalid_argument("nss_vk.BM3D: ref must match clip");
+        ref_vi = &working;
+    }
+    const nss::Bm3dParams p = nss::frontend::parse_bm3d(vsapi, in, working, ref_vi, "nss_vk");
     if (rolling) config.rolling = nss::frontend::parse_rolling(vsapi, in, p.radius, "BM3D", "nss_vk", kRollingCache);
     // final: the driver keeps the first stage's estimate on the device for
     // spatial and rolling output. The legacy intermediate chains two nodes.

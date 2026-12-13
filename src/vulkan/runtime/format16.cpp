@@ -14,25 +14,16 @@
 namespace nss_vk {
 namespace {
 
-struct Push16 {
-    VkDeviceAddress src, dst;
-    std::uint32_t width, height, packed_pitch, float_pitch, encode;
-    float offset, scale;
-};
-static_assert(sizeof(Push16) == 48);
-
 struct Conversion {
     nss::NodeRef src, bypass;
     VSVideoInfo target{};
-    VSVideoFormat packed{};
     unsigned passthrough = 0;
     bool encode = false;
     GpuFrames gpu;
-    Pipeline convert;
     SlotPool<Slot> slots;
 
     explicit Conversion(const std::shared_ptr<Device>& device, const VSAPI* api)
-        : gpu(device, api), convert(device, {"runtime_plane16", sizeof(Push16)}), slots(make_slots(device)) {}
+        : gpu(device, api, true), slots(make_slots(device)) {}
 
     static std::vector<std::unique_ptr<Slot>> make_slots(const std::shared_ptr<Device>& device) {
         std::vector<std::unique_ptr<Slot>> result;
@@ -41,13 +32,6 @@ struct Conversion {
         return result;
     }
 };
-
-std::uint32_t pitch_words(std::size_t bytes, std::uint32_t minimum, std::uint32_t height) {
-    // Each packed row includes a final padding half-word for odd widths.
-    if (bytes % 4 || bytes / 4 < minimum || bytes / 4 > UINT32_MAX / height)
-        throw std::invalid_argument("nss_vk: unsupported stride in 16-bit conversion");
-    return static_cast<std::uint32_t>(bytes / 4);
-}
 
 const VSFrame* VS_CC convert_frame(int n, int reason, void* instance, void**, VSFrameContext* ctx, VSCore* core,
                                    const VSAPI* api) {
@@ -82,18 +66,12 @@ const VSFrame* VS_CC convert_frame(int n, int reason, void* instance, void**, VS
     for (int p = 0; p < planes; ++p) {
         if (d.passthrough & (1u << p)) continue;
         const int w = api->getFrameWidth(src, p), h = api->getFrameHeight(src, p);
-        if (w <= 0 || h <= 0 || w > 65535 * 64 || h > 65535 * 4 ||
-            w != api->getFrameWidth(dst, p) || h != api->getFrameHeight(dst, p))
+        if (w != api->getFrameWidth(dst, p) || h != api->getFrameHeight(dst, p))
             throw std::invalid_argument("nss_vk: unsupported dimensions in 16-bit conversion");
-        const auto width = static_cast<std::uint32_t>(w), height = static_cast<std::uint32_t>(h);
         const auto input = d.gpu.plane(src, p), output = d.gpu.plane(dst, p);
         if (input.ready) slot->wait_for(Slot::Compute, input.ready, input.ready_value);
-        const auto range = nss::frontend::range16(src, p, d.packed, api);
-        const Push16 push{input.address, output.address, width, height,
-                          pitch_words(d.encode ? output.pitch : input.pitch, (width + 1) / 2, height),
-                          pitch_words(d.encode ? input.pitch : output.pitch, width, height),
-                          d.encode ? 1u : 0u, range.offset, range.scale};
-        d.convert.dispatch(slot->commands(Slot::Compute), &push, (width + 63) / 64, (height + 3) / 4);
+        d.gpu.record16(slot->commands(Slot::Compute), d.encode ? dst : src, p, d.encode, input.address,
+                       input.pitch, output.address, output.pitch, sizeof(float) * w, h);
     }
     slot->submit();
     for (int p = 0; p < planes; ++p)
@@ -130,7 +108,6 @@ VSNode* convert_gpu16(VSNode* src, VSNode* bypass, unsigned passthrough, const V
     auto device = acquire_core_device({}, "Convert16", core, api, vs_api::vulkan(api));
     auto d = std::make_unique<Conversion>(device, api);
     d->target = target;
-    d->packed = packed;
     d->encode = bypass != nullptr;
     d->passthrough = bypass ? passthrough & ((1u << packed.numPlanes) - 1u) : 0u;
     d->src = nss::NodeRef(api->addNodeRef(src), api);

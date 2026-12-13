@@ -27,7 +27,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     config.model = nss::Model::WNNM;
     config.node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     config.vi = *vsapi->getVideoInfo(config.node);
-    const nss::WnnmParams p = nss::frontend::parse_wnnm(vsapi, in, config.vi, "nss_vk");
+    const auto working = nss::frontend::working_info(config.vi, core, vsapi);
+    const nss::WnnmParams p = nss::frontend::parse_wnnm(vsapi, in, working, "nss_vk");
     int err = 0;
     config.guide = nss::get_node(vsapi, in, "rclip", 0, &err);
     if (err) {
