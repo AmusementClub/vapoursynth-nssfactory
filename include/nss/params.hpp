@@ -125,6 +125,8 @@ struct SearchConfig {
     // Valid slots in the fixed 2*radius+1 layout; -1 means ntemp.
     int valid_t_begin = 0;
     int valid_t_end = -1;
+    // Opt in to one- and two-seed row scans. Other matchers keep their traversal.
+    bool use_seed_rows = false;
 };
 
 }  // namespace nss

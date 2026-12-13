@@ -60,6 +60,9 @@ const float kUnscale = 1.0f / (kScale * kScale);
 // samples h apart (sum to the lower, difference to the upper), the DC stays
 // at sample 0, and each position's factor (2^(-1/2) per level it went
 // through) is applied once: last forward, first inverse.
+// Keep the compact, looped version for the two layouts where full
+// expansion increases VGPR spills on RADV (NAVI31, Mesa 26.0.8).
+#if (B == 4 && G == 64) || (B == 16 && G == 32)
 float haar_scale(int n, int j) {
     int e = 0;
     if (j == 0) {
@@ -103,6 +106,76 @@ NSS_HAAR_LINE(8)
 NSS_HAAR_LINE(16)
 NSS_HAAR_LINE(32)
 NSS_HAAR_LINE(64)
+
+#else
+#if G == 1
+void haar_line1(inout float v[1], bool inverse) {}
+#else
+// The low bit of a nonzero index is the distance of its final pair.
+// DC follows the same levels as G/2. The powers of two scale exactly.
+float haar_scale(int j) {
+    const int p = j == 0 ? G / 2 : j;
+    const float s = 0.707106781186547524f;
+    if ((p & 1) != 0) return s;
+    if ((p & 2) != 0) return 0.5f;
+    if ((p & 4) != 0) return 0.5f * s;
+    if ((p & 8) != 0) return 0.25f;
+    if ((p & 16) != 0) return 0.25f * s;
+    return 0.125f;  // G = 64
+}
+
+// Literal distances and unit loop steps keep both indices constant after
+// SPIR-V unrolling. A shift-stepped outer loop can block scalar replacement.
+#define NSS_HAAR_LEVEL(H)                                         \
+    [[unroll]] for (int pair = 0; pair < G / (2 * H); ++pair) {   \
+        const int i = pair * (2 * H);                             \
+        const float a = v[i], b = v[i + H];                       \
+        v[i] = a + b;                                             \
+        v[i + H] = a - b;                                         \
+    }
+
+void HAAR_LINE(G)(precise inout float v[G], bool inverse) {
+    if (inverse) {
+        [[unroll]] for (int j = 0; j < G; ++j) v[j] *= haar_scale(j);
+#if G > 32
+        NSS_HAAR_LEVEL(32)
+#endif
+#if G > 16
+        NSS_HAAR_LEVEL(16)
+#endif
+#if G > 8
+        NSS_HAAR_LEVEL(8)
+#endif
+#if G > 4
+        NSS_HAAR_LEVEL(4)
+#endif
+#if G > 2
+        NSS_HAAR_LEVEL(2)
+#endif
+        NSS_HAAR_LEVEL(1)
+    } else {
+        NSS_HAAR_LEVEL(1)
+#if G > 2
+        NSS_HAAR_LEVEL(2)
+#endif
+#if G > 4
+        NSS_HAAR_LEVEL(4)
+#endif
+#if G > 8
+        NSS_HAAR_LEVEL(8)
+#endif
+#if G > 16
+        NSS_HAAR_LEVEL(16)
+#endif
+#if G > 32
+        NSS_HAAR_LEVEL(32)
+#endif
+        [[unroll]] for (int j = 0; j < G; ++j) v[j] *= haar_scale(j);
+    }
+}
+#undef NSS_HAAR_LEVEL
+#endif
+#endif
 
 // Address of pixel (x, y) of the plane of window slot t in table `table`.
 uint64_t plane_base(uint64_t table, int t) { return Table(table).p[t] + uint64_t(pc.plane_offset) * 4ul; }

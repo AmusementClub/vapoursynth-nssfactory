@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // D22/D23 support classification (as amended 2026-10-24) on synthetic device
 // capabilities; needs no Vulkan device or loader.
+#include "vulkan/common/gram_subgroup.hpp"
 #include "vulkan/runtime/device.hpp"
 
 #include <cstdio>
@@ -57,9 +58,24 @@ int main() {
     // AMD RDNA: wave32 and wave64, 64 KiB.
     const auto rdna = nss_vk::classify(device(32, 64, 64));
     expect(rdna.support == Support::native && rdna.native_lanes == 64, "rdna native");
-    // GCN, wave64 only: 32-lane kernels run in 32-lane segments of the wave (L divides 64).
-    const auto gcn = nss_vk::classify(device(64, 64, 64));
+    // GCN, wave64 only: native segments require a workgroup of at least 64.
+    const auto wave64 = device(64, 64, 64);
+    const auto gcn = nss_vk::classify(wave64);
     expect(gcn.support == Support::native && gcn.native_lanes == 64, "wave64-only native");
+
+    using nss_vk::gram_subgroup_size;
+    expect(gram_subgroup_size(wave64, 8, false) == 64, "wave64-only Gram rows use native segments");
+    expect(gram_subgroup_size(wave64, 16, false) == 0 && gram_subgroup_size(wave64, 32, false) == 0,
+           "32-thread Gram solvers cannot request wave64");
+    expect(gram_subgroup_size(wave64, 8, true) == 0, "explicit Gram emulation");
+    expect(gram_subgroup_size(wave64, 0, false) == 0, "no subgroup for scalar Gram stages");
+    for (int lanes : {8, 16, 32}) {
+        expect(gram_subgroup_size(device(32, 64, 32), lanes, false) == 32, "RDNA prefers wave32");
+        expect(gram_subgroup_size(device(32, 32, 48), lanes, false) == 32, "fixed wave32");
+    }
+    expect(gram_subgroup_size(device(8, 16, 48), 8, false) == 16, "narrow native Gram rows");
+    expect(gram_subgroup_size(device(8, 16, 48), 32, false) == 0, "narrow emulated Gram block");
+
     // Intel Xe: 8 to 32.
     const auto xe = nss_vk::classify(device(8, 32, 64));
     expect(xe.support == Support::native && xe.native_lanes == 32, "xe native");
@@ -94,6 +110,7 @@ int main() {
     auto no_control = device(32, 32, 48);
     no_control.required_size_in_compute = false;
     no_control.compute_full_subgroups = false;
+    expect(gram_subgroup_size(no_control, 8, false) == 0, "no required width without full compute subgroups");
     const auto control = nss_vk::classify(no_control);
     expect(lists(control, "computeFullSubgroups") && lists(control, "required subgroup size"), "size control");
     auto bad_range = device(64, 32, 48);

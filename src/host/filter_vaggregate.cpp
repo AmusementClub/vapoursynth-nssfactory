@@ -3,6 +3,7 @@
 #include "host/filters.hpp"
 #include "frontend/temporal.hpp"
 #include "frontend/validate.hpp"
+#include "frontend/format16.hpp"
 #include "frontend/contribution.hpp"
 #include "frontend/vaggregate_args.hpp"
 #include "nss/backend.hpp"
@@ -173,5 +174,6 @@ void VS_CC vaggCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core,
 
 void register_vaggregate(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
     vspapi->registerFunction("VAggregate", nss::frontend::kVAggregateSignature, "clip:vnode;",
-                             nss::checked_create<vaggCreate>, nullptr, plugin);
+                             nss::checked_create<nss::frontend::format_filter<vaggCreate, nullptr, nullptr,
+                                 nss::frontend::Planes16::Aggregate>>, nullptr, plugin);
 }

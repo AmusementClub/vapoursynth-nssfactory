@@ -74,6 +74,8 @@ struct GroupSlot {
     // Region t * clips + k: window slot t of the source (k = 0) and of the
     // guide clip (k = 1); a spatial window has one frame.
     PlaneStore inputs;
+    PlaneStore packed_inputs;
+    Buffer packed_out;
     Buffer estimate;  // two stages: the first stage's estimate (the second's guide)
     // Per unit 2 * ntemp device addresses: its source window, then its guide's.
     Buffer tables;
@@ -119,6 +121,7 @@ struct RollLane {
     explicit RollLane(std::shared_ptr<Device> device) : slot(std::move(device)) {}
     Slot slot;
     bool in_use = false;  // guarded by Driver::roll_mu: from entering until its wait is done
+    Buffer packed;        // packed host uploads, separate for each lane
     Buffer tables;        // the centers' window tables (written by the upload stage)
     Buffer out;           // roll_batch_out: the chunk's finished planes at the store's layout
 };
@@ -176,6 +179,7 @@ struct Driver : GroupFilterConfig {
     // the device, by the slot of its permit.
     struct OutputPermit {
         std::unique_ptr<Slot> slot;
+        Buffer packed, readback;
         void settle() noexcept {
             if (slot) slot->settle();
         }
@@ -194,6 +198,9 @@ struct Driver : GroupFilterConfig {
     // together; false (under a limit without room for them) copies each into
     // the store on the compute queue as it is finished.
     bool roll_batch_out = true;
+    // On resident frames finish into the chunk store itself, bypassing
+    // both the per-lane output and the transfer from it to the store.
+    bool roll_device_store = false;
     std::size_t staging_bytes = 0, roll_table_words = 0;
     int staging_sets = 0;
     std::unique_ptr<SlotPool<RollStaging>> staging;
@@ -206,6 +213,7 @@ struct Driver : GroupFilterConfig {
 
     // GPU frames (VapourSynth's device), else null.
     std::unique_ptr<GpuFrames> gpu;
+    std::unique_ptr<GpuFrames> host16;
     // Last: destroyed first, so that its imports go before the device can.
     std::unique_ptr<FrameMemory> frame_memory;
 };
@@ -218,6 +226,9 @@ bool rolling(const Driver& d) { return d.mode == GroupMode::Rolling; }
 // Slices of a plane in a slot's output: a num and a den per window slot (legacy).
 int fat_slices(const Driver& d) { return d.mode == GroupMode::Legacy ? 2 * d.ntemp : 1; }
 std::size_t frame_bytes(const Driver& d) { return d.frame_floats * sizeof(float); }
+std::size_t packed_pitch(const Driver& d, int plane) {
+    return (static_cast<std::size_t>(nss::plane_width(d.vi, plane)) * 2 + 3) & ~std::size_t{3};
+}
 
 // Frames a rolling chunk reads on each side of itself; the first of two
 // stages reaches 2R further.
@@ -289,7 +300,8 @@ void size_planes(Driver& d) {
         d.plane_offset[plane] = floats;
         floats += static_cast<std::size_t>(width) * height;
         d.plane_floats = std::max(d.plane_floats, static_cast<std::size_t>(width) * height);
-        const std::size_t row = (static_cast<std::size_t>(width) * sizeof(float) + 63) & ~std::size_t{63};
+        // External planes may be packed; all internal buffers remain F32.
+        const std::size_t row = (static_cast<std::size_t>(width) * d.vi.format.bytesPerSample + 63) & ~std::size_t{63};
         d.output_bytes += row * static_cast<std::size_t>(height) * fat_slices(d);
         for (GroupPlane* stage : {&d.planes[plane], &d.basic[plane]}) {
             stage->width = width;
@@ -301,6 +313,28 @@ void size_planes(Driver& d) {
         }
     }
     d.frame_floats = floats;
+    // Rolling uses per-unit F32 rings for input, guides and intermediate
+    // results. Only the finished chunk uses plane_offset: it can omit planes
+    // borrowed from the source even when a joint matcher reads all channels.
+    // Keep the nonempty layout if every plane is bypassed.
+    if (rolling(d) && (d.gpu || d.host16)) {
+        std::size_t stored = 0, largest = 0;
+        for (const Unit& u : d.units) {
+            const GroupPlane& p = d.planes[u.first];
+            if (!p.active) continue;
+            largest = std::max(largest, p.floats);
+            for (int c = 0; c < u.channels; ++c) {
+                if (!d.channel_out[c]) continue;
+                d.plane_offset[static_cast<std::size_t>(u.first + c)] = stored;
+                stored += p.floats;
+            }
+        }
+        if (stored) {
+            d.roll_device_store = true;
+            d.frame_floats = stored;
+            d.plane_floats = largest;
+        }
+    }
 }
 
 // The smallest batch a slot must hold (up to 1024 references) and the
@@ -351,13 +385,13 @@ std::size_t slot_fixed_bytes(const Driver& d) {
     const std::size_t nt = static_cast<std::size_t>(d.ntemp);
     // The plan assumes BAR uploads on a ReBAR device; without one the
     // inputs have a staging mirror. GPU frames need neither, nor readback.
-    const std::size_t inputs = frame_bytes(d) * nt * clips(d) * (d.gpu || d.device->rebar() ? 1 : 2);
+    const std::size_t inputs = frame_bytes(d) * nt * clips(d) * (d.host16 ? 3 : d.gpu || d.device->rebar() ? 1 : 2);
     const std::size_t cells = d.plane_floats * static_cast<std::size_t>(d.unit_channels) * nt;
     const std::size_t out = frame_bytes(d) * fat_slices(d);
     const std::size_t tables = d.units.size() * 2 * nt * sizeof(VkDeviceAddress);
     const std::size_t rounds = d.iters > 1 ? frame_bytes(d) * nt + d.units.size() * nt * sizeof(VkDeviceAddress) : 0;
     return inputs + (d.two_stage ? frame_bytes(d) : 0) + cells * 8 * 2 + d.plane_floats * 8 + out * (d.gpu ? 1 : 2) +
-           tables + rounds + 4096;
+           tables + rounds + (d.host16 ? frame_bytes(d) : 0) + 4096;
 }
 
 // The memory plan of spatial and legacy output: num_streams (unless given),
@@ -414,11 +448,14 @@ std::size_t roll_table_words(const Driver& d) {
 }
 // A slot: its states, the finish scratch, and per lane the tables and the
 // chunk's planes (or one unit the lanes share).
+std::size_t roll_staging_bytes(const Driver& d, bool together);
 std::size_t roll_slot_bytes(const Driver& d, bool per_unit, bool batch_out) {
-    const std::size_t out = batch_out ? 2 * chunk_bytes(d) : d.plane_floats * d.unit_channels * sizeof(float);
+    const std::size_t out = d.roll_device_store ? 0
+                          : batch_out ? 2 * chunk_bytes(d)
+                                      : d.plane_floats * d.unit_channels * sizeof(float);
     const std::size_t unit = d.plane_floats * d.unit_channels, nt = static_cast<std::size_t>(d.ntemp);
     const std::size_t rounds = d.iters > 1 ? unit * nt * (8 * 2 + sizeof(float)) + nt * sizeof(VkDeviceAddress) : 0;
-    return roll_bytes(d, per_unit) + d.plane_floats * 8 + out + 2 * roll_table_words(d) * 8 + rounds + 4096;
+    return roll_bytes(d, per_unit) + d.plane_floats * 8 + out + 2 * roll_table_words(d) * 8 + rounds + (d.host16 ? 2 * roll_staging_bytes(d, per_unit) : 0) + 4096;
 }
 // Host bytes of a staging set's uploads: every active unit's at its own size,
 // or one unit's at the largest size for units that take turns.
@@ -433,7 +470,7 @@ std::size_t roll_staging_bytes(const Driver& d, bool together) {
 // A staging set and what its request holds until the frame is out: two
 // output frames and a chunk store (as nss_cuda's SlotPlan::output).
 std::size_t roll_set_bytes(const Driver& d, bool together) {
-    return roll_staging_bytes(d, together) + 2 * d.output_bytes + chunk_bytes(d);
+    return roll_staging_bytes(d, together) + 2 * d.output_bytes + chunk_bytes(d) + (d.host16 ? 2 * frame_bytes(d) : 0);
 }
 
 // The memory plan of rolling output (as nss_cuda's plan_planes): the rolling
@@ -525,7 +562,11 @@ std::unique_ptr<GroupSlot> make_slot(Driver& d) {
     auto s = std::make_unique<GroupSlot>(d.device);
     const std::size_t nt = static_cast<std::size_t>(d.ntemp);
     s->inputs = PlaneStore(d.device, frame_bytes(d), d.ntemp * clips(d), d.budget,
-                           d.gpu ? UploadPlane::Mode::device : UploadPlane::Mode::automatic);
+                           (d.gpu || d.host16) ? UploadPlane::Mode::device : UploadPlane::Mode::automatic);
+    if (d.host16) {
+        s->packed_inputs = PlaneStore(d.device, frame_bytes(d), d.ntemp * clips(d), d.budget, UploadPlane::Mode::staging);
+        s->packed_out = Buffer(d.device, frame_bytes(d), Memory::Device, d.budget);
+    }
     if (d.two_stage) s->estimate = Buffer(d.device, frame_bytes(d), Memory::Device, d.budget);
     const std::size_t cells = d.plane_floats * static_cast<std::size_t>(d.unit_channels) * nt;
     s->num = Buffer(d.device, cells * 8, Memory::Device, d.budget);
@@ -590,11 +631,13 @@ std::unique_ptr<RollSlot> make_roll_slot(Driver& d) {
     }
     for (auto& lane : s->lanes) {
         lane = std::make_unique<RollLane>(d.device);
+        if (d.host16) lane->packed = Buffer(d.device, d.staging_bytes, Memory::Device, d.budget);
         lane->tables = Buffer(d.device, d.roll_table_words * 8, Memory::Device, d.budget);
-        if (d.roll_batch_out) lane->out = Buffer(d.device, chunk_bytes(d), Memory::Device, d.budget);
+        if (!d.roll_device_store && d.roll_batch_out)
+            lane->out = Buffer(d.device, chunk_bytes(d), Memory::Device, d.budget);
     }
     s->rows = Buffer(d.device, d.plane_floats * 8, Memory::Device, d.budget);
-    if (!d.roll_batch_out) {
+    if (!d.roll_device_store && !d.roll_batch_out) {
         s->out = Buffer(d.device, d.plane_floats * d.unit_channels * sizeof(float), Memory::Device, d.budget);
     }
     Batches b = make_batches(d);
@@ -740,6 +783,14 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         launch.scratch = buffers.scratch ? buffers.scratch.address() : 0;
         launch.channel_active = write;
         launch.fused = fixed;
+        // NVIDIA scheduling workaround for the dense G16 dispatch (RTX 5080).
+        // This is separate from the normal compute dependency after matching.
+        if (d.model == nss::Model::WNNM && d.device->caps().vendor_id == 0x10de &&
+            d.radius == 0 && p.block == 8 && p.group == 16 && p.step == 4 && p.range == 7) {
+            constexpr auto rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            memory_barrier(*d.device, commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw);
+        }
         d.launch(launch);
         // The next batch's matches and scratch reuse the buffers.
         compute_barrier(*d.device, commands);
@@ -911,6 +962,60 @@ bool written(const Driver& d, int plane) {
     return false;
 }
 
+// Transfer packed words, then decode into the existing F32 workspace.
+void unpack_host(Driver& d, Slot& slot, const VSFrame* frame, int plane,
+                 VkBuffer packed, VkDeviceAddress packed_address, VkDeviceSize packed_at,
+                 VkDeviceAddress output, std::size_t output_pitch, int height,
+                 const VSAPI* api) {
+    memory_barrier(*d.device, slot.commands(Slot::Compute), VK_PIPELINE_STAGE_2_COPY_BIT,
+                   VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+    d.host16->record16(slot.commands(Slot::Compute), frame, plane, false,
+                      packed_address + packed_at, packed_pitch(d, plane), output, output_pitch, output_pitch, height);
+    compute_barrier(*d.device, slot.commands(Slot::Compute));
+    slot.retain(frame, api);
+    (void)packed;
+}
+
+// Output conversion uses the requested frame's properties, including its range.
+void packed_results(Driver& d, Slot& slot, const Buffer& source, VkDeviceSize source_base,
+                    Buffer& packed, Buffer& readback, VSFrame* dst, const VSAPI* api, FrameTimer& timer) {
+    timer.compute_begin();
+    timer.download_begin();
+    VkCommandBuffer compute = slot.commands(Slot::Compute);
+    memory_barrier(*d.device, compute, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+    std::array<bool, 3> direct{};
+    for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
+        if (!written(d, plane)) continue;
+        const std::size_t offset = d.plane_offset[plane] * sizeof(float);
+        const std::size_t pitch = packed_pitch(d, plane);
+        const int height = nss::plane_height(d.vi, plane);
+        d.host16->record16(compute, dst, plane, true, source.address() + source_base + offset,
+                          static_cast<std::size_t>(nss::plane_width(d.vi, plane)) * sizeof(float),
+                          packed.address() + offset, pitch,
+                          static_cast<std::size_t>(nss::plane_width(d.vi, plane)) * sizeof(float), height);
+        const HostPlane host = d.frame_memory->pinned(dst, plane, api->getWritePtr(dst, plane),
+                                                     api->getStride(dst, plane), pitch);
+        direct[plane] = static_cast<bool>(host);
+        copy_buffer(*d.device, slot.commands(Slot::Download), packed.get(), offset,
+                    host ? host.buffer : readback.get(), host ? host.offset : offset, pitch * height);
+    }
+    memory_barrier(*d.device, slot.commands(Slot::Download), VK_PIPELINE_STAGE_2_COPY_BIT,
+                   VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    slot.retain(dst, api);
+    timer.download_end();
+    slot.submit();
+    timer.wait();
+    readback.invalidate();
+    for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
+        if (!written(d, plane) || direct[plane]) continue;
+        copy_rows(readback.as<std::uint8_t>() + d.plane_offset[plane] * sizeof(float),
+                  static_cast<std::ptrdiff_t>(packed_pitch(d, plane)), api->getWritePtr(dst, plane),
+                  api->getStride(dst, plane), static_cast<std::size_t>(nss::plane_width(d.vi, plane)) * 2,
+                  nss::plane_height(d.vi, plane));
+    }
+}
+
 std::size_t row_bytes(const Driver& d, int plane) {
     return static_cast<std::size_t>(nss::plane_width(d.vi, plane)) * sizeof(float);
 }
@@ -1002,6 +1107,24 @@ const VSFrame* frame_output(Driver* d, int n, VSFrameContext* ctx, VSCore* core,
                              s.inputs.region_bytes() * static_cast<std::size_t>(region) + offset, bytes, height);
                 return;
             }
+            if (d->host16) {
+                const std::size_t pitch = packed_pitch(*d, plane);
+                const auto* data = vsapi->getReadPtr(frame, plane);
+                const auto stride = vsapi->getStride(frame, plane);
+                const HostPlane host = d->frame_memory->pinned(frame, plane, data, stride, pitch);
+                timer.upload_begin();
+                if (host) s.packed_inputs.record_upload(slot.commands(Slot::Upload), region, offset, pitch * height,
+                                                        host.buffer, host.offset);
+                else {
+                    s.packed_inputs.write(region, offset, data, stride, nss::plane_width(d->vi, plane) * 2,
+                                          height, pitch);
+                    s.packed_inputs.record_upload(slot.commands(Slot::Upload), region, offset, pitch * height);
+                }
+                unpack_host(*d, slot, frame, plane, s.packed_inputs.buffer(), s.packed_inputs.address(),
+                            s.packed_inputs.region_bytes() * region + offset,
+                            s.inputs.address() + s.inputs.region_bytes() * region + offset, bytes, height, vsapi);
+                return;
+            }
             const std::uint8_t* data = vsapi->getReadPtr(frame, plane);
             const std::ptrdiff_t stride = vsapi->getStride(frame, plane);
             // The upload stage only where there are copies (BAR writes need none).
@@ -1031,6 +1154,9 @@ const VSFrame* frame_output(Driver* d, int n, VSFrameContext* ctx, VSCore* core,
         // frame.
         if (d->gpu) {
             gpu_results(*d, s, src, dst, timer);
+        } else if (d->host16) {
+            timer.upload_end();
+            packed_results(*d, slot, s.out, 0, s.packed_out, s.readback, dst, vsapi, timer);
         } else {
             timer.download_begin();
             VkCommandBuffer download = slot.commands(Slot::Download);
@@ -1290,6 +1416,7 @@ private:
 struct PlaneSource {
     HostPlane host;
     const VSFrame* gpu = nullptr;
+    const VSFrame* packed = nullptr;
 };
 using RollDirect = std::array<PlaneSource, 6>;
 
@@ -1298,7 +1425,7 @@ using RollDirect = std::array<PlaneSource, 6>;
 // * step) or the imported frame, into the ring buffers (the guide clip's
 // too).
 void record_uploads(Driver& d, Slot& slot, RollState& r, const RollTurn& turn, const Unit& u,
-                    const RollStaging& staging, const std::vector<RollDirect>& direct) {
+                    const RollStaging& staging, const std::vector<RollDirect>& direct, const Buffer& packed, const VSAPI* api) {
     VkCommandBuffer commands = slot.commands(Slot::Upload);
     const int ring = src_ring(d), channels = u.channels, nclips = clips(d);
     const std::size_t first = static_cast<std::size_t>(u.first);
@@ -1312,6 +1439,16 @@ void record_uploads(Driver& d, Slot& slot, RollState& r, const RollTurn& turn, c
             if (source.gpu) {
                 d.gpu->read(slot, Slot::Upload, source.gpu, u.first + c, device.get(), device.address(), to,
                             row_bytes(d, u.first), nss::plane_height(d.vi, u.first));
+                return;
+            }
+            if (source.packed) {
+                const std::size_t at = staging.base[first] + ((i * nclips + clip) * channels + c) * staging.step[first];
+                const auto pitch = packed_pitch(d, u.first + c);
+                const int height = nss::plane_height(d.vi, u.first + c);
+                copy_buffer(*d.device, commands, source.host ? source.host.buffer : staging.bytes.get(),
+                            source.host ? source.host.offset : at, packed.get(), at, pitch * height);
+                unpack_host(d, slot, source.packed, u.first + c, packed.get(), packed.address(), at,
+                            device.address() + to, row_bytes(d, u.first), height, api);
                 return;
             }
             if (const HostPlane& h = source.host) {
@@ -1512,20 +1649,19 @@ struct RollRun {
         for (int c = 0; c < u.channels; ++c) {
             if (!d.channel_out[c]) continue;
             const VkDeviceSize channel = static_cast<VkDeviceSize>(c) * plane_bytes();
-            // The chunk's planes wait in s.out at the store's layout and are
-            // downloaded together after the kernels; without room for that,
-            // s.out is one unit, copied into the store after each finish.
+            // GPU stores are shader-addressable. Otherwise the chunk waits
+            // in lane.out for download or uses s.out one unit at a time.
             const std::size_t plane = static_cast<std::size_t>(u.first + c);
             const VkDeviceSize in_store = static_cast<VkDeviceSize>(frame - start) * frame_bytes(d) +
                                           d.plane_offset[plane] * sizeof(float);
-            const Buffer& out = d.roll_batch_out ? lane.out : s.out;
-            const VkDeviceSize result = d.roll_batch_out ? in_store : channel;
+            const Buffer& out = d.roll_device_store ? store.bytes : (d.roll_batch_out ? lane.out : s.out);
+            const VkDeviceSize result = (d.roll_device_store || d.roll_batch_out) ? in_store : channel;
             const VkDeviceSize at = cell(c, frame % nt());
             d.aggregator->fixed_finish(commands, r.num.address() + at, r.den.address() + at, p.width, p.block,
                                        source.address() + channel, p.width, p.height, s.rows.address(),
                                        out.address() + result);
             compute_barrier(*d.device, commands);
-            if (!d.roll_batch_out) {
+            if (!d.roll_device_store && !d.roll_batch_out) {
                 before_copies(*d.device, commands);
                 copy_buffer(*d.device, commands, s.out.get(), result, store.bytes.get(), in_store, plane_bytes());
                 after_copies(*d.device, commands);  // the next finish overwrites s.out
@@ -1570,7 +1706,7 @@ void queue_units(Driver& d, const std::vector<RollTurn*>& turns, const std::vect
     for (std::size_t j = 0; j < turns.size(); ++j) {
         if (turns[j]->uploads.empty()) continue;
         timer.upload_begin();
-        record_uploads(d, lane.slot, *turns[j]->state, *turns[j], *units[j], staging, *direct[j]);
+        record_uploads(d, lane.slot, *turns[j]->state, *turns[j], *units[j], staging, *direct[j], lane.packed, vsapi);
     }
     timer.compute_begin();
     lane.slot.wait_for(Slot::Compute, computed.first, computed.second);
@@ -1598,7 +1734,7 @@ void queue_units(Driver& d, const std::vector<RollTurn*>& turns, const std::vect
                                              reinterpret_cast<const std::uint8_t*>(tables.data()) + at);
         }
     }
-    if (d.roll_batch_out) {
+    if (!d.roll_device_store && d.roll_batch_out) {
         timer.download_begin();
         VkCommandBuffer download = lane.slot.commands(Slot::Download);
         for (const Unit* u : units) {
@@ -1615,10 +1751,12 @@ void queue_units(Driver& d, const std::vector<RollTurn*>& turns, const std::vect
         }
         memory_barrier(*d.device, download, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-    } else {
+    } else if (!d.roll_device_store) {
         memory_barrier(*d.device, commands, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     }
+    // Direct store writes are consumed only after this submission's wait,
+    // behind gpu_rolling_output's same-queue memory barrier.
     // The imported frames the copies read stay referenced until the work is done.
     for (const VSFrame* f : held) lane.slot.retain(f, vsapi);
     timer.download_end();
@@ -1698,6 +1836,22 @@ std::shared_ptr<ChunkStore> compute_chunk(Driver* d, std::optional<SlotPool<Roll
                         used = true;
                         continue;
                     }
+                    if (d->host16) {
+                        auto& source = direct[j][i][static_cast<std::size_t>(clip) * channels + c];
+                        source.packed = f;
+                        const auto pitch = packed_pitch(*d, plane);
+                        source.host = d->frame_memory->pinned(f, plane, vsapi->getReadPtr(f, plane),
+                                                            vsapi->getStride(f, plane), pitch);
+                        if (!source.host) {
+                            const std::size_t at = base + ((i * nclips + clip) * channels + c) * region;
+                            copy_rows(vsapi->getReadPtr(f, plane), vsapi->getStride(f, plane),
+                                      g.bytes.as<std::uint8_t>() + at, static_cast<std::ptrdiff_t>(pitch),
+                                      nss::plane_width(d->vi, plane) * 2, height);
+                            g.bytes.flush(at, pitch * height);
+                        }
+                        used = true;
+                        continue;
+                    }
                     const std::uint8_t* data = vsapi->getReadPtr(f, plane);
                     const std::ptrdiff_t stride = vsapi->getStride(f, plane);
                     if (const HostPlane h = d->frame_memory->pinned(f, plane, data, stride, bytes)) {
@@ -1741,7 +1895,7 @@ std::shared_ptr<ChunkStore> compute_chunk(Driver* d, std::optional<SlotPool<Roll
     }
     // GPU frames: the store is device memory; the output frames take the
     // planes the device does not write from their source (rolling_output).
-    if (d->gpu) return store;
+    if (d->gpu || d->host16) return store;
     // The device's planes are visible to the host from here on. Planes the
     // device does not write are the source's: the host writes them only now
     // (writes before the invalidate would be undefined on memory that is not
@@ -1749,7 +1903,7 @@ std::shared_ptr<ChunkStore> compute_chunk(Driver* d, std::optional<SlotPool<Roll
     // written back over the download of a later chunk that reuses the store.
     store->bytes.invalidate();
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
-        if (written(*d, plane)) continue;
+        if (written(*d, plane) || d->host16) continue;
         for (int i = 0; i < count; ++i) {
             const VSFrame* f = frames.getFrameFilter(start + i, d->node, ctx);
             copy_rows(vsapi->getReadPtr(f, plane), vsapi->getStride(f, plane), store->plane(i, plane),
@@ -1812,6 +1966,18 @@ const VSFrame* rolling_output(Driver* d, int n, VSFrameContext* ctx, VSCore* cor
     nss::FrameScope frames(vsapi);
     const VSFrame* src = frames.getFrameFilter(n, d->node, ctx);
     if (d->gpu) return gpu_rolling_output(d, n, *chunk, *permit->slot, frames, src, core, vsapi);
+    if (d->host16) {
+        const VSFrame* from[3]{};
+        const int indices[3]{0, 1, 2};
+        for (int p = 0; p < d->vi.format.numPlanes; ++p) if (!written(*d, p)) from[p] = src;
+        VSFrame* dst = frames.newVideoFrame2(&d->vi.format, d->vi.width, d->vi.height, from, indices, src, core);
+        nss::stamp_contribution(dst, 0, n, d->model, vsapi);
+        FrameTimer timer(*permit->slot);
+        packed_results(*d, *permit->slot, chunk->bytes, static_cast<VkDeviceSize>(n - chunk->start) * chunk->frame_bytes,
+                       permit->packed, permit->readback, dst, vsapi, timer);
+        d->timing.add(timer.values());
+        return frames.keep(dst);
+    }
     VSFrame* dst = frames.newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
     nss::stamp_contribution(dst, 0, n, d->model, vsapi);
     frames.freeFrame(src);
@@ -1865,6 +2031,9 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
     d->mode = d->radius == 0 ? GroupMode::Spatial : d->mode;
     d->ntemp = 2 * d->radius + 1;
     d->vi_out = d->vi;
+    // Legacy numerator/denominator slices stay F32 through the adapter.
+    if (d->mode == GroupMode::Legacy && d->vi.format.bitsPerSample == 16)
+        throw std::logic_error(prefix(*d) + "legacy slices require a float intermediate");
     if (d->mode == GroupMode::Legacy) d->vi_out.height = nss::checked_fat_height(d->vi.height, d->radius);
     d->budget = nss::current_budget();
     if (d->channels > 1) {
@@ -1901,8 +2070,9 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
             d->basic[1].active = d->basic[2].active = false;
         }
     }
-    if (d->gpu_api) d->gpu = std::make_unique<GpuFrames>(d->device, vsapi);
-    d->frame_memory = std::make_unique<FrameMemory>(d->device, core, vsapi);
+    if (d->gpu_api) d->gpu = std::make_unique<GpuFrames>(d->device, vsapi, d->vi.format.bitsPerSample == 16);
+    else d->frame_memory = std::make_unique<FrameMemory>(d->device, core, vsapi);
+    if (!d->gpu && d->vi.format.bitsPerSample == 16) d->host16 = std::make_unique<GpuFrames>(d->device, vsapi, true);
     size_planes(*d);
     if (rolling(*d)) {
         plan_rolling(*d);
@@ -1910,6 +2080,9 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
         plan_frames(*d);
     }
     d->matcher = std::make_unique<Matcher>(d->device);
+    // All WNNM planes use the same block step.
+    if (d->model == nss::Model::WNNM && d->device->caps().vendor_id == 0x10de)
+        d->matcher->enable_wnnm_seed7(d->planes[0].step);
     if (d->column_match) d->column_matcher = std::make_unique<ColumnMatcher>(d->device);
     if (d->square_match) d->square_matcher = std::make_unique<SquareMatcher>(d->device);
     d->aggregator = std::make_unique<Aggregator>(d->device);
@@ -1943,7 +2116,7 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
             const std::size_t owned = d->budget->snapshot().owned;
             std::size_t store = 0;
             {
-                const Buffer probe(d->device, chunk_bytes(*d), d->gpu ? Memory::Device : Memory::Readback, d->budget);
+                const Buffer probe(d->device, chunk_bytes(*d), (d->gpu || d->host16) ? Memory::Device : Memory::Readback, d->budget);
                 store = d->budget->snapshot().owned - owned;
             }
             // Per staging set a store being made and two output frames, and the cache at its starting size.
@@ -1959,7 +2132,7 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
         std::array<std::size_t, 3> offsets{};
         for (int plane = 0; plane < 3; ++plane) offsets[plane] = d->plane_offset[plane] * sizeof(float);
         // GPU frames: the stores stay on the device (output frames are copied out there).
-        const Memory store_memory = d->gpu ? Memory::Device : Memory::Readback;
+        const Memory store_memory = (d->gpu || d->host16) ? Memory::Device : Memory::Readback;
         d->cache.configure(d->rolling.rolling_chunk, frame_bytes(*d), offsets, d->cache_size, d->cache_cap,
                            [device = d->device, budget = d->budget, store_memory](std::size_t bytes) {
                                return Buffer(device, bytes, store_memory, budget);
@@ -1972,7 +2145,11 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
     std::vector<std::unique_ptr<Driver::OutputPermit>> permits;
     for (std::size_t i = 0; i < d->permits; ++i) {
         permits.push_back(std::make_unique<Driver::OutputPermit>());
-        if (d->gpu && rolling(*d)) permits.back()->slot = std::make_unique<Slot>(d->device);
+        if ((d->gpu || d->host16) && rolling(*d)) permits.back()->slot = std::make_unique<Slot>(d->device);
+        if (d->host16 && rolling(*d)) {
+            permits.back()->packed = Buffer(d->device, frame_bytes(*d), Memory::Device, d->budget);
+            permits.back()->readback = Buffer(d->device, frame_bytes(*d), Memory::Readback, d->budget);
+        }
     }
     d->outputs = std::make_unique<SlotPool<Driver::OutputPermit>>(std::move(permits));
     d->device->save_pipeline_cache();

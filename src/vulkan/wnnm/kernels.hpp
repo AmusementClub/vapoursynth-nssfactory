@@ -44,7 +44,7 @@ public:
     explicit WnnmKernels(std::shared_ptr<Device> device) : device_(std::move(device)) {}
 
     // Creates the pipelines of a group size (at filter creation).
-    void prepare(int group);
+    void prepare(int group, bool residual = false);
     // Records the filtering of args.batch groups into `commands` (compute),
     // with the barriers between its kernels.
     void filter(VkCommandBuffer commands, const WnnmGroupArgs& args);
@@ -58,7 +58,7 @@ public:
 private:
     // A kernel by name; `lanes`: the warp layer's segment (0: no warp
     // operations, the driver's subgroup size).
-    const Pipeline& pipeline(const std::string& name, int lanes);
+    const Pipeline& pipeline(const std::string& name, int lanes, bool uncentered = false);
     void dispatch(VkCommandBuffer commands, const Pipeline& p, const void* push, std::uint32_t groups) const;
 
     std::shared_ptr<Device> device_;

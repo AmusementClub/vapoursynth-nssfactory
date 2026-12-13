@@ -43,6 +43,12 @@ target_link_libraries(test_vk_warp PRIVATE nss_vk_core)
 add_test(NAME test_vk_warp COMMAND test_vk_warp)
 set_tests_properties(test_vk_warp PROPERTIES LABELS vk SKIP_RETURN_CODE 77)
 
+# G8 Gram rows at the preferred native width, wave64 where supported, and emulated.
+add_executable(test_vk_gram_rows test_vk_gram_rows.cpp)
+target_link_libraries(test_vk_gram_rows PRIVATE nss_vk_core)
+add_test(NAME test_vk_gram_rows COMMAND test_vk_gram_rows)
+set_tests_properties(test_vk_gram_rows PROPERTIES LABELS vk SKIP_RETURN_CODE 77)
+
 # Lane matchers against the CPU matcher (V3; needs the CPU tree).
 if(TARGET nss_cpu)
   add_executable(test_vk_match test_vk_match.cpp)
@@ -98,6 +104,13 @@ if(NOT Python3_Interpreter_FOUND)
 endif()
 
 set(NSS_VK_PLUGIN "$<TARGET_FILE:nss_vk>")
+set(_format16_args --plugin "${NSS_VK_PLUGIN}" --ns nss_vk)
+if(TARGET nss)
+  list(APPEND _format16_args --cpu "$<TARGET_FILE:nss>")
+endif()
+add_test(NAME test_vk_format16
+         COMMAND ${Python3_EXECUTABLE} "${PROJECT_SOURCE_DIR}/tests/test_gpu_format16.py" ${_format16_args})
+set_tests_properties(test_vk_format16 PROPERTIES LABELS vk SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_test(NAME test_vk_backend
          COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_vk_backend.py" --plugin "${NSS_VK_PLUGIN}")
 # D21 parity against the CPU golden. Filters still pending in
@@ -141,6 +154,10 @@ add_test(NAME test_vk_stress
                  --plugin "${NSS_VK_PLUGIN}")
 set_tests_properties(test_vk_stress PROPERTIES LABELS vk SKIP_RETURN_CODE 77 TIMEOUT 600)
 if(NSS_VK_GPU_FRAMES_PYTHON)
+  add_test(NAME test_vk_format16_resident
+           COMMAND ${NSS_VK_GPU_FRAMES_PYTHON} "${PROJECT_SOURCE_DIR}/tests/test_gpu_format16.py"
+                   ${_format16_args} --gpu)
+  set_tests_properties(test_vk_format16_resident PROPERTIES LABELS vk SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_test(NAME test_vk_gpu_frames_r8x
            COMMAND ${NSS_VK_GPU_FRAMES_PYTHON} "${CMAKE_CURRENT_SOURCE_DIR}/test_vk_gpu_frames.py" ${_nss_vk_gpu_args})
   set_tests_properties(test_vk_gpu_frames_r8x PROPERTIES LABELS vk SKIP_RETURN_CODE 77)

@@ -16,6 +16,7 @@
 // through BAR memory or staging and read back, or copied directly under
 // vapoursynth-classic (FrameMemory); GPU frames (VapourSynth R80+, D29) are
 // copied on VapourSynth's device (GpuFrames).
+#include "vulkan/common/format_filter.hpp"
 #include "frontend/ownership.hpp"
 #include "frontend/pnlm_args.hpp"
 #include "frontend/validate.hpp"
@@ -23,6 +24,7 @@
 #include "vulkan/runtime/context.hpp"
 #include "vulkan/runtime/frame_memory.hpp"
 #include "vulkan/runtime/gpu_frames.hpp"
+#include "vulkan/runtime/host16.hpp"
 #include "vulkan/runtime/memory.hpp"
 #include "vulkan/runtime/pipeline.hpp"
 #include "vulkan/runtime/slot.hpp"
@@ -102,6 +104,7 @@ struct PnlmSlot {
     Buffer est;       // the estimates of a plane's references
     Buffer keys;      // the key path: keys, then counts (empty when fused)
     Buffer out;       // the filtered planes at the frame layout
+    Buffer packed_out;
     Buffer readback;  // CPU frames: what the copies did not write into the frame
     explicit PnlmSlot(std::shared_ptr<Device> device) : slot(std::move(device)) {}
     void settle() noexcept { slot.settle(); }
@@ -123,13 +126,14 @@ struct PnlmData : nss::PnlmParams {
     std::size_t keys_bytes = 0;  // of the largest plane (0: fused)
     Pipeline match, weight, gather;
     WindowCache window;
+    PlaneStore packed_window;
     std::unique_ptr<SlotPool<PnlmSlot>> pool;
     struct OutputPermit {
         void settle() noexcept {}
     };
     std::unique_ptr<SlotPool<OutputPermit>> outputs;
     TimingStats timing;
-    std::unique_ptr<GpuFrames> gpu;
+    std::unique_ptr<GpuFrames> gpu, host16;
     // Last: destroyed first, so that its imports go before the device can.
     std::unique_ptr<FrameMemory> frame_memory;
 };
@@ -186,6 +190,12 @@ void write_frame(PnlmData& d, const WindowFrame& f, const VSFrame* frame, const 
             uploads.push_back({f.region, c, {}, frame, true});
             continue;
         }
+        if (d.host16) {
+            const auto host = stage_host16(d.packed_window, *d.frame_memory, frame, plane, f.region,
+                                           d.offset[c] * sizeof(float), width_of(d, c), height_of(d, c), vsapi);
+            uploads.push_back({f.region, c, host, frame, false});
+            continue;
+        }
         const std::uint8_t* data = vsapi->getReadPtr(frame, plane);
         const std::ptrdiff_t stride = vsapi->getStride(frame, plane);
         if (const HostPlane source = d.frame_memory->pinned(frame, plane, data, stride, row_bytes(d, c))) {
@@ -206,7 +216,10 @@ void record_uploads(const PnlmData& d, const std::vector<PlaneUpload>& uploads, 
     for (const PlaneUpload& u : uploads) {
         const std::size_t offset = d.offset[u.c] * sizeof(float);
         const std::size_t bytes = row_bytes(d, u.c) * static_cast<std::size_t>(height_of(d, u.c));
-        if (u.gpu) {
+        if (d.host16) {
+            record_host16(*d.host16, d.packed_window, store, u.source, u.frame, d.planes[u.c], u.region, offset,
+                          width_of(d, u.c), height_of(d, u.c), slot, vsapi);
+        } else if (u.gpu) {
             d.gpu->read(slot, Slot::Upload, u.frame, d.planes[u.c], store.buffer(), store.address(),
                         store.region_bytes() * static_cast<std::size_t>(u.region) + offset, row_bytes(d, u.c),
                         height_of(d, u.c));
@@ -352,6 +365,15 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         timer.next_stage();
     }
 
+    if (d->host16) {
+        compute_barrier(*d->device, slot.commands(Slot::Compute));
+        for (int c = 0; c < d->count; ++c) {
+            const auto at = d->offset[c] * sizeof(float);
+            d->host16->record16(slot.commands(Slot::Compute), dst, d->planes[c], true,
+                               s.out.address() + at, row_bytes(*d, c), s.packed_out.address() + at,
+                               host16_pitch(width_of(*d, c)), row_bytes(*d, c), height_of(*d, c));
+        }
+    }
     // Results: into the GPU frame or the imported frame, else the readback buffer.
     timer.download_begin();
     std::array<bool, 3> direct{};
@@ -367,15 +389,15 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             const int plane = d->planes[c];
             const std::size_t at = d->offset[c] * sizeof(float);
             const HostPlane imported = d->frame_memory->pinned(dst, plane, vsapi->getWritePtr(dst, plane),
-                                                               vsapi->getStride(dst, plane), row_bytes(*d, c));
+                                                               vsapi->getStride(dst, plane), d->host16 ? host16_pitch(width_of(*d, c)) : row_bytes(*d, c));
             if (imported && !retained) {
                 slot.retain(dst, vsapi);
                 retained = true;
             }
             direct[static_cast<std::size_t>(c)] = static_cast<bool>(imported);
             const VkBufferCopy region{at, imported ? imported.offset : at,
-                                      row_bytes(*d, c) * static_cast<std::size_t>(height_of(*d, c))};
-            d->device->vk().vkCmdCopyBuffer(download, s.out.get(), imported ? imported.buffer : s.readback.get(), 1,
+                                      (d->host16 ? host16_pitch(width_of(*d, c)) : row_bytes(*d, c)) * static_cast<std::size_t>(height_of(*d, c))};
+            d->device->vk().vkCmdCopyBuffer(download, d->host16 ? s.packed_out.get() : s.out.get(), imported ? imported.buffer : s.readback.get(), 1,
                                             &region);
         }
         VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -395,7 +417,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         for (int c = 0; c < d->count; ++c) d->gpu->publish(slot, dst, d->planes[c]);
     }
     if (staged) {
-        const auto uploaded = slot.done(Slot::Upload);
+        const auto uploaded = slot.done(d->host16 ? Slot::Compute : Slot::Upload);
         window.mark_queued(uploaded.first, uploaded.second);
     }
     window.read_by(slot.done(Slot::Compute));
@@ -407,8 +429,8 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             if (direct[static_cast<std::size_t>(c)]) continue;
             const int plane = d->planes[c];
             copy_rows(s.readback.as<std::uint8_t>() + d->offset[c] * sizeof(float),
-                      static_cast<std::ptrdiff_t>(row_bytes(*d, c)), vsapi->getWritePtr(dst, plane),
-                      vsapi->getStride(dst, plane), row_bytes(*d, c), height_of(*d, c));
+                      static_cast<std::ptrdiff_t>(d->host16 ? host16_pitch(width_of(*d, c)) : row_bytes(*d, c)), vsapi->getWritePtr(dst, plane),
+                      vsapi->getStride(dst, plane), width_of(*d, c) * (d->host16 ? 2 : sizeof(float)), height_of(*d, c));
         }
     }
     for (const VSFrame* f : sources) frames.freeFrame(f);
@@ -426,14 +448,15 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     auto d = std::make_unique<PnlmData>();
     d->node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     d->vi = *vsapi->getVideoInfo(d->node);
-    static_cast<nss::PnlmParams&>(*d) = nss::frontend::parse_pnlm(vsapi, in, d->vi, "nss_vk");
+    const auto working = nss::frontend::working_info(d->vi, core, vsapi);
+    static_cast<nss::PnlmParams&>(*d) = nss::frontend::parse_pnlm(vsapi, in, working, "nss_vk");
     d->backend = parse_backend_args(vsapi, in, "PNLM");
     const VSVULKANAPI* gpu_api = take_clips("PNLM", {{"clip", &d->node}}, core, vsapi);
     d->device = gpu_api ? acquire_core_device(d->backend, "PNLM", core, vsapi, gpu_api)
                         : acquire_device(d->backend.device_id, "PNLM", core, vsapi);
     d->budget = nss::current_budget();
-    if (gpu_api) d->gpu = std::make_unique<GpuFrames>(d->device, vsapi);
-    d->frame_memory = std::make_unique<FrameMemory>(d->device, core, vsapi);
+    if (gpu_api) d->gpu = std::make_unique<GpuFrames>(d->device, vsapi, d->vi.format.bitsPerSample == 16);
+    else d->frame_memory = std::make_unique<FrameMemory>(d->device, core, vsapi);
     d->window.filter = "nss_vk.PNLM";
 
     std::size_t est = 0;
@@ -463,20 +486,23 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     d->frame_floats = d->offset[d->count];
 
+    if (!d->gpu && d->vi.format.bitsPerSample == 16) d->host16 = std::make_unique<GpuFrames>(d->device, vsapi, true);
+
     // The plan (as NLM's tile path): a cache of the window and a frame for
     // each slot, num_streams slots and kExtraSlots more, kExtraOutputs output
     // frames beyond them; under a limit the extras go first, then cache frames.
     const bool staged = !d->gpu && !d->device->rebar();
     std::size_t output_bytes = 0;
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
-        if (d->sigma[plane] == 0.f) continue;  // shared with the source
-        const std::size_t row = (static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float) + 63) & ~std::size_t{63};
+        // FrameScope accounts for every output plane, including shared ones.
+        const std::size_t bytes = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * d->vi.format.bytesPerSample;
+        const std::size_t row = (bytes + 63) & ~std::size_t{63};
         output_bytes += row * static_cast<std::size_t>(nss::plane_height(d->vi, plane));
     }
     const std::size_t window = std::min<std::size_t>(2 * static_cast<std::size_t>(d->d) + 1,
                                                      static_cast<std::size_t>(std::max(d->vi.numFrames, 1)));
     const std::size_t slot_bytes = kParamsStride * 3 + std::max<std::size_t>(est, 4) + d->keys_bytes +
-                                   frame_bytes(*d) * (d->gpu ? 1 : 2);
+                                   frame_bytes(*d) * (d->host16 ? 3 : d->gpu ? 1 : 2);
     const std::size_t limit = d->budget ? d->budget->snapshot().limit : SIZE_MAX;
     // Without num_streams: three for d <= 1, one beyond (1080p gray R81, d =
     // 2, a = 2, one / two / three streams: GPU frames 1207 / 1205 / 1200 fps,
@@ -486,7 +512,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                                                       : (d->d <= 1 ? 3 : 1);
     std::size_t slots = 0, extra_outputs = 0, cached = 0;
     const auto plan_bytes = [&] {
-        return frame_bytes(*d) * cached * (staged ? 2 : 1) + slot_bytes * slots + (slots + extra_outputs) * output_bytes;
+        return frame_bytes(*d) * cached * (d->host16 ? 3 : staged ? 2 : 1) + slot_bytes * slots + (slots + extra_outputs) * output_bytes;
     };
     const auto fit = [&] {
         slots = streams + kExtraSlots;
@@ -521,7 +547,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     d->gather = Pipeline(d->device, {"pnlm_gather" + qs, sizeof(GatherPush), 0, {}});
     d->window.store = PlaneStore(d->device, frame_bytes(*d), static_cast<int>(cached), d->budget,
-                                 d->gpu ? UploadPlane::Mode::device : UploadPlane::Mode::automatic);
+                                 (d->gpu || d->host16) ? UploadPlane::Mode::device : UploadPlane::Mode::automatic);
+    if (d->host16) d->packed_window = PlaneStore(d->device, frame_bytes(*d), static_cast<int>(cached), d->budget,
+                                                   UploadPlane::Mode::staging);
     for (std::size_t i = 0; i < cached; ++i) {
         auto frame = std::make_unique<WindowFrame>();
         frame->region = static_cast<int>(i);
@@ -533,6 +561,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         s->params = Buffer(d->device, kParamsStride * 3, Memory::Device, d->budget);
         s->est = Buffer(d->device, std::max<std::size_t>(est, 4), Memory::Device, d->budget);
         if (d->keys_bytes) s->keys = Buffer(d->device, d->keys_bytes, Memory::Device, d->budget);
+        if (d->host16) s->packed_out = Buffer(d->device, frame_bytes(*d), Memory::Device, d->budget);
         s->out = Buffer(d->device, frame_bytes(*d), Memory::Device, d->budget);
         if (!d->gpu) s->readback = Buffer(d->device, frame_bytes(*d), Memory::Readback, d->budget);
         leases.push_back(std::move(s));
@@ -556,7 +585,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_pnlm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kPnlmSignature), gpu_frames);
-    vspapi->registerFunction("PNLM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("PNLM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

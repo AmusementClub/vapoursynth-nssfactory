@@ -97,6 +97,10 @@ public:
     void force_emulation(bool on) noexcept { force_emulation_ = on; }
     // Tests and benchmarks: the lane kernels where the window kernel would run.
     void disable_window(bool on) noexcept { disable_window_ = on; }
+    void enable_wnnm_seed7(int step) noexcept {
+        wnnm_seed7_ = true;
+        split_pair_ = step == 8;
+    }
     // Tests: rows of at most `x` workgroups (default 65535), so that small
     // searches take the multi-row dispatch.
     void limit_groups_x(int x) noexcept { max_groups_x_ = x; }
@@ -115,6 +119,7 @@ private:
 
     std::shared_ptr<Device> device_;
     bool force_emulation_ = false, disable_window_ = false;
+    bool wnnm_seed7_ = false, split_pair_ = false;
     // Dispatches wider than this go in rows (common/warp.glsl's w_workgroup,
     // match_block.comp's main): 65535 is the smallest
     // maxComputeWorkGroupCount Vulkan allows.

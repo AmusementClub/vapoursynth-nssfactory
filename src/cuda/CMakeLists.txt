@@ -114,6 +114,7 @@ set(NSS_CUDA_EXACT_SOURCES
   bm4d/kernels.cu
   da3d/kernels.cu
   pnlm/kernels.cu
+  runtime/format16_kernel.cu
 )
 set(NSS_CUDA_CLASSIFIED ${NSS_CUDA_IEEE_SOURCES} ${NSS_CUDA_EXACT_SOURCES})
 set(_nss_cuda_dedup ${NSS_CUDA_CLASSIFIED})
@@ -141,6 +142,7 @@ set_source_files_properties(${NSS_CUDA_EXACT_SOURCES} PROPERTIES
 set(NSS_CUDA_RUNTIME_SOURCES
   runtime/context.cpp
   runtime/device.cpp
+  runtime/format16.cpp
   runtime/frame_io.cpp
   runtime/frame_memory.cpp
   runtime/gpu_frames.cpp

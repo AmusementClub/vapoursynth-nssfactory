@@ -5,12 +5,14 @@
 // A chunk's frames are uploaded once; each tile volume is gathered, filtered
 // and its kept part scattered into the chunk's output frames on the device;
 // the finished chunk is downloaded and cached for its other frames.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/bm4d/kernels.hpp"
 #include "cuda/runtime/context.hpp"
 #include "cuda/runtime/frame_io.hpp"
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "cuda/runtime/memory.hpp"
+#include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/nvtx.hpp"
 #include "cuda/runtime/stream_pool.hpp"
 #include "cuda/runtime/vs_api.hpp"
@@ -45,15 +47,19 @@ constexpr int kVolumeFrames = nss::kBm4dChunk + 2 * nss::kBm4dChunkPad;
 struct ChunkStore {
     int first = 0, count = 0;
     nss::ResourceVector<float> data;
+    nss::ResourceVector<std::uint16_t> packed_data;
+    bool packed = false;
     DeviceBuffer device;
     std::size_t frame_size = 0;
     std::size_t plane_offset[3]{};
-    float* plane(int frame, int plane) {
+    void* plane(int frame, int plane) {
         if (device.get()) return device.as<float>() + frame * frame_size + plane_offset[plane];
+        if (packed) return packed_data.data() + frame * frame_size + plane_offset[plane];
         return data.data() + frame * frame_size + plane_offset[plane];
     }
-    const float* plane(int frame, int plane) const {
+    const void* plane(int frame, int plane) const {
         if (device.get()) return device.as<float>() + frame * frame_size + plane_offset[plane];
+        if (packed) return packed_data.data() + frame * frame_size + plane_offset[plane];
         return data.data() + frame * frame_size + plane_offset[plane];
     }
 };
@@ -68,6 +74,7 @@ struct Bm4dData : nss::Bm4dParams {
     std::size_t frame_size = 0;
     std::size_t max_plane = 0;
     int max_pw = 0;
+    bool packed_host = false;
     // Two slots of input frames: a chunk uploads into its slot (chunk index
     // parity) while the other slot's chunk runs its tiles. The tiles and the
     // download run one chunk at a time (device_mu) on the shared work and
@@ -79,6 +86,7 @@ struct Bm4dData : nss::Bm4dParams {
         std::unique_ptr<GpuStream> gpu;
         DeviceBuffer frames;   // kVolumeFrames planes of max_plane floats (the clip's frames if fewer)
         DeviceBuffer in_ptrs;
+        DeviceBuffer packed;  // one 16-bit host plane, reused on this slot's stream
         PinnedBuffer staging;  // one plane
     };
     Slot slots[2];
@@ -208,6 +216,7 @@ std::shared_ptr<ChunkStore> compute_chunk(Bm4dData* d, int first, int count, int
     store->first = first;
     store->count = count;
     store->frame_size = d->frame_size;
+    store->packed = d->packed_host;
     std::copy(std::begin(d->plane_offset), std::end(d->plane_offset), std::begin(store->plane_offset));
     const std::size_t chunk_frames = static_cast<std::size_t>(std::min(nss::kBm4dChunk, d->vi.numFrames));
     if (d->gpu) {
@@ -215,6 +224,9 @@ std::shared_ptr<ChunkStore> compute_chunk(Bm4dData* d, int first, int count, int
             store->device = DeviceBuffer(d->frame_size * chunk_frames * sizeof(float), d->budget);
         }
         store->data.clear();
+    } else if (d->packed_host) {
+        if (store->packed_data.size() < d->frame_size * static_cast<std::size_t>(count))
+            store->packed_data.resize(d->frame_size * chunk_frames);
     } else if (store->data.size() < d->frame_size * static_cast<std::size_t>(count)) {
         store->data.resize(d->frame_size * chunk_frames);
     }
@@ -255,13 +267,10 @@ std::shared_ptr<ChunkStore> compute_chunk(Bm4dData* d, int first, int count, int
         const int pw = nss::plane_width(d->vi, plane), ph = nss::plane_height(d->vi, plane);
         const std::size_t row = static_cast<std::size_t>(pw) * sizeof(float);
         if (d->sigma[plane] == 0.f) {
+            if (sl.gpu || d->packed_host) continue;  // raw copy at output, no F32 round trip
             for (int f = 0; f < count; ++f) {
                 const VSFrame* src = frames[static_cast<std::size_t>(first + f - v0)];
-                if (sl.gpu) {
-                    sl.gpu->read(src, plane, store->plane(f, plane), row, row, ph);
-                } else {
-                    vsh::bitblt(store->plane(f, plane), row, vsapi->getReadPtr(src, plane), vsapi->getStride(src, plane), row, ph);
-                }
+                vsh::bitblt(store->plane(f, plane), row, vsapi->getReadPtr(src, plane), vsapi->getStride(src, plane), row, ph);
             }
             continue;
         }
@@ -275,6 +284,16 @@ std::shared_ptr<ChunkStore> compute_chunk(Bm4dData* d, int first, int count, int
                 float* device = sl.frames.as<float>() + static_cast<std::size_t>(z) * d->max_plane;
                 if (sl.gpu) {
                     sl.gpu->read(f, plane, device, row, row, ph);
+                    continue;
+                }
+                if (d->packed_host) {
+                    const bool direct = d->frame_memory->pinned(f, plane);
+                    if (!direct) {
+                        if (staged) sl.stream->synchronize();
+                        stage_plane(vsapi->getReadPtr(f, plane), vsapi->getStride(f, plane), row / 2, ph, staging);
+                        staged = true;
+                    }
+                    unpack_host16(f, plane, d->vi.format, vsapi, staging, direct, sl.packed.get(), device, pw, ph, io);
                     continue;
                 }
                 if (d->frame_memory->pinned(f, plane)) {
@@ -323,6 +342,14 @@ std::shared_ptr<ChunkStore> compute_chunk(Bm4dData* d, int first, int count, int
                 const float* result = d->outputs.as<float>() + static_cast<std::size_t>(f) * d->max_plane;
                 if (sl.gpu) {
                     NSS_CUDA_CHECK(cudaMemcpyAsync(store->plane(f, plane), result, row * ph, cudaMemcpyDeviceToDevice, io));
+                } else if (d->packed_host) {
+                    // Range follows this output frame, including when properties
+                    // vary inside a chunk. The source window stays alive here.
+                    const VSFrame* source = frames[static_cast<std::size_t>(first + f - v0)];
+                    pack_host16(source, plane, d->vi.format, vsapi, result, sl.packed.get(), pw, ph, io);
+                    begin_download(sl.packed.get(), row / 2, row / 2, ph, staging, io);
+                    sl.stream->synchronize();
+                    finish_download(staging, row / 2, ph, store->plane(f, plane), static_cast<std::ptrdiff_t>(row / 2));
                 } else {
                     begin_download(result, row, row, ph, staging, io);
                     sl.stream->synchronize();
@@ -339,6 +366,12 @@ std::shared_ptr<ChunkStore> compute_chunk(Bm4dData* d, int first, int count, int
 const VSFrame* getFrame(int n, int activation, void* instance, void** frame_data, VSFrameContext* ctx, VSCore* core,
                         const VSAPI* vsapi) {
     auto* d = static_cast<Bm4dData*>(instance);
+    // No active volume means there are no compute slots. The original
+    // frame already has the requested format and residency.
+    if (!d->slots[0].stream) {
+        if (activation == arInitial) vsapi->requestFrameFilter(n, d->node, ctx);
+        return activation == arAllFramesReady ? vsapi->getFrameFilter(n, d->node, ctx) : nullptr;
+    }
     int first, count, v0, v1;
     chunk_window(d, n, &first, &count, &v0, &v1);
     bool lookahead = n - first >= nss::kBm4dChunk / 4 && first + nss::kBm4dChunk < d->vi.numFrames;
@@ -478,20 +511,33 @@ const VSFrame* getFrame(int n, int activation, void* instance, void** frame_data
     const VSFrame* src = get(n);
     VSFrame* dst = d->gpu ? d->gpu->new_frame(frames_owned, &d->vi.format, d->vi.width, d->vi.height, src)
                           : frames_owned.newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
+    StreamDrain drain{permit->stream.get(), permit->gpu != nullptr};
     if (permit->gpu) permit->gpu->begin();
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
         const int pw = nss::plane_width(d->vi, plane), ph = nss::plane_height(d->vi, plane);
         const std::size_t row = static_cast<std::size_t>(pw) * sizeof(float);
-        const float* local = result->plane(n - result->first, plane);
+        if (permit->gpu && d->sigma[plane] == 0.f) {
+            permit->gpu->copy_plane(src, dst, plane);
+            permit->gpu->publish(dst, &plane, 1);
+            continue;
+        }
+        const std::size_t host_row = d->packed_host ? row / 2 : row;
+        if (d->packed_host && d->sigma[plane] == 0.f) {
+            vsh::bitblt(vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), vsapi->getReadPtr(src, plane),
+                        vsapi->getStride(src, plane), host_row, ph);
+            continue;
+        }
+        const void* local = result->plane(n - result->first, plane);
         if (permit->gpu) {
             permit->gpu->write(local, row, dst, plane, row, ph);
             permit->gpu->publish(dst, &plane, 1);
         } else {
             vsh::bitblt(vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), local,
-                        static_cast<std::ptrdiff_t>(row), row, ph);
+                        static_cast<std::ptrdiff_t>(host_row), host_row, ph);
         }
     }
     if (permit->gpu) permit->stream.synchronize();
+    drain.armed = false;
     frames_owned.freeFrame(src);
     return frames_owned.keep(dst);
 }
@@ -512,6 +558,7 @@ void VS_CC freeFilter(void* instance, VSCore*, const VSAPI*) {
             sl.stream.reset();
             sl.frames.reset();
             sl.in_ptrs.reset();
+            sl.packed.reset();
             sl.staging.reset();
         }
         d->volume.reset();
@@ -529,7 +576,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     Bm4dData& d = *data;
     d.node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     d.vi = *vsapi->getVideoInfo(d.node);
-    static_cast<nss::Bm4dParams&>(d) = nss::frontend::parse_bm4d(vsapi, in, d.vi, "nss_cuda");
+    const auto working = nss::frontend::working_info(d.vi, core, vsapi);
+    static_cast<nss::Bm4dParams&>(d) = nss::frontend::parse_bm4d(vsapi, in, working, "nss_cuda");
     const VSVULKANAPI* gpu_api = take_clips("BM4D", {{"clip", &d.node}}, core, vsapi);
     d.backend = parse_backend_args(vsapi, in, "BM4D");
     d.device = gpu_api ? acquire_core_device(d.backend, "BM4D", core, vsapi, gpu_api)
@@ -537,9 +585,11 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     d.budget = nss::current_budget();
     if (gpu_api) d.gpu = std::make_shared<GpuFrames>(core, gpu_api, vsapi);
     d.frame_memory = std::make_unique<FrameMemory>(core, vsapi);
+    d.packed_host = !d.gpu && d.vi.format.bytesPerSample == 2;
     std::size_t max_volume = 0, work = 0;
     for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
         const int pw = nss::plane_width(d.vi, plane), ph = nss::plane_height(d.vi, plane);
+        if ((d.gpu || d.packed_host) && d.sigma[plane] == 0.f) continue;
         d.plane_offset[plane] = d.frame_size;
         d.frame_size += static_cast<std::size_t>(pw) * ph;
         d.max_plane = std::max(d.max_plane, static_cast<std::size_t>(pw) * ph);
@@ -552,6 +602,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         work = std::max(work, bm4d_volume_work_bytes(t, h, w));
     }
     const std::size_t plane_bytes = d.max_plane * sizeof(float);
+    const std::size_t host_sample = d.packed_host ? sizeof(std::uint16_t) : sizeof(float);
+    const std::size_t host_plane_bytes = d.max_plane * host_sample;
     const int slot_count = d.vi.numFrames > nss::kBm4dChunk ? 2 : 1;
     // Host chunk stores: stores are kept for reuse, so as many as were ever
     // in use at once: the cache's, the prefetched ones and one per compute
@@ -559,20 +611,20 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // the clip's frames at most; the output permits' frames (rows at most
     // 64-byte aligned) and the slots' pinned staging.
     const int chunk_frames = std::min(nss::kBm4dChunk, d.vi.numFrames);
-    const std::size_t store_bytes = d.frame_size * chunk_frames * sizeof(float);
+    const std::size_t store_bytes = d.frame_size * chunk_frames * host_sample;
     const std::size_t stores = std::min<std::size_t>(Bm4dData::kCacheLimit + Bm4dData::kPrefetchers + Bm4dData::kComputers,
                                                      (d.vi.numFrames + nss::kBm4dChunk - 1) / nss::kBm4dChunk);
     std::size_t output_bytes = 0;
     for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
-        const std::size_t row = (static_cast<std::size_t>(nss::plane_width(d.vi, plane)) * sizeof(float) + 63) & ~std::size_t{63};
+        const std::size_t row = (static_cast<std::size_t>(nss::plane_width(d.vi, plane)) * static_cast<std::size_t>(d.vi.format.bytesPerSample) + 63) & ~std::size_t{63};
         output_bytes += row * static_cast<std::size_t>(nss::plane_height(d.vi, plane));
     }
     const std::size_t host = stores * store_bytes +
-                             Bm4dData::kOutputs * output_bytes + slot_count * plane_bytes;
+                             Bm4dData::kOutputs * output_bytes + (d.gpu ? 0 : slot_count * host_plane_bytes);
     // A clip shorter than a volume or a chunk holds only its frames.
     const int volume_frames = std::min(kVolumeFrames, d.vi.numFrames), output_frames = std::min(nss::kBm4dChunk, d.vi.numFrames);
     const std::size_t need = (slot_count * volume_frames + output_frames) * plane_bytes + 2 * max_volume * sizeof(float) +
-                             work + host;
+                             work + host + (d.packed_host ? slot_count * host_plane_bytes : 0);
     const std::size_t limit = d.budget ? d.budget->snapshot().limit : SIZE_MAX;
     if (limit < need)
         throw std::invalid_argument("nss_cuda.BM4D: memory_limit_mb is too small for this clip: it needs at least " +
@@ -609,7 +661,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                 for (int z = 0; z < volume_frames; ++z) in_ptrs[z] = sl.frames.as<float>() + static_cast<std::size_t>(z) * d.max_plane;
                 sl.in_ptrs = DeviceBuffer(volume_frames * sizeof(float*), d.budget);
                 NSS_CUDA_CHECK(cudaMemcpy(sl.in_ptrs.get(), in_ptrs.data(), volume_frames * sizeof(float*), cudaMemcpyHostToDevice));
-                sl.staging = PinnedBuffer(plane_bytes, d.budget);
+                if (!d.gpu) sl.staging = PinnedBuffer(host_plane_bytes, d.budget);
+                if (d.packed_host) sl.packed = DeviceBuffer(host_plane_bytes, d.budget);
             }
             std::vector<float> tables(bm4d_table_floats());
             bm4d_fill_tables(tables.data());
@@ -639,7 +692,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_bm4d(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kBm4dSignature), gpu_frames);
-    vspapi->registerFunction("BM4D", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("BM4D", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

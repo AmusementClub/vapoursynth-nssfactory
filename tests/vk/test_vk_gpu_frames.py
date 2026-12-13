@@ -74,7 +74,7 @@ def main():
     core = vs.core
     core.std.LoadPlugin(path=os.path.abspath(args.vk))
     functions = {f.name: f.signature for f in core.nss_vk.functions()}
-    filters = [name for name in ("NLM", "BM3D", "PNLM") if name in functions]
+    filters = [name for name in ("NLM", "BM3D", "PNLM", "WNNM") if name in functions]
     status = core.nss_vk.Backend().get("gpu_frames", b"")
     status = status.decode() if isinstance(status, bytes) else status
     if core.api_version.api_minor < 3:
@@ -163,6 +163,15 @@ def main():
         for i, (fmt, w, h, kw) in enumerate(pnlm):
             compare(f"PNLM {core.get_video_format(fmt).name} {w}x{h} {kw}", make_clip(core, fmt, w, h, 200 + i),
                     lambda c, kw=kw: core.nss_vk.PNLM(c, **kw))
+
+    if "WNNM" in functions:
+        # The rolling device store packs only active planes. Exercise gaps,
+        # padded rows, an incomplete last chunk and out-of-order requests.
+        yuv = make_clip(core, vs.YUV420PS, 162, 122, 301, length=11)
+        for sigma, chunk, group in [([0, 3, 3], 1, 8), ([0, 0, 7], 4, 8), ([8, 0, 7], 3, 16)]:
+            kw = dict(sigma=sigma, radius=1, rolling_chunk=chunk, group_size=group)
+            compare(f"WNNM YUV420PS {kw}", yuv, lambda c, kw=kw: core.nss_vk.WNNM(c, **kw),
+                    frames=[0, 1, 8, 10, 4, 5, 9, 3, 2, 7, 6, 0, 10])
 
     src = make_clip(core, vs.GRAYS, 133, 111, 7)
     ref = make_clip(core, vs.GRAYS, 133, 111, 8)

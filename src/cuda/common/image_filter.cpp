@@ -18,6 +18,7 @@
 // the estimate, or on rclip), the trilateral weighted sparse coding of every
 // group, weighted aggregation and finish; the last round runs for the center
 // only.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/common/aggregate.hpp"
 #include "cuda/common/chunk_cache.hpp"
 #include "cuda/common/match.hpp"
@@ -26,6 +27,7 @@
 #include "cuda/twsc/kernels.hpp"
 #include "cuda/runtime/context.hpp"
 #include "cuda/runtime/frame_io.hpp"
+#include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "cuda/runtime/memory.hpp"
@@ -113,6 +115,7 @@ struct Slot {
     DeviceBuffer fixed_num, fixed_den;  // NLH accumulators: 64-bit sums per plane, 32-bit counts per geometry
     DeviceBuffer guide_ptrs, data_ptrs, basic_ptrs;           // device pointer arrays
     DeviceBuffer arena, totals, stalled;
+    DeviceBuffer packed;
     DeviceBuffer match_scratch;  // the tensor-core matcher's workspace (TWSC, when its matching qualifies)
     std::unique_ptr<OrderedAggregator> aggregator;
     // Rolling: the source (and reference) frames of a ring of 2R+1 (frame f
@@ -151,6 +154,7 @@ struct ImageData : nss::FullImageParams {
     BackendArgs backend;
     DeviceInfo device;
     bool rgb = false;
+    bool packed_host = false;
     bool split = false;  // TWSC cfast: three opponent planes, each a unit of its own
     int planes = 1, max_frames = 1, reference_planes = 0;
     int width[3]{}, height[3]{};
@@ -170,6 +174,8 @@ struct ImageData : nss::FullImageParams {
     struct OutputPermit {
         Stream stream;
         std::unique_ptr<GpuStream> gpu;
+        DeviceBuffer packed;
+        PinnedBuffer staged;
     };
     std::unique_ptr<SlotPool<OutputPermit>> outputs;
     // Rolling (temporal_mode="rolling" with a radius): chunks run on the
@@ -743,14 +749,26 @@ void check_finite(const void* data, std::ptrdiff_t stride, std::size_t row_bytes
 // page-locked for direct DMA (the return value) is only checked: the host
 // reads it but never copies it, and the upload takes it from the frame.
 bool stage_checked(const ImageData& d, const VSAPI* api, const VSFrame* frame, int c, std::uint8_t* staging) {
-    const std::size_t row_bytes = static_cast<std::size_t>(d.width[c]) * sizeof(float);
-    if (d.frame_memory->pinned(frame, c)) {
-        check_finite(api->getReadPtr(frame, c), api->getStride(frame, c), row_bytes, d.height[c]);
-        return true;
+    const std::size_t row_bytes = static_cast<std::size_t>(d.width[c]) * d.vi.format.bytesPerSample;
+    const bool direct = d.frame_memory->pinned(frame, c);
+    const void* input = api->getReadPtr(frame, c);
+    std::ptrdiff_t stride = api->getStride(frame, c);
+    if (!direct) {
+        stage_plane(input, stride, row_bytes, d.height[c], staging);
+        input = staging;
+        stride = static_cast<std::ptrdiff_t>(row_bytes);
     }
-    stage_plane(api->getReadPtr(frame, c), api->getStride(frame, c), row_bytes, d.height[c], staging);
-    check_finite(staging, static_cast<std::ptrdiff_t>(row_bytes), row_bytes, d.height[c]);
-    return false;
+    if (!d.packed_host) {
+        check_finite(input, stride, row_bytes, d.height[c]);
+    } else if (d.vi.format.sampleType == stFloat) {
+        unsigned bad = 0;
+        for (int y = 0; y < d.height[c]; ++y) {
+            const auto* samples = reinterpret_cast<const std::uint16_t*>(static_cast<const std::uint8_t*>(input) + y * stride);
+            for (int x = 0; x < d.width[c]; ++x) bad |= (samples[x] & 0x7c00u) == 0x7c00u;
+        }
+        if (bad) throw std::invalid_argument("nss: nonfinite source/reference sample");
+    }
+    return direct;
 }
 
 double sigma_units(const Frame& f, int t, int c) {
@@ -958,15 +976,16 @@ std::shared_ptr<ChunkStore> compute_chunk(ImageData& d, std::optional<SlotPool<S
     d.order.planned(start, d.roll.rolling_chunk);
     // Per upload and region: the frame a page-locked plane is uploaded from
     // directly (held until the staging's event has passed), else staged.
-    std::vector<std::array<const VSFrame*, 6>> direct(turn.uploads.size());
+    std::vector<std::array<const VSFrame*, 6>> direct(turn.uploads.size()), metadata(turn.uploads.size());
     std::vector<const VSFrame*> held;
     {
         NSS_CUDA_RANGE("image.stage_in");
         const auto stage = [&](std::size_t i, const VSFrame* frame, int c, int k) {
+            metadata[i][static_cast<std::size_t>(k)] = frame;
             if (d.gpu || stage_checked(d, api, frame, c, region(i, k))) direct[i][static_cast<std::size_t>(k)] = frame;
         };
         const auto keep = [&](std::size_t i, const VSFrame* frame, int k0, int planes) {
-            bool used = false;
+            bool used = d.packed_host;
             for (int k = k0; k < k0 + planes; ++k) used = used || direct[i][static_cast<std::size_t>(k)];
             if (used) {
                 held.push_back(frame);
@@ -1004,7 +1023,11 @@ std::shared_ptr<ChunkStore> compute_chunk(ImageData& d, std::optional<SlotPool<S
         for (; uploaded < turn.uploads.size() && turn.uploads[uploaded] <= last; ++uploaded) {
             const int frame = turn.uploads[uploaded];
             const auto upload = [&](int k, int c, float* device) {
-                if (const VSFrame* f = direct[uploaded][static_cast<std::size_t>(k)]) {
+                if (d.packed_host) {
+                    unpack_host16(metadata[uploaded][static_cast<std::size_t>(k)], c, d.vi.format, api,
+                                  region(uploaded, k), direct[uploaded][static_cast<std::size_t>(k)] != nullptr,
+                                  s.packed.get(), device, d.width[c], d.height[c], s.stream);
+                } else if (const VSFrame* f = direct[uploaded][static_cast<std::size_t>(k)]) {
                     if (s.gpu) {
                         s.gpu->read(f, c, device, row_bytes(c), row_bytes(c), d.height[c]);
                         if (nonfinite_any(device, row_bytes(c) / sizeof(float) * d.height[c], s.stream)) {
@@ -1022,18 +1045,15 @@ std::shared_ptr<ChunkStore> compute_chunk(ImageData& d, std::optional<SlotPool<S
             for (int c = 0; c < d.reference_planes; ++c) upload(d.planes + c, c, reference_ring_plane(d, s, frame, c));
         }
     };
-    // A finished frame goes through s.out into the store (stream order keeps
-    // the next finish behind the download); its sums are a later frame's from
-    // here on.
+    // Finish directly into the device chunk. Host stores use s.out
+    // followed by an ordered download on this stream.
     const auto finish = [&](int frame) {
         for (int c = 0; c < d.planes; ++c) {
-            float* result = s.out.as<float>() + static_cast<std::size_t>(c) * d.plane_floats;
+            float* result = (d.gpu || d.packed_host) ? store->plane(frame - start, c)
+                                  : s.out.as<float>() + static_cast<std::size_t>(c) * d.plane_floats;
             aggregate_finish(roll_num(d, s, frame, c), roll_den(d, s, frame, c), ring_plane(d, s, frame, c), d.width[c],
                              d.height[c], d.width[c], result, s.stream);
-            if (d.gpu) {
-                NSS_CUDA_CHECK(cudaMemcpyAsync(store->plane(frame - start, c), result, row_bytes(c) * d.height[c],
-                                               cudaMemcpyDeviceToDevice, s.stream));
-            } else {
+            if (!d.gpu && !d.packed_host) {
                 begin_download(result, row_bytes(c), row_bytes(c), d.height[c], store->plane(frame - start, c), s.stream);
             }
             NSS_CUDA_CHECK(cudaMemsetAsync(roll_num(d, s, frame, c), 0, floats(c) * sizeof(float), s.stream));
@@ -1098,6 +1118,7 @@ const VSFrame* rolling_frame(ImageData& d, int n, VSFrameContext* ctx, VSCore* c
     std::optional<SlotPool<Staging>::Lease> staging;
     nss::ResourceScope scope(d.budget);
     nss::FrameScope owned(api);
+    DeviceGuard guard(d.device.index);
     GpuFrameCache cache(api);
     auto chunk = d.cache.get(start, [&] { return compute_chunk(d, staging, start, count, ctx, api, owned, cache); });
     auto permit = d.outputs->acquire();
@@ -1105,18 +1126,40 @@ const VSFrame* rolling_frame(ImageData& d, int n, VSFrameContext* ctx, VSCore* c
     VSFrame* dst = d.gpu ? d.gpu->new_frame(owned, &d.vi.format, d.vi.width, d.vi.height, src)
                          : owned.newVideoFrame(&d.vi.format, d.vi.width, d.vi.height, src, core);
     nss::stamp_contribution(dst, 0, n, d.model, api);
+    StreamDrain drain{permit->stream.get(), permit->gpu != nullptr || d.packed_host};
     if (permit->gpu) permit->gpu->begin();
     for (int c = 0; c < d.planes; ++c) {
         const std::size_t row_bytes = static_cast<std::size_t>(d.width[c]) * sizeof(float);
         if (permit->gpu) {
-            permit->gpu->write(chunk->plane(n - chunk->start, c), row_bytes, dst, c, row_bytes, d.height[c]);
+            if (!d.estimate && d.sigma[c] == 0)
+                permit->gpu->copy_plane(src, dst, c);
+            else
+                permit->gpu->write(chunk->plane(n - chunk->start, c), row_bytes, dst, c, row_bytes, d.height[c]);
             permit->gpu->publish(dst, &c, 1);
+        } else if (d.packed_host) {
+            const auto row = row_bytes / 2;
+            auto* target = api->getWritePtr(dst, c);
+            const auto stride = api->getStride(dst, c);
+            if (!d.estimate && d.sigma[c] == 0) {
+                vsh::bitblt(target, stride, api->getReadPtr(src, c), api->getStride(src, c), row, d.height[c]);
+                continue;
+            }
+            pack_host16(src, c, d.vi.format, api, chunk->plane(n - chunk->start, c),
+                        permit->packed.get(), d.width[c], d.height[c], permit->stream);
+            const bool direct = d.frame_memory->pinned(dst, c);
+            if (direct)
+                download_direct(permit->packed.get(), row, row, d.height[c], target, stride, permit->stream);
+            else
+                begin_download(permit->packed.get(), row, row, d.height[c], permit->staged.get(), permit->stream);
+            permit->stream.synchronize();
+            if (!direct) finish_download(permit->staged.get(), row, d.height[c], target, stride);
         } else {
             copy_to_frame(chunk->plane(n - chunk->start, c), static_cast<std::ptrdiff_t>(row_bytes), api->getWritePtr(dst, c),
                           api->getStride(dst, c), row_bytes, d.height[c]);
         }
     }
     if (permit->gpu) permit->stream.synchronize();
+    drain.armed = false;
     owned.freeFrame(src);
     return owned.keep(dst);
 }
@@ -1147,6 +1190,13 @@ void queue_downloads(const ImageData& d, Frame& f, Slot& s, int n, int first, in
         const std::size_t row_bytes = static_cast<std::size_t>(d.width[c]) * sizeof(float);
         if (target.gpu) {
             target.gpu->write_rows(device, row_bytes, target.frame, c, row_bytes, d.height[c], k * d.height[c]);
+        } else if (d.packed_host) {
+            pack_host16(target.frame, c, d.vi.format, target.api, device, s.packed.get(), d.width[c], d.height[c], s.stream);
+            if (target.direct[c])
+                download_direct(s.packed.get(), row_bytes / 2, row_bytes / 2, d.height[c], target.rows(c, k, d.height[c]),
+                                target.api->getStride(target.frame, c), s.stream);
+            else
+                begin_download(s.packed.get(), row_bytes / 2, row_bytes / 2, d.height[c], f.staging(downloads + c * rows + k), s.stream);
         } else if (target.direct[c]) {
             download_direct(device, row_bytes, row_bytes, d.height[c], target.rows(c, k, d.height[c]),
                             target.api->getStride(target.frame, c), s.stream);
@@ -1190,7 +1240,7 @@ void queue_downloads(const ImageData& d, Frame& f, Slot& s, int n, int first, in
 void write_plane(const ImageData& d, Frame& f, const VSAPI* api, VSFrame* dst, const VSFrame* source, int c,
                  bool filtered, int n, int first, int downloads, int rows, bool direct) {
     const int radius = d.radius();
-    const std::size_t row_bytes = static_cast<std::size_t>(d.width[c]) * sizeof(float);
+    const std::size_t row_bytes = static_cast<std::size_t>(d.width[c]) * d.vi.format.bytesPerSample;
     auto* out = api->getWritePtr(dst, c);
     const std::ptrdiff_t stride = api->getStride(dst, c);
     if (!filtered) {
@@ -1223,7 +1273,7 @@ void write_plane_gpu(const ImageData& d, Frame& f, GpuStream& gpu, VSFrame* dst,
     const std::size_t row_bytes = static_cast<std::size_t>(d.width[c]) * sizeof(float);
     if (!filtered) {
         if (!radius) {
-            gpu.copy(source, c, dst, c, row_bytes, d.height[c]);
+            gpu.copy_plane(source, dst, c);
         } else {
             for (int sl = 0; sl < 2 * radius + 1; ++sl) {
                 if (sl == radius) {
@@ -1349,7 +1399,11 @@ const VSFrame* window_frame(ImageData& d, int n, int first, int last, VSFrameCon
     for (const Upload& u : uploads) {
         const std::size_t row_bytes = static_cast<std::size_t>(d.width[u.c]) * sizeof(float);
         float* device = f.plane(u.reference ? s.reference : s.input, u.t, u.c);
-        if (s.gpu) {
+        if (d.packed_host) {
+            const VSFrame* frame = u.reference ? references[u.t] : source[u.t];
+            unpack_host16(frame, u.c, d.vi.format, api, u.region >= 0 ? region_at(u.region) : nullptr,
+                          u.direct != nullptr, s.packed.get(), device, d.width[u.c], d.height[u.c], s.stream);
+        } else if (s.gpu) {
             s.gpu->read(u.direct, u.c, device, row_bytes, row_bytes, d.height[u.c]);
             if (nonfinite_any(device, row_bytes / sizeof(float) * d.height[u.c], s.stream)) {
                 throw std::invalid_argument("nss: nonfinite source/reference sample");
@@ -1439,6 +1493,7 @@ bool twsc_micro_tiles(const ImageData& d) { return d.model == nss::Model::TWSC &
 
 std::unique_ptr<Slot> make_slot(const ImageData& d) {
     auto slot = std::make_unique<Slot>();
+    if (d.packed_host) slot->packed = DeviceBuffer(d.plane_floats * sizeof(std::uint16_t), d.budget);
     if (d.gpu) slot->gpu = std::make_unique<GpuStream>(d.gpu, slot->stream);
     const std::size_t window = static_cast<std::size_t>(d.max_frames) * d.plane_floats * sizeof(float);
     slot->input = DeviceBuffer(window * 3, d.budget);
@@ -1461,7 +1516,7 @@ std::unique_ptr<Slot> make_slot(const ImageData& d) {
         slot->ring = DeviceBuffer(ring * d.planes * plane_bytes, d.budget);
         if (d.reference) slot->reference_ring = DeviceBuffer(ring * d.reference_planes * plane_bytes, d.budget);
         slot->sums = DeviceBuffer(2 * ring * d.planes * plane_bytes, d.budget);
-        slot->out = DeviceBuffer(d.planes * plane_bytes, d.budget);
+        if (!d.gpu && !d.packed_host) slot->out = DeviceBuffer(d.planes * plane_bytes, d.budget);
     }
     if (d.model == nss::Model::TWSC) {
         slot->aggregator =
@@ -1547,13 +1602,16 @@ MemoryPlan plan_memory(ImageData& d) {
     const std::size_t chunk_bytes = d.rolling ? d.frame_bytes * d.roll.rolling_chunk : 0;
     plan.staging_regions = d.rolling ? (d.roll.rolling_chunk + 4 * d.radius()) * (d.planes + d.reference_planes)
                                           : d.max_frames * (d.planes + d.reference_planes) + d.planes * rows;
+    if (d.gpu) plan.staging_regions = 0;
     const std::size_t device_planes =
         static_cast<std::size_t>(d.max_frames) * (3 * 4 + (d.reference ? 3 : 0) + 1) +
-        (d.rolling ? static_cast<std::size_t>(ring) * (3 * d.planes + d.reference_planes) + d.planes : 0);
-    const std::size_t output_bytes = d.rolling ? 2 * d.frame_bytes + chunk_bytes : plane_bytes * d.planes * rows;
+        (d.rolling ? static_cast<std::size_t>(ring) * (3 * d.planes + d.reference_planes) + ((d.gpu || d.packed_host) ? 0 : d.planes) : 0);
+    const std::size_t output_bytes = d.rolling ? 2 * d.frame_bytes + chunk_bytes + (d.packed_host ? plane_bytes : 0)
+                                                : plane_bytes * d.planes * rows;
     // NLH accumulators: 64-bit sums per plane and 32-bit counts per geometry.
     const std::size_t accumulators = twsc ? 0 : static_cast<std::size_t>(d.max_frames) * (2 * d.planes + d.geometries);
-    std::size_t fixed = plane_bytes * (device_planes + plan.staging_regions + accumulators) + output_bytes;
+    std::size_t fixed = plane_bytes * (device_planes + plan.staging_regions + accumulators) + output_bytes +
+                        (d.packed_host ? plane_bytes / 2 : 0);
     // TWSC's spatial matching (and its blind estimate) on tensor cores where the shape qualifies: the
     // workspace of one plane per slot, dropped again when the limit cannot hold it.
     d.match_scratch = twsc_tensor_matching(d) ? spatial_match_scratch_bytes(d.width[0], d.height[0]) : 0;
@@ -1646,7 +1704,7 @@ void allocate(ImageData& d, const MemoryPlan& plan) {
     for (const auto& slot : slots) d.slots.push_back(slot.get());
     if (d.rolling) {
         d.cache.configure(d.roll.rolling_chunk, d.frame_bytes, d.plane_offset, d.roll.cache_chunks, plan.cache_cap,
-                        chunk_blocks(d.budget, d.gpu != nullptr));
+                        chunk_blocks(d.budget, d.gpu != nullptr || d.packed_host));
     }
     std::vector<std::unique_ptr<Staging>> sets;
     for (int i = 0; i < plan.staging_sets; ++i) {
@@ -1662,6 +1720,11 @@ void allocate(ImageData& d, const MemoryPlan& plan) {
         for (int i = 0; i < std::max(plan.staging_sets, 1); ++i) {
             auto permit = std::make_unique<ImageData::OutputPermit>();
             if (d.gpu) permit->gpu = std::make_unique<GpuStream>(d.gpu, permit->stream);
+            if (d.packed_host) {
+                const auto bytes = d.plane_floats * sizeof(std::uint16_t);
+                permit->packed = DeviceBuffer(bytes, d.budget);
+                permit->staged = PinnedBuffer(bytes, d.budget);
+            }
             permits.push_back(std::move(permit));
         }
         d.outputs = std::make_unique<SlotPool<ImageData::OutputPermit>>(std::move(permits));
@@ -1679,10 +1742,13 @@ void create(const VSMap* in, VSMap* out, VSCore* core, const VSAPI* api, nss::Mo
     d.node = nss::get_node(api, in, "clip", 0, nullptr);
     d.vi = *api->getVideoInfo(d.node);
     if (api->mapNumElements(in, "rclip") >= 0) d.reference = nss::get_node(api, in, "rclip", 0, nullptr);
+    const auto working = nss::frontend::working_info(d.vi, core, api);
+    const VSVideoInfo* ref_vi = d.reference ? api->getVideoInfo(d.reference) : nullptr;
+    if (ref_vi && d.vi.format.bytesPerSample == 2) ref_vi = &working;  // already checked by format_filter
     static_cast<nss::FullImageParams&>(d) = nss::frontend::parse_full_image(
-        api, in, d.vi, d.reference ? api->getVideoInfo(d.reference) : nullptr, model, "nss_cuda");
+        api, in, working, ref_vi, model, "nss_cuda");
     try {
-        nss::frontend::validate_full_image_geometry(d, d.vi, model, "nss_cuda");
+        nss::frontend::validate_full_image_geometry(d, working, model, "nss_cuda");
     } catch (const std::invalid_argument& error) {
         // The shared preset resolution names the CPU plugin.
         const std::string text = error.what();
@@ -1699,6 +1765,7 @@ void create(const VSMap* in, VSMap* out, VSCore* core, const VSAPI* api, nss::Mo
                        : acquire_device(d.backend.device_id, d.name(), core, api);
     d.budget = nss::current_budget();
     if (gpu_api) d.gpu = std::make_shared<GpuFrames>(core, gpu_api, api);
+    d.packed_host = !d.gpu && d.vi.format.bitsPerSample == 16;
     d.frame_memory = std::make_unique<FrameMemory>(core, api);
     const bool twsc = model == nss::Model::TWSC;
     d.rgb = !twsc && d.vi.format.colorFamily == cfRGB;  // NLH works in YUV
@@ -1733,13 +1800,13 @@ void VS_CC create_twsc(const VSMap* in, VSMap* out, void*, VSCore* core, const V
 
 void register_nlh(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kNlhSignature), gpu_frames);
-    vspapi->registerFunction("NLH", args.c_str(), clip_return(gpu_frames), nss::checked_create<create_nlh, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("NLH", args.c_str(), clip_return(gpu_frames), gpu_create<create_nlh>,
                              nullptr, plugin);
 }
 
 void register_twsc(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kTwscSignature), gpu_frames);
-    vspapi->registerFunction("TWSC", args.c_str(), clip_return(gpu_frames), nss::checked_create<create_twsc, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("TWSC", args.c_str(), clip_return(gpu_frames), gpu_create<create_twsc>,
                              nullptr, plugin);
 }
 

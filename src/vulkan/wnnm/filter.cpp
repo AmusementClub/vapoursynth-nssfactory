@@ -3,6 +3,7 @@
 // the "nss_vk" prefix around the shared group driver
 // (common/group_driver.hpp) and the WNNM Gram kernels, as nss_cuda.WNNM.
 // rclip guides matching only.
+#include "vulkan/common/format_filter.hpp"
 #include "frontend/validate.hpp"
 #include "frontend/wnnm_args.hpp"
 #include "vulkan/common/group_driver.hpp"
@@ -26,7 +27,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     config.model = nss::Model::WNNM;
     config.node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     config.vi = *vsapi->getVideoInfo(config.node);
-    const nss::WnnmParams p = nss::frontend::parse_wnnm(vsapi, in, config.vi, "nss_vk");
+    const auto working = nss::frontend::working_info(config.vi, core, vsapi);
+    const nss::WnnmParams p = nss::frontend::parse_wnnm(vsapi, in, working, "nss_vk");
     int err = 0;
     config.guide = nss::get_node(vsapi, in, "rclip", 0, &err);
     if (err) {
@@ -63,8 +65,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // Tests: the emulated warp layer's kernels on a native device.
     const char* force = std::getenv("NSS_VK_FORCE_EMULATED_WARP");
     if (force && force[0] == '1') kernels->force_emulation(true);
-    config.prepare = [kernels](const GroupPlane& g, bool) { kernels->prepare(g.group); };
     const bool residual = p.residual != 0, adaptive = p.adaptive != 0;
+    config.prepare = [kernels, residual](const GroupPlane& g, bool) { kernels->prepare(g.group, residual); };
     config.launch = [kernels, residual, adaptive](const GroupLaunch& l) {
         WnnmGroupArgs args{};
         args.src = l.src;
@@ -88,7 +90,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_wnnm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kWnnmSignature), gpu_frames);
-    vspapi->registerFunction("WNNM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("WNNM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

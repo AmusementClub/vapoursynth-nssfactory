@@ -42,7 +42,7 @@ __host__ __device__ constexpr int block_eigen_dc_reals(int k) { return 3 * k * k
 // the reflectors take them to the eigenvectors. d becomes the eigenvalues, in
 // no order. The block has at least k threads, a multiple of 32; scratch:
 // block_eigen_dc_reals(k) reals of any memory.
-template <class Real>
+template <class Real, bool Gram32 = false>
 __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, const Real* e, Real* scratch) {
     const int lane = threadIdx.x, lanes = blockDim.x, warp = lane >> 5, warps = lanes >> 5;
     const Real eps = sizeof(Real) == 8 ? Real(2.2e-16) : Real(1.2e-7);
@@ -66,8 +66,12 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
     int* org = dsrc + k;
     int* rr = org + k;  // deflating rotations: rows
     int* counts = rr + 2 * k;
-    int shift = 0;  // leaves = 1 << shift
-    while (((k + (1 << shift) - 1) >> shift) > kWarpEigen) ++shift;
+    // A WNNM Gram block of order 32 has exactly two 16-column leaves
+    // and a single merge. Other callers retain the variable-size tree.
+    static_assert(!Gram32 || kWarpEigen == 16);
+    int shift = Gram32 ? 1 : 0;
+    if constexpr (!Gram32)
+        while (((k + (1 << shift) - 1) >> shift) > kWarpEigen) ++shift;
     const int leaves = 1 << shift;
     const auto bound = [=](int p) { return (p * k) >> shift; };
     __syncthreads();
@@ -97,6 +101,7 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
         // [2 p width, 2 (p + 1) width), its arrays are at its first row.
         const int nodes = leaves / (2 * width);
         const auto node_of = [=](int i) {
+            if constexpr (Gram32) return 0;
             int p = 0;
             while (bound((p + 1) * 2 * width) <= i) ++p;
             return p;
@@ -296,19 +301,23 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
     using Quad = BlockEigenQuad<Real>;
     const int steps = (k - 2 + 3) / 4;
     Quad* quads = reinterpret_cast<Quad*>((reinterpret_cast<unsigned long long>(scratch) + sizeof(Quad) - 1) / sizeof(Quad) * sizeof(Quad));
-    Real* coefficients = tmp;  // 10 a step: tau of 4b .. 4b + 3, then the products
-    for (int i = lane; i < steps * k; i += lanes) {
-        const int b = i / k, c = i % k;
-        Quad q;
+    // Gram32 has 8 panels of 10 coefficients in the unused 4*k
+    // QL rotation slots. Its reflectors are already padded in shared.
+    Real* coefficients = Gram32 ? d + 2 * k : tmp;
+    if constexpr (!Gram32) {
+        for (int i = lane; i < steps * k; i += lanes) {
+            const int b = i / k, c = i % k;
+            Quad q;
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
-            const int j = 4 * b + m;
-            q.x[m] = j < k - 2 && c > j && reflectors[j * k + j] != Real(0) ? reflectors[j * k + c] : Real(0);
-        }
-        quads[i] = q;
-        if (c < 4) {
-            const int j = 4 * b + c;
-            coefficients[10 * b + c] = j < k - 2 ? reflectors[j * k + j] : Real(0);
+            for (int m = 0; m < 4; ++m) {
+                const int j = 4 * b + m;
+                q.x[m] = j < k - 2 && c > j && reflectors[j * k + j] != Real(0) ? reflectors[j * k + c] : Real(0);
+            }
+            quads[i] = q;
+            if (c < 4) {
+                const int j = 4 * b + c;
+                coefficients[10 * b + c] = j < k - 2 ? reflectors[j * k + j] : Real(0);
+            }
         }
     }
     __syncthreads();
@@ -318,8 +327,12 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
         const int m = pair < 1 ? 1 : pair < 3 ? 2 : 3, o = pair - (m * (m - 1)) / 2;
         Real sum = 0;
         for (int c = 4 * b + 1; c < k; ++c) {
-            const Quad q = quads[b * k + c];
-            sum += q.x[m] * q.x[o];
+            if constexpr (Gram32) {
+                sum += reflectors[(4 * b + m) * k + c] * reflectors[(4 * b + o) * k + c];
+            } else {
+                const Quad q = quads[b * k + c];
+                sum += q.x[m] * q.x[o];
+            }
         }
         coefficients[10 * b + 4 + pair] = sum;
     }
@@ -336,14 +349,23 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
             Real* row = a + min(r, k - 1) * k;
             for (int b = steps - 1; b >= 0; --b) {
                 __syncwarp();
-                const Quad* v = quads + b * k;
+                const auto panel_column = [=](int c) {
+                    if constexpr (Gram32) {
+                        Quad q;
+#pragma unroll
+                        for (int m = 0; m < 4; ++m) q.x[m] = reflectors[(4 * b + m) * k + c];
+                        return q;
+                    } else {
+                        return quads[b * k + c];
+                    }
+                };
                 const Real* f = coefficients + 10 * b;
                 const int j = 4 * b, len = k - j - 1, half = (len + per - 1) / per;
                 const int from = r < k ? part * half : len, to = min(len, from + half);
                 const int skew = r % len;
                 Real dot[4] = {0, 0, 0, 0};
                 for (int t = from, c = j + 1 + (from + skew) % len; t < to; ++t) {
-                    const Quad q = v[c];
+                    const Quad q = panel_column(c);
                     const Real x = row[c];
 #pragma unroll
                     for (int m = 0; m < 4; ++m) dot[m] += x * q.x[m];
@@ -364,7 +386,7 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
                 const Real s0 = f[0] * (dot[0] - s3 * f[7] - s2 * f[5] - s1 * f[4]);
                 if (r >= k) continue;
                 for (int t = from, c = j + 1 + (from + skew) % len; t < to; ++t) {
-                    const Quad q = v[c];
+                    const Quad q = panel_column(c);
                     Real x = row[c];
                     x = fma(-s3, q.x[3], x);
                     x = fma(-s2, q.x[2], x);
@@ -516,10 +538,11 @@ __device__ void block_eigen_ql(Real* d, Real* e, int k, Real floor, int& l, int&
 // its row's offset when k is even, so that the threads of a warp read
 // different banks (a column of a row-major matrix is one bank when k is a
 // multiple of 32).
-template <class Real, bool kDc = false>
+template <class Real, bool kDc = false, bool Gram32 = false>
 __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* slow, Real* dc = nullptr) {
     const bool divide = kDc && dc != nullptr;
-    const int lane = threadIdx.x, lanes = blockDim.x;
+    // The G32 Gram kernel launches exactly one warp, one row per lane.
+    const int lane = threadIdx.x, lanes = Gram32 ? 32 : blockDim.x;
     Real* d = slow;
     Real* e = slow + k;
     Real* rot = slow + 2 * k;  // two batches of k rotations
@@ -570,14 +593,24 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
                 p = tau * sum;
             }
         }
-        if (lane < 32 * owner_warps) {
+        Real dot = 0;
+        if constexpr (Gram32) {
+            // Broadcast the original lane-zero result, including the
+            // zero-initialized outer sum. Finish all x reads before
+            // another lane replaces its head and diagonal.
             const Real sum = block_eigen_warp_sum(p * mine);
-            if (lane % 32 == 0) part[lane / 32] = sum;
+            dot += __shfl_sync(0xffffffffu, sum, 0);
+            __syncwarp();
+        } else {
+            if (lane < 32 * owner_warps) {
+                const Real sum = block_eigen_warp_sum(p * mine);
+                if (lane % 32 == 0) part[lane / 32] = sum;
+            }
+            __syncthreads();
+            if (owner && row >= j)
+                for (int warp = 0; warp < owner_warps; ++warp) dot += part[warp];
         }
-        __syncthreads();
         if (owner && row >= j) {
-            Real dot = 0;
-            for (int warp = 0; warp < owner_warps; ++warp) dot += part[warp];
             if (row > j) w[row] = p - Real(0.5) * tau * dot * mine;
             if (row == j + 1) {
                 a[j * k + j + 1] = u0;
@@ -588,7 +621,8 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
                 a[j * k + j] = tau;
             }
         }
-        __syncthreads();
+        if constexpr (Gram32) __syncwarp();
+        else __syncthreads();
         // The columns beyond j of the thread's segment, from a skewed one.
         // (row, c) and (c, row) get the same rounded products and sum
         // (commutative), so the matrix stays symmetric bit for bit.
@@ -610,22 +644,38 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
         }
         if (divide && row > j && high > low && x[j] != Real(0)) {
             const Real ui = x[row], wi = w[row];
-            for (int t = low, c = low + ((k & 1) ? 0 : row % (high - low)); t < high; ++t) {
+            // Each update touches one independent cell. For a single
+            // segment row is already in [low,high), so no remainder.
+            const int start = Gram32 ? row : low + ((k & 1) ? 0 : row % (high - low));
+            for (int t = low, c = start; t < high; ++t) {
                 const Real uc = x[c], wc = w[c];
                 Real* at = a + row * k + c;
                 *at = block_eigen_sub(*at, block_eigen_add(block_eigen_mul(ui, wc), block_eigen_mul(wi, uc)));
                 if (++c == high) c = low;
             }
         }
-        __syncthreads();
+        if constexpr (Gram32) __syncwarp();
+        else __syncthreads();
     }
     // The reflectors move out, with the last two rows the tridiagonal
     // matrix is complete; a becomes the identity.
+    // A 32-thread Gram block has one owner for the entire row.
+    // Save tau before overwriting the diagonal; zero-pad every row,
+    // including the two absent reflectors in the last panel.
+    Real panel_tau = 0;
+    if constexpr (Gram32) {
+        if (row + 2 < k) panel_tau = a[row * k + row];
+        rot[10 * (row / 4) + row % 4] = panel_tau;
+    }
     for (int t = 0, c = first; t < span; ++t) {
         if (c < k) {
             const Real value = a[row * k + c];
+            if constexpr (Gram32)
+                reflectors[row * k + c] = c > row && panel_tau != Real(0) ? value : Real(0);
             if (row + 2 < k) {
-                if (c >= row) reflectors[row * k + c] = value;
+                if constexpr (!Gram32) {
+                    if (c >= row) reflectors[row * k + c] = value;
+                }
             } else if (c == row) {
                 d[row] = value;
                 if (row + 1 == k) e[row] = 0;
@@ -640,7 +690,7 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
 
     if constexpr (kDc) {
         if (divide) {
-            block_eigen_dc(a, reflectors, k, d, e, dc);
+            block_eigen_dc<Real, Gram32>(a, reflectors, k, d, e, dc);
             return;
         }
     }

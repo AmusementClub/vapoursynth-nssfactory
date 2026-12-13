@@ -59,6 +59,15 @@ private:
     cudaEvent_t done_ = nullptr;
 };
 
+// Keep imported frames and the stream lease alive if a later plane fails.
+struct StreamDrain {
+    cudaStream_t stream;
+    bool armed = true;
+    ~StreamDrain() {
+        if (armed) cudaStreamSynchronize(stream);
+    }
+};
+
 // Slot owns whatever a frame needs (stream, arena, staging); built at creation.
 template <class Slot>
 class SlotPool {

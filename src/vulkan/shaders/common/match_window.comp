@@ -162,11 +162,14 @@ void main() {
     const uint lane = gl_SubgroupInvocationID;
     const int warp = int(gl_SubgroupID);
     const int r = int(gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * WARPS + warp;
-    if (r >= pc.ref_count) return;  // the whole subgroup: no workgroup barriers here
+    // A short last workgroup still participates in every workgroup
+    // barrier. Give its padding subgroups a valid reference for the
+    // unconditional loads, then suppress their candidates and writes.
+    const bool active_ref = r < pc.ref_count;
     const int side = pc.lo + pc.hi + 1;
     const int pitch = (pc.tile_w + B - 1) | 1;
     const int base = warp * REGION_FLOATS;
-    const int at_ref = pc.ref_begin + r;
+    const int at_ref = pc.ref_begin + min(r, pc.ref_count - 1);
     const int cx = min((at_ref % pc.nx) * pc.step, pc.max_x), cy = min((at_ref / pc.nx) * pc.step, pc.max_y);
     const int x_lo = cx - pc.lo, y_lo = cy - pc.lo;
     const int last_col = pc.width - 1, last_row = pc.height - 1;
@@ -210,18 +213,18 @@ void main() {
             const int rows = ch + B - 1, width = cw + B - 1;
             // The tile's region, clamped at the plane's edges (only positions
             // outside the plane read the clamped values, and they never enter).
-            subgroupMemoryBarrierShared();
-            subgroupBarrier();
-            for (int rx = int(lane); rx < width; rx += 32) {
+            // Finish the previous tile's reads before reusing region.
+            // The tile loop bounds and this branch are workgroup-uniform.
+            if (tx != 0 || ty != 0) barrier();
+            for (int rx = int(lane); active_ref && rx < width; rx += 32) {
                 const int x = clamp(x_lo + ox + rx, 0, last_col);
                 for (int ry = 0; ry < rows; ++ry) {
                     region[base + ry * pitch + rx] = Plane(source).v[clamp(y_lo + oy + ry, 0, last_row) * pc.pitch + x];
                 }
             }
-            subgroupMemoryBarrierShared();
-            subgroupBarrier();
+            barrier();
             const int bands = (ch + NY - 1) / NY, items = cw * bands;
-            for (int first = 0; first < items; first += 32 / LANES) {
+            for (int first = 0; active_ref && first < items; first += 32 / LANES) {
                 const int item = first + int(lane) / LANES;
                 const bool live = item < items;
                 const int col = live ? item % cw : 0, band = live ? item / cw : 0;
@@ -304,6 +307,7 @@ void main() {
             }
         }
     }
+    if (!active_ref) return;
     const int dst = r * pc.group;
     int filled = 0;
     [[unroll]] for (int s = 0; s < SLOTS; ++s) {

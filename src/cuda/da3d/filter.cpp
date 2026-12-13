@@ -2,10 +2,12 @@
 // nss_cuda.DA3D: parse_da3d with the "nss_cuda" prefix around the device
 // pipeline of da3d/kernels.hpp. RGB with one sigma is one joint unit; every
 // other plane is a unit of its own; a plane with sigma 0 is the guide's.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/da3d/kernels.hpp"
 #include "cuda/runtime/context.hpp"
 #include "cuda/runtime/frame_io.hpp"
 #include "cuda/runtime/frame_memory.hpp"
+#include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "cuda/runtime/memory.hpp"
 #include "cuda/runtime/nvtx.hpp"
@@ -30,7 +32,7 @@ namespace {
 struct Slot {
     Stream stream;
     std::unique_ptr<GpuStream> gpu;
-    DeviceBuffer noisy, guide, out, transformed, work, stats;
+    DeviceBuffer noisy, guide, out, transformed, work, stats, packed;
     PinnedBuffer staging;  // noisy, guide and out: frame_floats each
     PinnedBuffer stats_host;
 };
@@ -82,6 +84,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         } drain{s};
         auto* staging = s.staging.as<std::uint8_t>();
         const std::size_t frame = d->frame_floats;
+        const std::size_t sample = d->vi.format.bytesPerSample;
         const Da3dTables tables{d->tables.as<float>(), d->tables.as<float>() + 128};
         // One launch: the joint unit, or every plane with a sigma (each a unit,
         // its tiles beside the others'); the planes lie side by side in the
@@ -102,6 +105,12 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             const auto upload = [&](const VSFrame* f, std::size_t region, float* device) {
                 if (s.gpu) {
                     s.gpu->read(f, plane, device, row, row, h);
+                } else if (s.packed.get()) {
+                    const bool direct = d->frame_memory->pinned(f, plane);
+                    auto* bytes = staging + region * sample;
+                    if (!direct)
+                        stage_plane(vsapi->getReadPtr(f, plane), vsapi->getStride(f, plane), row / 2, h, bytes);
+                    unpack_host16(f, plane, d->vi.format, vsapi, bytes, direct, s.packed.get(), device, w, h, s.stream);
                 } else if (d->frame_memory->pinned(f, plane)) {
                     upload_direct(vsapi->getReadPtr(f, plane), vsapi->getStride(f, plane), row, h, device, row, s.stream);
                 } else {
@@ -133,13 +142,12 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
                 if (d->sigma[plane] == 0.f) {
                     if (s.gpu) {
-                        const std::size_t row = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float);
-                        s.gpu->copy(guide, plane, dst, plane, row, nss::plane_height(d->vi, plane));
+                        s.gpu->copy_plane(guide, dst, plane);
                         s.gpu->publish(dst, &plane, 1);
                     } else {
                         vsh::bitblt(vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), vsapi->getReadPtr(guide, plane),
                                     vsapi->getStride(guide, plane),
-                                    static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float),
+                                    static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sample,
                                     nss::plane_height(d->vi, plane));
                     }
                     continue;
@@ -155,19 +163,26 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             bool direct_out[3]{};
             for (int c = 0; c < outputs; ++c) {
                 const int plane = planes[c];
-                const std::size_t row = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float);
+                const std::size_t row = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sample;
                 if (s.gpu) {
-                    s.gpu->write(s.out.as<float>() + offset[c], row, dst, plane, row, nss::plane_height(d->vi, plane));
+                    const std::size_t pitch = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float);
+                    s.gpu->write(s.out.as<float>() + offset[c], pitch, dst, plane, pitch, nss::plane_height(d->vi, plane));
                     s.gpu->publish(dst, &plane, 1);
                     continue;
                 }
+                const void* result = s.out.as<float>() + offset[c];
+                if (s.packed.get()) {
+                    pack_host16(noisy, plane, d->vi.format, vsapi, result, s.packed.get(),
+                                nss::plane_width(d->vi, plane), nss::plane_height(d->vi, plane), s.stream);
+                    result = s.packed.get();
+                }
                 direct_out[c] = d->frame_memory->pinned(dst, plane);
                 if (direct_out[c]) {
-                    download_direct(s.out.as<float>() + offset[c], row, row, nss::plane_height(d->vi, plane),
+                    download_direct(result, row, row, nss::plane_height(d->vi, plane),
                                     vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), s.stream);
                 } else {
-                    begin_download(s.out.as<float>() + offset[c], row, row, nss::plane_height(d->vi, plane),
-                                   staging + (2 * frame + offset[c]) * sizeof(float), s.stream);
+                    begin_download(result, row, row, nss::plane_height(d->vi, plane),
+                                   staging + (2 * frame + offset[c]) * sample, s.stream);
                 }
             }
             NSS_CUDA_CHECK(cudaMemcpyAsync(s.stats_host.get(), s.stats.get(), 2 * sizeof(unsigned long long),
@@ -176,8 +191,8 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             for (int c = 0; c < outputs; ++c) {
                 if (s.gpu || direct_out[c]) continue;
                 const int plane = planes[c];
-                const std::size_t row = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float);
-                finish_download(staging + (2 * frame + offset[c]) * sizeof(float), row, nss::plane_height(d->vi, plane),
+                const std::size_t row = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sample;
+                finish_download(staging + (2 * frame + offset[c]) * sample, row, nss::plane_height(d->vi, plane),
                                 vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane));
             }
             patches = s.stats_host.as<unsigned long long>()[0];
@@ -208,7 +223,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     Da3dData& d = *data;
     d.node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     d.vi = *vsapi->getVideoInfo(d.node);
-    static_cast<nss::Da3dParams&>(d) = nss::frontend::parse_da3d(vsapi, in, d.vi, "nss_cuda");
+    const auto working = nss::frontend::working_info(d.vi, core, vsapi);
+    static_cast<nss::Da3dParams&>(d) = nss::frontend::parse_da3d(vsapi, in, working, "nss_cuda");
     d.ref = nss::get_node(vsapi, in, "ref", 0, nullptr);
     if (!nss::same_video(d.vi, *vsapi->getVideoInfo(d.ref)))
         throw std::invalid_argument("nss_cuda.DA3D: ref must have the clip's format, size and length");
@@ -234,6 +250,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     if (d.joint) d.frame_floats = 3 * d.plane_floats;
     const std::size_t plane_bytes = d.plane_floats * sizeof(float);
     const std::size_t frame_bytes = std::max<std::size_t>(d.frame_floats, 1) * sizeof(float);
+    const std::size_t packed_bytes = !d.gpu && d.vi.format.bitsPerSample == 16 && d.frame_floats ? plane_bytes / 2 : 0;
+    const std::size_t staging_bytes = d.gpu ? 0 : 3 * (packed_bytes ? frame_bytes / 2 : frame_bytes);
     // The output frame a stream's request holds (rows at most 64-byte aligned).
     std::size_t output_bytes = 0;
     for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
@@ -242,7 +260,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     // device: noisy, guide, out (+ the transformed planes) and work; pinned staging; the output frame
     const std::size_t stream_bytes =
-        3 * frame_bytes + (d.joint ? 6 * plane_bytes : 0) + work + 3 * frame_bytes + output_bytes;
+        3 * frame_bytes + (d.joint ? 6 * plane_bytes : 0) + work + staging_bytes + packed_bytes + output_bytes;
     const std::size_t limit = d.budget ? d.budget->snapshot().limit : SIZE_MAX;
     // Single-channel tiles run two to an SM, and a third frame in flight
     // fills the GPU (gray 1080p sigma 10: 70.7 to 86.2 fps); joint RGB is
@@ -277,7 +295,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
             if (d.joint) s->transformed = DeviceBuffer(6 * plane_bytes, d.budget);
             if (work) s->work = DeviceBuffer(work, d.budget);
             s->stats = DeviceBuffer(2 * sizeof(unsigned long long), d.budget);
-            s->staging = PinnedBuffer(3 * frame_bytes, d.budget);
+            if (packed_bytes) s->packed = DeviceBuffer(packed_bytes, d.budget);
+            if (staging_bytes) s->staging = PinnedBuffer(staging_bytes, d.budget);
             s->stats_host = PinnedBuffer(2 * sizeof(unsigned long long), d.budget);
             slots.push_back(std::move(s));
         }
@@ -299,7 +318,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_da3d(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kDa3dSignature), gpu_frames);
-    vspapi->registerFunction("DA3D", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("DA3D", args.c_str(), clip_return(gpu_frames), gpu_create<create, nss::frontend::Planes16::Guide>,
                              nullptr, plugin);
 }
 

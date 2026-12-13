@@ -857,12 +857,97 @@ __global__ void __launch_bounds__(32 * kLaneWarps) spatial_match_lane_kernel(con
     }
 }
 
+// Two 9x9 prediction windows for one 8x8 reference. Each lane
+// owns a subset of the vertical offsets and keeps two distinct keys.
+// A final XOR tree merges those lists across the eight lanes.
+template <bool Crop>
+__device__ __forceinline__ unsigned long long scan_pair8(const float* plane, const MatchGeometry& g,
+                                                         unsigned centers, int count, int sub, const float* ref) {
+    const unsigned a = __shfl_sync(kAllLanes, centers, 0, 8);
+    const unsigned b = __shfl_sync(kAllLanes, centers, 1, 8);
+    const int ax = int(a & 65535u), ay = int(a >> 16);
+    const int bx = int(b & 65535u), by = int(b >> 16);
+    const int dx = min(9, abs(bx - ax)), dy = min(9, abs(by - ay));
+    unsigned long long best = kLaneEmpty, second = kLaneEmpty;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int mx = i ? bx : ax, my = i ? by : ay;
+        for (int j = 0; j < 9; ++j) {
+            // Visit the full columns first, then the exposed rows of the
+            // second window. Without clipping, discard equal keys below.
+            const int x = Crop && i && bx > ax ? mx + 4 - j : mx - 4 + j;
+            const int rows = Crop && i && j >= dx ? dy : 9;
+            const int y0 = my - 4 + (Crop && i && by > ay ? 9 - rows : 0);
+            const bool valid = i < count && x >= 0 && x <= g.width - 8;
+            const int sx = min(max(x, 0), g.width - 8) + sub;
+            float v[16];
+#pragma unroll
+            for (int k = 0; k < 16; ++k)
+                v[k] = plane[static_cast<long long>(min(max(y0 + k, 0), g.height - 1)) * g.pitch + sx];
+            // Reduce several consecutive vertical offsets together. At XOR
+            // stage bit, keep the half selected by our lane and exchange
+            // the other half with the partner. Both sum the original pairs.
+            constexpr int N = 8;
+#pragma unroll
+            for (int base = 0; base < 9; base += N) {
+                if (Crop && i && !__any_sync(kAllLanes, base < rows)) break;
+                const int batch = base == 8 ? 1 : N;
+                float sums[N];
+#pragma unroll
+                for (int u = 0; u < N; ++u) {
+                    if (u >= batch) break;
+                    float sum = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const float d = ref[k] - v[base + u + k];
+                        sum = fmaf(d, d, sum);
+                    }
+                    sums[u] = sum;
+                }
+#pragma unroll
+                for (int bit = 1; bit < 8; bit *= 2) {
+                    if (bit < batch) {
+#pragma unroll
+                        for (int u = 0; u < N; u += 2 * bit) {
+                            const float l = sums[u], h = sums[u + bit];
+                            const float send = sub & bit ? l : h;
+                            sums[u] = (sub & bit ? h : l) + __shfl_xor_sync(kAllLanes, send, bit);
+                        }
+                    } else {
+                        sums[0] += __shfl_xor_sync(kAllLanes, sums[0], bit);
+                    }
+                }
+                const int u = base + sub;
+                const int y = y0 + u;
+                const bool ok = valid && sub < batch && u < rows && y >= 0 && y <= g.height - 8;
+                const unsigned long long key =
+                    ok ? static_cast<unsigned long long>(min(__float_as_uint(sums[0]), kLaneInfinity)) << 32 |
+                             lane_position(x, y)
+                       : kLaneEmpty;
+                const auto next = key < best ? best : key;
+                if ((Crop || key != best) && next < second) second = next;
+                if (key < best) best = key;
+            }
+        }
+    }
+    // Merge sorted pairs. Equal best keys in two lists count only once.
+#pragma unroll
+    for (int bit = 1; bit < 8; bit *= 2) {
+        const auto other = __shfl_xor_sync(kAllLanes, best, bit);
+        const auto runner = __shfl_xor_sync(kAllLanes, second, bit);
+        second = min(second, runner);
+        if (best != other) second = min(second, max(best, other));
+        best = min(best, other);
+    }
+    return sub == 0 ? best : sub == 1 ? second : kLaneEmpty;
+}
+
 // Predictive search in the same layout, for ps_num <= L. The lanes hold the
 // global list under (distance, t, y, x), t beside the key, and per layer the
 // layer's best L candidates. `seeded`: the centre frame's matches are already
 // in `out` and `counts` (predictive_match_square: the square matcher's, in
 // key order) and the lanes take them instead of scanning the centre window.
-template <int B, int L, int C>
+template <int B, int L, int C, bool Pair8 = false, bool Crop = false>
 __global__ void __launch_bounds__(32 * kLaneWarps) predictive_match_lane_kernel(MatchGeometry g, TemporalWindow tw, RasterGrid grid,
                                                                    int ref_begin, int ref_count, DeviceMatch* out,
                                                                    int* counts, bool seeded) {
@@ -908,7 +993,9 @@ __global__ void __launch_bounds__(32 * kLaneWarps) predictive_match_lane_kernel(
                 if (t < first || t >= last) break;
                 const float* plane = tw.frames[t];
                 unsigned long long local = kLaneEmpty;
-                if (tw.ps_num == 1) {
+                if constexpr (Pair8) {
+                    local = scan_pair8<Crop>(plane, g, centers, nc, sub, ref);
+                } else if (tw.ps_num == 1) {
                     const unsigned c = __shfl_sync(kAllLanes, centers, 0, L);
                     lane_scan<B, L, C, false>(plane, g, static_cast<int>(c & 0xffffu), static_cast<int>(c >> 16), tw.ps_range,
                                            tw.ps_range, nc > 0, ~0u, lane, ref, local);
@@ -980,6 +1067,18 @@ void launch_lane(const float* plane, const MatchGeometry& g, const TemporalWindo
     const int per_block = kLaneWarps * (32 / L);
     const int blocks = (ref_count + per_block - 1) / per_block;
     if (tw) {
+        if constexpr (B == 8 && L == 8 && C == 1) {
+            if (tw->paired_ssd && g.group == 8 && tw->ps_num == 2 && tw->ps_range == 4) {
+                if (seeded) {
+                    predictive_match_lane_kernel<B, L, C, true, true><<<blocks, 32 * kLaneWarps, 0, stream>>>(
+                        g, *tw, grid, ref_begin, ref_count, out, counts, true);
+                } else {
+                    predictive_match_lane_kernel<B, L, C, true><<<blocks, 32 * kLaneWarps, 0, stream>>>(
+                        g, *tw, grid, ref_begin, ref_count, out, counts, false);
+                }
+                return;
+            }
+        }
         predictive_match_lane_kernel<B, L, C><<<blocks, 32 * kLaneWarps, 0, stream>>>(g, *tw, grid, ref_begin, ref_count,
                                                                                    out, counts, seeded);
     } else {

@@ -3,6 +3,7 @@
 // shared group driver (outer rounds with delta relaxation) and the NCSR group
 // kernel. rclip guides matching in the first round only. Temporal output rolls
 // on the device for any number of rounds.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/common/gram_group.hpp"
 #include "cuda/common/group_driver.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
@@ -24,7 +25,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     config.model = nss::Model::NCSR;
     config.node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     config.vi = *vsapi->getVideoInfo(config.node);
-    const nss::NcsrParams p = nss::frontend::parse_ncsr(vsapi, in, config.vi, "nss_cuda");
+    const auto working = nss::frontend::working_info(config.vi, core, vsapi);
+    const nss::NcsrParams p = nss::frontend::parse_ncsr(vsapi, in, working, "nss_cuda");
     int err = 0;
     config.guide = nss::get_node(vsapi, in, "rclip", 0, &err);
     if (err) {
@@ -85,7 +87,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_ncsr(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kNcsrSignature), gpu_frames);
-    vspapi->registerFunction("NCSR", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("NCSR", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

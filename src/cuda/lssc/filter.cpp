@@ -3,11 +3,13 @@
 // device pipeline of lssc/kernels.hpp, one plane at a time. The host only
 // sequences the steps and handles index bookkeeping: the LCG sample positions
 // and the constant DCT atoms.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/common/aggregate.hpp"
 #include "cuda/lssc/kernels.hpp"
 #include "cuda/runtime/context.hpp"
 #include "cuda/runtime/frame_io.hpp"
 #include "cuda/runtime/frame_memory.hpp"
+#include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "cuda/runtime/memory.hpp"
 #include "cuda/runtime/nvtx.hpp"
@@ -78,6 +80,7 @@ struct Slot {
         inv_norm[kMaxDepth], sample_y[kMaxDepth], sample_a[kMaxDepth], sample_r[kMaxDepth], ksvd_sync[kMaxDepth],
         sources[kMaxDepth];
     DeviceBuffer num, den, out;
+    DeviceBuffer packed_in, packed_out;  // independent load and output streams
     DeviceBuffer values, mean, yy, flags, alpha0, ubuf, counters, meta;
     int turn = 0;  // the buffer set of the next plane
     std::unique_ptr<OrderedAggregator> aggregator;
@@ -241,11 +244,12 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     const VSFrame* src = d->gpu ? d->gpu->get_frame(n, d->node, ctx, frames) : frames.getFrameFilter(n, d->node, ctx);
     VSFrame* dst = d->gpu ? d->gpu->new_frame(frames, &d->vi.format, d->vi.width, d->vi.height, src)
                           : frames.newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
-    const bool whole = d->regions == d->denoised;
+    const std::size_t sample = d->gpu ? sizeof(float) : d->vi.format.bytesPerSample;
+    const bool whole = d->gpu || d->regions == d->denoised;
     const auto region = [&](int r) {
-        return g.bytes.as<std::uint8_t>() + static_cast<std::size_t>(r) * d->plane_floats * sizeof(float);
+        return g.bytes.as<std::uint8_t>() + static_cast<std::size_t>(r) * d->plane_floats * sample;
     };
-    const auto row_bytes = [&](int plane) { return static_cast<std::size_t>(d->planes[plane].width) * sizeof(float); };
+    const auto row_bytes = [&](int plane) { return static_cast<std::size_t>(d->planes[plane].width) * sample; };
     // Planes page-locked for direct DMA skip their staging copy in
     // (direct_in) or out (direct_out); src and dst are held until the copies
     // have finished.
@@ -286,17 +290,17 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         } drain{s};
         if (s.gpu) {
             s.gpu->begin();
-            s.gpu_load->begin();
+            if (s.gpu_load) s.gpu_load->begin();
             for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
                 if (d->sigma[plane] != 0.f) continue;
-                s.gpu->copy(src, plane, dst, plane, row_bytes(plane), d->planes[plane].height);
+                s.gpu->copy_plane(src, dst, plane);
                 s.gpu->publish(dst, &plane, 1);
             }
         }
         for (int plane = 0, r = 0; plane < d->vi.format.numPlanes; ++plane) {
             if (d->sigma[plane] == 0.f) continue;
             const PlaneShape& p = d->planes[plane];
-            std::uint8_t* staged = region(whole ? r++ : 0);
+            std::uint8_t* staged = d->gpu ? nullptr : region(whole ? r++ : 0);
             if (!whole && !d->gpu && !direct_in[plane]) {
                 stage_plane(vsapi->getReadPtr(src, plane), vsapi->getStride(src, plane), row_bytes(plane), p.height, staged);
             }
@@ -305,6 +309,9 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             NSS_CUDA_CHECK(cudaStreamWaitEvent(s.load, s.coded[b], 0));
             if (s.gpu) {
                 s.gpu_load->read(src, plane, s.input[b].get(), row_bytes(plane), row_bytes(plane), p.height);
+            } else if (s.packed_in.get()) {
+                unpack_host16(src, plane, d->vi.format, vsapi, staged, direct_in[plane], s.packed_in.get(),
+                              s.input[b].get(), p.width, p.height, s.load);
             } else if (direct_in[plane]) {
                 upload_direct(vsapi->getReadPtr(src, plane), vsapi->getStride(src, plane), row_bytes(plane), p.height,
                               s.input[b].get(), row_bytes(plane), s.load);
@@ -317,14 +324,19 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             // the same region takes the result.
             cudaStream_t out_stream = whole ? s.copy.get() : s.stream.get();
             if (whole) NSS_CUDA_CHECK(cudaStreamWaitEvent(s.copy, s.coded[b], 0));
+            const void* result = s.out.get();
+            if (s.packed_out.get()) {
+                pack_host16(src, plane, d->vi.format, vsapi, result, s.packed_out.get(), p.width, p.height, out_stream);
+                result = s.packed_out.get();
+            }
             if (s.gpu) {
                 s.gpu->write(s.out.get(), row_bytes(plane), dst, plane, row_bytes(plane), p.height);
                 s.gpu->publish(dst, &plane, 1);
             } else if (direct_out[plane]) {
-                download_direct(s.out.get(), row_bytes(plane), row_bytes(plane), p.height, vsapi->getWritePtr(dst, plane),
+                download_direct(result, row_bytes(plane), row_bytes(plane), p.height, vsapi->getWritePtr(dst, plane),
                                 vsapi->getStride(dst, plane), out_stream);
             } else {
-                begin_download(s.out.get(), row_bytes(plane), row_bytes(plane), p.height, staged, out_stream);
+                begin_download(result, row_bytes(plane), row_bytes(plane), p.height, staged, out_stream);
             }
             if (whole) {
                 NSS_CUDA_CHECK(cudaEventRecord(s.downloaded, s.copy));
@@ -343,8 +355,9 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         NSS_CUDA_CHECK(cudaEventSynchronize(g.done));
         for (int plane = 0, r = 0; plane < d->vi.format.numPlanes; ++plane) {
             if (d->sigma[plane] == 0.f) continue;
+            if (d->gpu) continue;
             std::uint8_t* staged = region(r++);
-            if (d->gpu || direct_out[plane]) continue;
+            if (direct_out[plane]) continue;
             finish_download(staged, row_bytes(plane), d->planes[plane].height, vsapi->getWritePtr(dst, plane),
                             vsapi->getStride(dst, plane));
         }
@@ -368,7 +381,9 @@ void VS_CC freeFilter(void* instance, VSCore*, const VSAPI*) {
 std::unique_ptr<Slot> make_slot(const LsscData& d) {
     auto slot = std::make_unique<Slot>();
     if (d.gpu) {
-        slot->gpu = std::make_unique<GpuStream>(d.gpu, slot->stream);
+        // The copy stream waits on coded and records downloaded and done.
+        // Queue the output conversion and the producer signal on it too.
+        slot->gpu = std::make_unique<GpuStream>(d.gpu, slot->copy);
         slot->gpu_load = std::make_unique<GpuStream>(d.gpu, slot->load);
     }
     const std::size_t plane_bytes = d.plane_floats * sizeof(float);
@@ -393,6 +408,10 @@ std::unique_ptr<Slot> make_slot(const LsscData& d) {
     slot->num = DeviceBuffer(plane_bytes, d.budget);
     slot->den = DeviceBuffer(plane_bytes, d.budget);
     slot->out = DeviceBuffer(plane_bytes, d.budget);
+    if (!d.gpu && d.vi.format.bitsPerSample == 16) {
+        slot->packed_in = DeviceBuffer(plane_bytes / 2, d.budget);
+        slot->packed_out = DeviceBuffer(plane_bytes / 2, d.budget);
+    }
     slot->values = floats(np * m);
     slot->mean = floats(np);
     slot->yy = floats(np);
@@ -416,7 +435,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     LsscData& d = *data;
     d.node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     d.vi = *vsapi->getVideoInfo(d.node);
-    static_cast<nss::LsscParams&>(d) = nss::frontend::parse_lssc(vsapi, in, d.vi, "nss_cuda");
+    const auto working = nss::frontend::working_info(d.vi, core, vsapi);
+    static_cast<nss::LsscParams&>(d) = nss::frontend::parse_lssc(vsapi, in, working, "nss_cuda");
     nss::validate_group_planes(d.vi, d.sigma, d.block_size);
     const VSVULKANAPI* gpu_api = take_clips("LSSC", {{"clip", &d.node}}, core, vsapi);
     d.backend = parse_backend_args(vsapi, in, "LSSC");
@@ -445,8 +465,10 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // limit's room beyond it goes first to a region per plane, then to a
     // second buffer set, then to more staging sets.
     const std::size_t plane_bytes = d.plane_floats * sizeof(float);
+    const bool packed = !d.gpu && d.vi.format.bitsPerSample == 16;
+    const std::size_t staged_plane = d.gpu ? 0 : (packed ? plane_bytes / 2 : plane_bytes);
     const int pm = d.block_size * d.block_size, plane_atoms = std::min(kAtoms, std::max(d.max_np, 1));
-    const std::size_t base_bytes = 4 * plane_bytes + lssc_work_bytes(pm, d.max_np) +
+    const std::size_t base_bytes = (packed ? 5 : 4) * plane_bytes + lssc_work_bytes(pm, d.max_np) +
                                    static_cast<std::size_t>(d.max_np) * OrderedAggregator::kBytesPerPatch + (1u << 16);
     // The DCT atoms are one device copy beside the streams.
     const std::size_t dct_bytes = std::max<std::size_t>(d.dct.size(), 1) * sizeof(float);
@@ -456,13 +478,13 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // a stream would not fit the limit (the output does not change).
     if (d.max_np > 0) {
         d.code_slots = lssc_code_slots(d.device.index, d.max_np);
-        const std::size_t one_stream = base_bytes + frame_bytes + plane_bytes;
+        const std::size_t one_stream = base_bytes + frame_bytes + staged_plane;
         while (d.code_slots > 1 && limit != SIZE_MAX &&
                one_stream + lssc_code_scratch_bytes(d.code_slots, pm, plane_atoms) > limit)
             d.code_slots /= 2;
     }
     const std::size_t slot_bytes = base_bytes + (d.max_np > 0 ? lssc_code_scratch_bytes(d.code_slots, pm, plane_atoms) : 0);
-    const std::size_t set_bytes = frame_bytes + plane_bytes;
+    const std::size_t set_bytes = frame_bytes + staged_plane;
     const std::size_t stream_bytes = slot_bytes + set_bytes;
     if (!d.backend.streams_explicit) {
         d.backend.num_streams = static_cast<int>(std::clamp<std::size_t>(limit / stream_bytes, 1, kDefaultStreams));
@@ -474,7 +496,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     const std::size_t streams = static_cast<std::size_t>(d.backend.num_streams);
     std::size_t room = limit == SIZE_MAX ? SIZE_MAX : limit - streams * stream_bytes;
-    const std::size_t more_regions = static_cast<std::size_t>(std::max(d.denoised - 1, 0)) * plane_bytes;
+    const std::size_t more_regions = static_cast<std::size_t>(std::max(d.denoised - 1, 0)) * staged_plane;
     if (d.denoised > 1 && room / streams >= more_regions) {
         d.regions = d.denoised;
         if (room != SIZE_MAX) room -= streams * more_regions;
@@ -511,10 +533,11 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
             for (int i = 0; i < d.backend.num_streams; ++i) slots.push_back(make_slot(d));
         } else {
             slots.push_back(std::make_unique<Slot>());  // every plane bypassed
+            if (d.gpu) slots.back()->gpu = std::make_unique<GpuStream>(d.gpu, slots.back()->copy);
         }
         for (std::size_t i = 0; i < sets; ++i) {
             auto set = std::make_unique<Staging>();
-            if (d.max_np > 0) set->bytes = PinnedBuffer(static_cast<std::size_t>(d.regions) * plane_bytes, d.budget);
+            if (!d.gpu && d.max_np > 0) set->bytes = PinnedBuffer(static_cast<std::size_t>(d.regions) * staged_plane, d.budget);
             NSS_CUDA_CHECK(cudaEventCreateWithFlags(&set->done, kHostWaitEvent));
             staging.push_back(std::move(set));
         }
@@ -537,7 +560,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_lssc(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kLsscSignature), gpu_frames);
-    vspapi->registerFunction("LSSC", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("LSSC", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

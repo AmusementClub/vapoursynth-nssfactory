@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "vulkan/runtime/gpu_frames.hpp"
 
+#include "frontend/format16.hpp"
 #include "vulkan/runtime/vs_api.hpp"
 
 #include <stdexcept>
@@ -14,6 +15,20 @@ namespace {
 
 std::string prefix(const char* filter) {
     return std::string("nss_vk.") + filter + ": ";
+}
+
+struct Push16 {
+    VkDeviceAddress src, dst;
+    std::uint32_t width, height, packed_pitch, float_pitch, encode;
+    float offset, scale;
+};
+static_assert(sizeof(Push16) == 48);
+
+std::uint32_t pitch_words(std::size_t bytes, std::uint32_t minimum, std::uint32_t height) {
+    // Each packed row includes a final padding half-word for odd widths.
+    if (bytes % 4 || bytes / 4 < minimum || bytes / 4 > UINT32_MAX / height)
+        throw std::invalid_argument("nss_vk: unsupported stride in 16-bit conversion");
+    return static_cast<std::uint32_t>(bytes / 4);
 }
 
 struct RepackPush {
@@ -90,8 +105,27 @@ const VSVULKANAPI* take_clips(const char* filter, std::initializer_list<ClipArg>
     return gpu ? vs_api::vulkan(vsapi) : nullptr;
 }
 
-GpuFrames::GpuFrames(std::shared_ptr<Device> device, const VSAPI* vsapi)
-    : device_(std::move(device)), vsapi_(vsapi), repack_(device_, {"runtime_plane_copy", sizeof(RepackPush)}) {}
+GpuFrames::GpuFrames(std::shared_ptr<Device> device, const VSAPI* vsapi, bool packed)
+    : device_(std::move(device)), vsapi_(vsapi) {
+    if (packed) convert16_ = Pipeline(device_, {"runtime_plane16", sizeof(Push16)});
+    else repack_ = Pipeline(device_, {"runtime_plane_copy", sizeof(RepackPush)});
+}
+
+void GpuFrames::record16(VkCommandBuffer commands, const VSFrame* packed, int index, bool encode,
+                         VkDeviceAddress src, std::size_t src_pitch, VkDeviceAddress dst, std::size_t dst_pitch,
+                         std::size_t row_bytes, int rows) const {
+    const int w = vsapi_->getFrameWidth(packed, index);
+    if (w <= 0 || w > 65535 * 64 || rows <= 0 || rows > 65535 * 4 ||
+        rows != vsapi_->getFrameHeight(packed, index) || row_bytes != sizeof(float) * w)
+        throw std::invalid_argument("nss_vk: unsupported dimensions in 16-bit conversion");
+    const auto width = static_cast<std::uint32_t>(w), height = static_cast<std::uint32_t>(rows);
+    const auto range = nss::frontend::range16(packed, index, *vsapi_->getVideoFrameFormat(packed), vsapi_);
+    const Push16 push{src, dst, width, height,
+                      pitch_words(encode ? dst_pitch : src_pitch, (width + 1) / 2, height),
+                      pitch_words(encode ? src_pitch : dst_pitch, width, height),
+                      encode ? 1u : 0u, range.offset, range.scale};
+    convert16_.dispatch(commands, &push, (width + 63) / 64, (height + 3) / 4);
+}
 
 VSFrame* GpuFrames::new_frame(nss::FrameScope& frames, const VSVideoFormat* format, int width, int height,
                               const VSFrame* props, VSCore* core) const {
@@ -148,6 +182,9 @@ void GpuFrames::read(Slot& slot, Slot::Stage stage, const VSFrame* f, int index,
     const Plane p = plane(f, index);
     if (p.ready) slot.wait_for(stage, p.ready, p.ready_value);
     slot.retain(f, vsapi_);
+    if (convert16_.get())
+        return record16(slot.commands(stage), f, index, false, p.address, p.pitch, to_address + to_offset,
+                        row_bytes, row_bytes, rows);
     record(slot.commands(stage), p.buffer, p.address, 0, p.pitch, to, to_address, to_offset, row_bytes, row_bytes,
            rows);
 }
@@ -157,6 +194,11 @@ void GpuFrames::write(Slot& slot, Slot::Stage stage, VkBuffer from, VkDeviceAddr
                       int first_row) const {
     const Plane p = plane(f, index);
     slot.retain(f, vsapi_);
+    if (convert16_.get()) {
+        if (first_row) throw std::logic_error("nss_vk: packed group output requires complete planes");
+        return record16(slot.commands(stage), f, index, true, from_address + from_offset, row_bytes,
+                        p.address, p.pitch, row_bytes, rows);
+    }
     record(slot.commands(stage), from, from_address, from_offset, row_bytes, p.buffer, p.address,
            p.pitch * static_cast<std::size_t>(first_row), p.pitch, row_bytes, rows);
 }

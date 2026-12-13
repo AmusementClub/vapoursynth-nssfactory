@@ -139,6 +139,7 @@ add_compile_definitions(NSS_BM_FUSED_TEMPLATE=$<BOOL:${NSS_BM_FUSED_TEMPLATE}>)
 option(NSS_BM_KERNEL_LAB "Build isolated BM3D SSD/DCT microkernel experiments" OFF)
 option(NSS_LSSC_EXPLORER "Build the isolated paper-track LSSC exploration library" OFF)
 option(NSS_TWSC_MIDGROUP_BATCH "Enable the FP64 G24/G32 TWSC batch path" ${NSS_HWY_X86})
+option(NSS_WNNM_CROSS_JACOBI "Experiment: batch eight WNNM G16/G32 Jacobi solves on AVX2" OFF)
 option(NSS_GEMM_MULTI_ACCUM "Enable the opt-in exact GEMM multi-accumulator candidate" OFF)
 option(NSS_ENABLE_SVD_LIBRARY "Build the opt-in LAPACKE DGESDD TWSC adapter" OFF)
 set(NSS_SVD_LIBRARY_PROVIDER_VERSION "unknown" CACHE STRING
@@ -396,6 +397,13 @@ set_target_properties(nss_cpu nss_svd_qreplay PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON)
 option(NSS_ALIGNMENT_GENERIC "Use general TWSC/NLH math and distance controls for same-model validation" OFF)
+if(NSS_WNNM_CROSS_JACOBI)
+  if(NOT NSS_HWY_X86 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
+     NOT CMAKE_CXX_COMPILER_VERSION MATCHES "^15[.]2([.]|$)")
+    message(FATAL_ERROR "NSS_WNNM_CROSS_JACOBI currently reproduces the GCC 15.2 x86 AVX2 rounding order only")
+  endif()
+  target_compile_definitions(nss_cpu PRIVATE NSS_WNNM_CROSS_JACOBI=1)
+endif()
 target_compile_definitions(nss_cpu PRIVATE NSS_ALIGNMENT_GENERIC=$<BOOL:${NSS_ALIGNMENT_GENERIC}>)
 target_compile_definitions(nss_cpu PRIVATE NSS_HAVE_LSSC_SME=${NSS_HAVE_LSSC_SME})
 if(NSS_BM_KERNEL_LAB)
@@ -653,6 +661,7 @@ nss_forbid_cpu_includes("backend-neutral frontend" ${NSS_FRONTEND_GUARDED})
 if(VapourSynth_FOUND)
   add_library(nss_frontend STATIC
     src/frontend/validate.cpp
+    src/frontend/format16.cpp
     src/frontend/full_image_args.cpp
     src/frontend/bm3d_args.cpp
     src/frontend/temporal_args.cpp

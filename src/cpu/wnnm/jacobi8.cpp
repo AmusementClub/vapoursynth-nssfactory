@@ -18,6 +18,136 @@ namespace nss {
 namespace HWY_NAMESPACE {
 namespace hn = hwy::HWY_NAMESPACE;
 
+#if defined(NSS_WNNM_CROSS_JACOBI)
+#if HWY_TARGET == HWY_AVX2
+// GCC can otherwise reassociate the dot products and change the stopping
+// sweep. Lambda bodies require the same flags as the enclosing function.
+#pragma GCC push_options
+#pragma GCC optimize("no-fast-math", "fp-contract=off")
+template <int n>
+void CrossJacobiImpl(float** R, float** U, float** S, float** Vt) {
+    const hn::ScalableTag<float> d;
+    using Vec = decltype(hn::Zero(d));
+    Vec u[n][n], v[n][n], norm[n];
+    const Vec zero = hn::Zero(d), one = hn::Set(d, 1.f);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            alignas(32) float t[8];
+            for (int k = 0; k < 8; ++k) t[k] = R[k][j * n + i];
+            u[j][i] = hn::Load(d, t);
+            v[j][i] = i == j ? one : zero;
+        }
+    }
+    // Each SIMD lane owns a different group. Reproduce the eight partial
+    // sums and reduction tree of the original single-matrix AVX2 dot.
+    auto dot = [&](const Vec* a, const Vec* b)
+                   __attribute__((always_inline, optimize("no-fast-math", "fp-contract=off"))) {
+                       Vec z[8];
+                       for (int j = 0; j < 8; ++j) {
+                           z[j] = hn::Mul(a[j], b[j]);
+                           for (int i = j + 8; i < n; i += 8) z[j] = hn::MulAdd(a[i], b[i], z[j]);
+                       }
+                       for (int j = 0; j < 4; ++j) z[j] = hn::Add(z[j], z[j + 4]);
+                       return hn::Add(hn::Add(z[0], z[3]), hn::Add(z[1], z[2]));
+                   };
+    Vec maximum = zero;
+    for (int j = 0; j < n; ++j) {
+        norm[j] = dot(u[j], u[j]);
+        maximum = hn::Max(maximum, norm[j]);
+    }
+    const Vec floor = hn::Mul(maximum, hn::Set(d, detail::kSvdRankFloorSquared));
+    auto live = hn::Eq(one, one);
+    for (int sweep = 0; sweep < 32; ++sweep) {
+        auto rotated = hn::Gt(zero, one);
+        for (int p = 0; p < n - 1; ++p) {
+            for (int q = p + 1; q < n; ++q) {
+                const Vec a = norm[p], b = norm[q];
+                const auto valid = hn::And(live, hn::And(hn::Gt(a, floor), hn::Gt(b, floor)));
+                if (hn::AllFalse(d, valid)) continue;
+                const Vec ab = dot(u[p], u[q]);
+                const auto mask = hn::And(
+                    valid, hn::Gt(hn::Abs(ab),
+                                  hn::Mul(hn::Set(d, detail::kJacobiCorrelationTolerance), hn::Sqrt(hn::Mul(a, b)))));
+                if (hn::AllFalse(d, mask)) continue;
+                rotated = hn::Or(rotated, mask);
+                const Vec delta = hn::IfThenElse(mask, hn::Mul(hn::Sub(b, a), hn::Set(d, 0.5f)), one);
+                const Vec cross = hn::IfThenElseZero(mask, ab);
+                const Vec scale = hn::Max(hn::Abs(delta), hn::Abs(cross));
+                const Vec x = hn::Div(delta, scale), y = hn::Div(cross, scale);
+                const Vec len = hn::Sqrt(hn::MulAdd(x, x, hn::Mul(y, y)));
+                const Vec t = hn::Div(y, hn::Add(x, hn::CopySign(len, x)));
+                const Vec den = hn::MulAdd(t, t, one);
+                // Match the reciprocal square root refinement in JacobiSvdN.
+                const Vec r = hn::ApproximateReciprocalSqrt(den);
+                const Vec cs = hn::IfThenElse(
+                    mask, hn::Mul(hn::MulAdd(hn::Mul(den, r), r, hn::Set(d, -3.f)), hn::Mul(r, hn::Set(d, -0.5f))),
+                    one);
+                const Vec sn = hn::Mul(cs, t);
+                auto rotate = [&](Vec* x0, Vec* x1)
+                                  __attribute__((always_inline, optimize("no-fast-math", "fp-contract=off"))) {
+                                      for (int i = 0; i < n; ++i) {
+                                          const Vec l = x0[i], h = x1[i];
+                                          x0[i] = hn::NegMulAdd(sn, h, hn::Mul(cs, l));
+                                          x1[i] = hn::MulAdd(sn, l, hn::Mul(cs, h));
+                                      }
+                                  };
+                rotate(u[p], u[q]);
+                rotate(v[p], v[q]);
+                const Vec cc = hn::Mul(cs, cs), ss = hn::Mul(sn, sn), sc = hn::Mul(cs, sn), twice = hn::Add(ab, ab);
+                norm[p] = hn::Max(zero, hn::MulAdd(cc, a, hn::NegMulAdd(sc, twice, hn::Mul(ss, b))));
+                norm[q] = hn::Max(zero, hn::MulAdd(ss, a, hn::MulAdd(sc, twice, hn::Mul(cc, b))));
+            }
+        }
+        live = rotated;
+        if (hn::AllFalse(d, live)) break;
+        for (int j = 0; j < n; ++j) norm[j] = dot(u[j], u[j]);
+    }
+    alignas(32) float values[n][8];
+    for (int j = 0; j < n; ++j) {
+        const Vec s = hn::IfThenElseZero(hn::Gt(norm[j], floor), hn::Sqrt(norm[j]));
+        hn::Store(s, d, values[j]);
+        const auto active = hn::Gt(s, hn::Set(d, 1e-20f));
+        const Vec inv = hn::IfThenElseZero(active, hn::Div(one, hn::IfThenElse(active, s, one)));
+        for (auto& z : u[j]) z = hn::Mul(z, inv);
+    }
+    for (int k = 0; k < 8; ++k) {
+        int order[n];
+        for (int a = 0; a < n; ++a) order[a] = a;
+        for (int a = 0; a < n; ++a) {
+            int best = a;
+            for (int b = a + 1; b < n; ++b)
+                if (values[order[b]][k] > values[order[best]][k]) best = b;
+            std::swap(order[a], order[best]);
+            const int j = order[a];
+            S[k][a] = values[j][k];
+            for (int i = 0; i < n; ++i) {
+                U[k][a * 64 + i] = hn::ExtractLane(u[j][i], k);
+                Vt[k][i * n + a] = hn::ExtractLane(v[j][i], k);
+            }
+        }
+    }
+}
+#pragma GCC pop_options
+#endif
+
+bool CrossJacobiAvailable() { return HWY_TARGET == HWY_AVX2; }
+
+void CrossJacobi(int n, float** r, float** u, float** s, float** vt) {
+#if HWY_TARGET == HWY_AVX2
+    if (n == 16)
+        CrossJacobiImpl<16>(r, u, s, vt);
+    else
+        CrossJacobiImpl<32>(r, u, s, vt);
+#else
+    (void)n;
+    (void)r;
+    (void)u;
+    (void)s;
+    (void)vt;
+#endif
+}
+#endif
+
 void JacobiSvd8(const float* A, int lda, float* U, int ldu, float* S, float* Vt, int ldvt, float* V) {
     alignas(32) float U8[64];
     alignas(32) float V8[64];
@@ -893,6 +1023,14 @@ HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
 namespace nss {
+#if defined(NSS_WNNM_CROSS_JACOBI)
+HWY_EXPORT(CrossJacobiAvailable);
+HWY_EXPORT(CrossJacobi);
+bool wnnm_cross_jacobi_available() { return HWY_DYNAMIC_DISPATCH(CrossJacobiAvailable)(); }
+void wnnm_cross_jacobi(int n, float** r, float** u, float** s, float** vt) {
+    HWY_DYNAMIC_DISPATCH(CrossJacobi)(n, r, u, s, vt);
+}
+#endif
 HWY_EXPORT(JacobiSvd8);
 HWY_EXPORT(JacobiSvdN);
 HWY_EXPORT(HouseholderQR);

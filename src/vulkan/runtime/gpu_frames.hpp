@@ -58,7 +58,7 @@ const VSVULKANAPI* take_clips(const char* filter, std::initializer_list<ClipArg>
 // Plane I/O of GPU frames on VapourSynth's device, for one filter instance.
 class GpuFrames {
 public:
-    GpuFrames(std::shared_ptr<Device> device, const VSAPI* vsapi);
+    GpuFrames(std::shared_ptr<Device> device, const VSAPI* vsapi, bool packed = false);
 
     // A new GPU frame (newGPUVideoFrame), held by `frames` as an output.
     VSFrame* new_frame(nss::FrameScope& frames, const VSVideoFormat* format, int width, int height,
@@ -86,7 +86,8 @@ public:
     // stage of this frame.
     void publish(const Slot& slot, const VSFrame* f, int plane) const;
 
-private:
+    // Direct shader access. Retain both frames on the slot, wait for the
+    // input producer and publish the output after submission.
     struct Plane {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceAddress address = 0;
@@ -95,6 +96,12 @@ private:
         std::uint64_t ready_value = 0;
     };
     Plane plane(const VSFrame* f, int plane) const;
+    // The packed frame supplies dimensions and range. Pitches are in bytes.
+    void record16(VkCommandBuffer commands, const VSFrame* packed, int index, bool encode,
+                  VkDeviceAddress src, std::size_t src_pitch, VkDeviceAddress dst, std::size_t dst_pitch,
+                  std::size_t row_bytes, int rows) const;
+
+private:
     // Rows between two pitched layouts: one copy region where the pitches
     // agree, else plane_copy.comp.
     void record(VkCommandBuffer commands, VkBuffer from, VkDeviceAddress from_address, VkDeviceSize from_offset,
@@ -103,7 +110,7 @@ private:
 
     std::shared_ptr<Device> device_;
     const VSAPI* vsapi_;
-    Pipeline repack_;
+    Pipeline repack_, convert16_;
 };
 
 }  // namespace nss_vk

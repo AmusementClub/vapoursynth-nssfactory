@@ -63,17 +63,15 @@ struct DeviceCaps {
     std::uint64_t host_visible_device_bytes = 0;  // largest device-local + host-visible heap (ReBAR or the 256 MiB BAR)
 };
 
-// native: every kernel runs on the subgroup warp layer. emulated: the device
-// meets D22, but its widest subgroup is below 32, so kernels with more lanes
-// per reference than `native_lanes` run on the emulated layer (bit-identical,
-// slower). unsupported: a D22 requirement is missing (`missing` lists them).
+// native: the widest selectable subgroup is at least 32. emulated: the
+// device meets D22 but has narrower subgroups. unsupported: D22 requirements
+// are missing. Individual pipelines may still need the emulated layer.
 enum class Support { native, emulated, unsupported };
 
 struct Classification {
     Support support = Support::unsupported;
-    // Widest selectable subgroup: a kernel with L lanes per reference runs
-    // native when L <= native_lanes (L and subgroup sizes are powers of two,
-    // so L then divides the width; D23 as amended 2026-10-24).
+    // A native subgroup must hold the kernel's segment and divide its
+    // workgroup size. This is only the upper bound on its width.
     std::uint32_t native_lanes = 0;
     std::vector<std::string> missing;
 };

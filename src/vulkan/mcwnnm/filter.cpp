@@ -4,6 +4,7 @@
 // (common/group_driver.hpp) with one joint unit of the three channels
 // (matched on all three) and its outer rounds, and the MCWNNM kernels, as
 // nss_cuda.MCWNNM. rclip guides matching only.
+#include "vulkan/common/format_filter.hpp"
 #include "frontend/mcwnnm_args.hpp"
 #include "frontend/validate.hpp"
 #include "vulkan/common/group_driver.hpp"
@@ -27,7 +28,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     config.model = nss::Model::MCWNNM;
     config.node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     config.vi = *vsapi->getVideoInfo(config.node);
-    const nss::McwnnmParams p = nss::frontend::parse_mcwnnm(vsapi, in, config.vi, "nss_vk");
+    const auto working = nss::frontend::working_info(config.vi, core, vsapi);
+    const nss::McwnnmParams p = nss::frontend::parse_mcwnnm(vsapi, in, working, "nss_vk");
     int err = 0;
     config.guide = nss::get_node(vsapi, in, "rclip", 0, &err);
     if (err) {
@@ -92,7 +94,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_mcwnnm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kMcwnnmSignature), gpu_frames);
-    vspapi->registerFunction("MCWNNM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("MCWNNM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

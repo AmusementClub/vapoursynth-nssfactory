@@ -4,10 +4,13 @@
 #define NSS_BM_EXPERIMENT NSS_TEMPORAL_TEST_MASK
 #include "cpu/bm/matcher.hpp"
 #endif
+#include "nss/avx2_policy.hpp"
 #include "nss/cpu_api.hpp"
 #include "nss/cpu_mcwnnm.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <limits>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -68,10 +71,79 @@ int production_control(const std::vector<const float*>& refs, const std::vector<
     return nss::detail::collect_temporal(w,h,t0,nt,cfg,out,count,distance);
 }
 #endif
+#ifndef NSS_TEMPORAL_TEST_MASK
+// Exercise the production WNNM row scan against the single-candidate path.
+// Include short groups, edge clipping, merged spans wider than 129, ties,
+// distinct slot strides and layers in which every candidate is nonfinite.
+static void check_wnnm_match_paths() {
+    std::mt19937 rng(6139);
+    constexpr int nt = 5, t0 = 2;
+    for (int trial = 0; trial < 1024; ++trial) {
+        const bool wide = trial % 31 == 0;
+        const int w = wide ? 272 : 8 + rng() % 28;
+        const int h = 8 + rng() % 16;
+        nss::SearchConfig cfg;
+        cfg.block = 8;
+        cfg.group = std::array<int, 6>{2, 7, 8, 15, 16, 32}[trial % 6];
+        cfg.radius = 2;
+        cfg.ps_num = 1 + (trial / 6) % 2;
+        if (trial % 17 == 0 && cfg.group > 2) cfg.ps_num = 3;
+        if (wide) cfg.bm_range = 64;
+        cfg.ps_range = wide ? 64 : trial % 9;
+        cfg.valid_t_begin = trial % 3;
+        cfg.valid_t_end = nt - (trial / 3) % 3;
+        std::array<std::vector<float>, nt> data;
+        std::array<const float*, nt> refs;
+        std::array<int, nt> strides;
+        for (int t = 0; t < nt; ++t) {
+            strides[t] = w + t;
+            data[t].resize(strides[t] * h);
+            for (float& f : data[t]) {
+                f = trial % 5 == 0 ? 0.f : static_cast<float>(rng() % 1024) / 1023.f;
+                if (trial % 7 == 0 && t == 3) f = std::numeric_limits<float>::quiet_NaN();
+            }
+            refs[t] = data[t].data();
+        }
+        const int x = wide ? 132 : static_cast<int>(rng() % w);
+        const int y = static_cast<int>(rng() % h);
+        nss::Match expected[64], got[64];
+        auto run = [&](nss::Match* out, unsigned features = 0) {
+            return nss::predictive_match(refs.data(), strides.data(), nt, w, h, x, y, t0, cfg, out, features);
+        };
+        int n = run(expected);
+        const auto policy = [&](int radius) {
+            return nss::detail::avx2_policy(nss::detail::Avx2Algorithm::WNNM, cfg.block, cfg.group, radius);
+        };
+        const auto compare = [&](int count) {
+            if (count != n || n < 1) throw std::runtime_error("WNNM match count mismatch");
+            for (int i = 0; i < n; ++i) {
+                const auto& a = expected[i];
+                const auto& b = got[i];
+                if (a.x != b.x || a.y != b.y || a.t != b.t || a.ordinal != b.ordinal ||
+                    std::bit_cast<std::uint32_t>(a.dist) != std::bit_cast<std::uint32_t>(b.dist))
+                    throw std::runtime_error("WNNM match mismatch");
+            }
+        };
+        compare(run(got, policy(cfg.radius)));
+        cfg.use_seed_rows = true;
+        compare(run(got));
+        compare(run(got, policy(cfg.radius)));
+        cfg.radius = 0;
+        cfg.use_seed_rows = false;
+        n = run(expected);
+        compare(run(got, policy(0)));
+    }
+}
+#endif
+
 int main(){std::mt19937 rng(3917);long candidates=0,visits=0;
+#ifndef NSS_TEMPORAL_TEST_MASK
+ check_wnnm_match_paths();
+#endif
  for(int test=0;test<1500;++test){
   int nc=test%3+1,b=std::array<int,6>{1,2,4,8,12,16}[rng()%6],w=b+int(rng()%12),h=b+int(rng()%9),r=rng()%4,nt=2*r+1,t0=r;
   nss::SearchConfig cfg;cfg.block=b;cfg.group=1<<(rng()%7);cfg.radius=r;cfg.bm_range=rng()%5;cfg.ps_num=1+rng()%std::min(8,cfg.group);cfg.ps_range=rng()%4;
+  cfg.use_seed_rows=true;
   cfg.valid_t_begin=rng()%(r+1);cfg.valid_t_end=t0+1+rng()%(r+1);
   std::vector<std::vector<float>> mem(nc*nt);std::vector<const float*> refs(nc*nt);std::vector<int> strides(nc);
   for(int c=0;c<nc;++c){strides[c]=w+2+c;for(int t=0;t<nt;++t){auto&v=mem[c*nt+t];v.resize(strides[c]*h);for(auto&f:v)f=float(int(rng()%9)-4)*.125f;refs[c*nt+t]=v.data();}}

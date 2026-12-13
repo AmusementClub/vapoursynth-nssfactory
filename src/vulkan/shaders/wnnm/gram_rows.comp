@@ -32,8 +32,14 @@ void main() {
         for (int c = lane; c < pc.block; c += kN) {
             float value[kN];
             group_pixel(col, row * pc.pitch + c, n, value);
+            // Constant bounds allow spirv-opt to scalarize g (see gram_solve).
             [[unroll]] for (int j = 0; j < kN; ++j) {
-                [[unroll]] for (int k = 0; k <= j; ++k) g[j * (j + 1) / 2 + k] = fma(value[j], value[k], g[j * (j + 1) / 2 + k]);
+                [[unroll]] for (int k = 0; k < kN; ++k) {
+                    if (k <= j) {
+                        const int e = j * (j + 1) / 2 + k;
+                        g[e] = fma(value[j], value[k], g[e]);
+                    }
+                }
             }
         }
     }

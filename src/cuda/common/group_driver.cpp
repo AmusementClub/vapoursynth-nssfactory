@@ -5,6 +5,8 @@
 #include "cuda/common/chunk_cache.hpp"
 #include "cuda/common/match.hpp"
 #include "cuda/runtime/frame_io.hpp"
+#include "cuda/runtime/packed_io.hpp"
+#include "frontend/format16.hpp"
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "cuda/runtime/memory.hpp"
@@ -109,6 +111,7 @@ struct Slot {
     DeviceBuffer fixed_num, fixed_den;  // spatial fused planes: fixed-point cells, one slice
     DeviceBuffer fixed_rows;          // fixed_finish scratch, one slice
     DeviceBuffer out;                 // finished plane
+    DeviceBuffer packed_io;           // serialized packed transfers on stream or up
     DeviceBuffer matches, counts, values, scratch, patches;
     DeviceBuffer match_scratch;  // the tensor-core matcher's workspace (spatial planes that qualify)
     std::unique_ptr<OrderedAggregator> aggregator;
@@ -167,6 +170,8 @@ struct Driver : GroupFilterConfig {
     struct OutputPermit {
         Stream stream;
         std::unique_ptr<GpuStream> gpu;
+        DeviceBuffer packed;
+        PinnedBuffer staged;
     };
     std::unique_ptr<SlotPool<OutputPermit>> outputs;
     // Spatial and legacy frames: direct DMA to and from page-locked VS frame
@@ -184,6 +189,10 @@ struct Driver : GroupFilterConfig {
     // together; false (under a memory limit without room for them) downloads
     // each as it is finished.
     bool roll_batch_out = true;
+    // A GPU-resident chunk can receive the normalized F32 result directly.
+    bool packed_host = false;
+    bool roll_device_store = false;
+    std::size_t output_bytes = 0;
     std::size_t staging_bytes = 0;
     std::mutex roll_mu;
     std::condition_variable roll_cv;
@@ -286,12 +295,15 @@ int src_ring(const Driver& d) { return (d.two_stage ? 4 * d.radius + 1 : d.ntemp
 // Pinned bytes of one rolling staging set: every active plane's uploads at
 // its own size, or one plane's at the largest size for planes that take turns.
 std::size_t roll_staging_bytes(const Driver& d, bool together) {
+    // Both source and rclip are imported on the upload stream.
+    if (d.gpu) return 0;
+    const std::size_t sample_bytes = d.packed_host ? sizeof(std::uint16_t) : sizeof(float);
     const std::size_t uploads =
         static_cast<std::size_t>(d.rolling.rolling_chunk + 2 * roll_reach(d)) * (d.guide ? 2 : 1) * d.channels;
-    if (!together) return d.plane_floats * sizeof(float) * uploads;
+    if (!together) return d.plane_floats * sample_bytes * uploads;
     std::size_t bytes = 0;
     for (const GroupPlane& p : d.planes) {
-        if (p.active) bytes += p.floats * sizeof(float) * uploads;
+        if (p.active) bytes += p.floats * sample_bytes * uploads;
     }
     return bytes;
 }
@@ -377,8 +389,24 @@ void size_planes(Driver& d) {
             if (stage->active) stage->grid = make_raster_grid(p.width, p.height, stage->block, stage->step);
         }
     }
-    d.frame_bytes = frame_bytes;
-    d.regions = staging_regions(d);
+    d.output_bytes = d.frame_bytes = frame_bytes;
+    // Only active outputs need space in a device chunk. Bypassed
+    // planes are copied from the input when producing the external frame.
+    // Leave the all-bypass layout nonempty and budget full output frames.
+    d.roll_device_store = d.mode == GroupMode::Rolling && (d.gpu || d.packed_host);
+    if (d.roll_device_store && active_planes(d)) {
+        d.frame_bytes = d.plane_floats = 0;
+        for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
+            const auto& p = d.planes[plane];
+            // In a joint unit only planes[0] is active, even if the
+            // first channel is bypassed. All channels have equal geometry.
+            if (!(d.channels > 1 ? d.channel_out[plane] : p.active)) continue;
+            d.plane_offset[plane] = d.frame_bytes;
+            d.frame_bytes += p.floats * sizeof(float);
+            d.plane_floats = std::max(d.plane_floats, p.floats);
+        }
+    }
+    d.regions = d.gpu ? 0 : staging_regions(d);
 }
 
 // What a slot holds whatever its batch, before the rolling states.
@@ -402,9 +430,11 @@ SlotPlan slot_plan(const Driver& d) {
     // keep 2R+1 planes beside the window: the noisy frames (spatial, legacy)
     // or a rolling center's estimates, and then also the fixed-point sums of
     // its rounds before the last.
+    const int result_planes = d.roll_device_store ? 0 : 1;
     const std::size_t device_planes = (rolling ? 0 : static_cast<std::size_t>(device_frames(d))) +
                                       static_cast<std::size_t>(d.channels) *
-                                          ((any_ordered(d) ? 2 * d.ntemp : 0) + 1 + (d.iters > 1 ? d.ntemp : 0)) +
+                                          ((any_ordered(d) ? 2 * d.ntemp : 0) + result_planes +
+                                           (d.iters > 1 ? d.ntemp : 0)) +
                                       (any_fused(d) ? 2 + 4 * static_cast<std::size_t>(d.channels) *
                                                               (rolling ? (d.iters > 1 ? d.ntemp : 0) : 1)
                                                     : 0);
@@ -419,15 +449,24 @@ SlotPlan slot_plan(const Driver& d) {
     // Rolling also holds host chunk stores: one being built per slot, up to
     // cache_limit finished ones, and the output frames copied out of them.
     sp.chunk_bytes = d.frame_bytes * chunk;
-    sp.output = rolling ? 2 * d.frame_bytes + sp.chunk_bytes
+    sp.output = rolling ? 2 * d.output_bytes + sp.chunk_bytes
                         : d.frame_bytes * (d.mode == GroupMode::Legacy ? 2 * d.ntemp : 1);
-    sp.fixed_base = plane_bytes * device_planes + (rolling ? 0 : plane_bytes * d.regions) + sp.output + bins;
+    sp.fixed_base = plane_bytes * device_planes + (rolling ? 0 : (d.packed_host ? plane_bytes / 2 : plane_bytes) * d.regions) + sp.output + bins;
     // The cache starts at cache_chunks; what it may grow to is settled in size_staging.
+    if (d.packed_host) {
+        // One packed transfer buffer per slot, plus a device and pinned
+        // output plane per output permit for a device-resident rolling store.
+        sp.fixed_base += plane_bytes / 2;
+        if (rolling) {
+            sp.output += plane_bytes;
+            sp.fixed_base += plane_bytes;
+        }
+    }
     sp.shared_cache = rolling ? sp.chunk_bytes * d.rolling.cache_chunks : 0;
     for (const GroupPlane* p : stage_planes(d)) {
         sp.min_batch = std::max(sp.min_batch, std::min<std::size_t>(p->grid.count(), 1024) * per_ref_bytes(d, *p));
     }
-    sp.batch_out = rolling ? plane_bytes * d.channels * (chunk - 1) : 0;
+    sp.batch_out = rolling && !d.roll_device_store ? plane_bytes * d.channels * (chunk - 1) : 0;
     return sp;
 }
 
@@ -448,6 +487,7 @@ void choose_roll_layout(Driver& d, const SlotPlan& sp, std::size_t limit) {
         per_plane = per_plane && fits(true, sp.batch_out);
         d.roll_batch_out = fits(per_plane, sp.batch_out);
     }
+    if (d.roll_device_store) d.roll_batch_out = false;
     d.roll_states = 0;
     d.roll_state.assign(3, 0);
     if (rolling) {
@@ -457,7 +497,8 @@ void choose_roll_layout(Driver& d, const SlotPlan& sp, std::size_t limit) {
         if (!per_plane) d.roll_states = 1;
     }
     d.roll_together = per_plane;
-    d.staging_bytes = rolling ? roll_staging_bytes(d, per_plane) : d.plane_floats * sizeof(float) * d.regions;
+    d.staging_bytes = rolling ? roll_staging_bytes(d, per_plane)
+                              : d.plane_floats * (d.packed_host ? sizeof(std::uint16_t) : sizeof(float)) * d.regions;
 }
 
 // With pinned staging the host copies bound most filters and one stream
@@ -599,7 +640,8 @@ void plan_planes(Driver& d) {
 
 std::unique_ptr<Staging> make_staging(const Driver& d) {
     auto staging = std::make_unique<Staging>();
-    const std::size_t plane_bytes = d.plane_floats * sizeof(float);
+    const std::size_t sample_bytes = d.packed_host ? sizeof(std::uint16_t) : sizeof(float);
+    const std::size_t plane_bytes = d.plane_floats * sample_bytes;
     staging->bytes = PinnedBuffer(d.staging_bytes, d.budget);
     NSS_CUDA_CHECK(cudaEventCreateWithFlags(&staging->done, kHostWaitEvent));
     if (d.mode == GroupMode::Rolling) {
@@ -608,8 +650,9 @@ std::unique_ptr<Staging> make_staging(const Driver& d) {
             const GroupPlane& p = d.planes[plane];
             if (!p.active) continue;
             NSS_CUDA_CHECK(cudaEventCreateWithFlags(&staging->plane_done[plane], kHostWaitEvent));
+            if (d.gpu) continue;
             staging->roll_base[plane] = at;
-            staging->roll_step[plane] = (d.roll_together ? p.floats : d.plane_floats) * sizeof(float);
+            staging->roll_step[plane] = (d.roll_together ? p.floats : d.plane_floats) * sample_bytes;
             if (d.roll_together) at += staging->roll_step[plane] * chunk_uploads(d) * d.channels;
         }
         return staging;
@@ -627,6 +670,7 @@ std::unique_ptr<Slot> make_slot(const Driver& d) {
     const bool w = has_guide(d);
     const std::size_t plane_bytes = d.plane_floats * sizeof(float);
     const std::size_t unit_bytes = plane_bytes * d.channels;
+    if (d.packed_host) slot->packed_io = DeviceBuffer(plane_bytes / 2, d.budget);
     std::size_t values = 0, matches = 0, counts = 0, patches = 0, max_patches = 0, scratch = 0;
     int max_w = 1, max_h = 1;
     for (const GroupPlane* plane : stage_planes(d)) {
@@ -709,7 +753,8 @@ std::unique_ptr<Slot> make_slot(const Driver& d) {
         slot->den = DeviceBuffer(unit_bytes * d.ntemp, d.budget);
     }
     // The finished plane; rolling keeps a chunk's worth and downloads them together.
-    slot->out = DeviceBuffer(unit_bytes * (rolling && d.roll_batch_out ? d.rolling.rolling_chunk : 1), d.budget);
+    if (!d.roll_device_store)
+        slot->out = DeviceBuffer(unit_bytes * (rolling && d.roll_batch_out ? d.rolling.rolling_chunk : 1), d.budget);
     if (any_fused(d)) {
         if (!rolling) {
             slot->fixed_num = DeviceBuffer(d.plane_floats * d.channels * sizeof(unsigned long long), d.budget);
@@ -777,6 +822,7 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
         window.valid_end = radius + std::min(radius + 1, d.vi.numFrames - center);
         window.ps_num = p.ps_num;
         window.ps_range = p.ps_range;
+        window.paired_ssd = d.model == nss::Model::WNNM;
     }
     FixedTarget fixed{s.fixed_num.as<unsigned long long>(), s.fixed_den.as<unsigned long long>(), p.width, p.floats};
     fixed.channel_step = p.floats;
@@ -867,7 +913,7 @@ void copy_identity(const Driver& d, const VSAPI* vsapi, VSFrame* dst, const VSFr
                                             reinterpret_cast<const float*>(sp), static_cast<int>(ss / sizeof(float)),
                                             p.width, p.height, d.radius);
     } else {
-        vsh::bitblt(op, ds, sp, ss, static_cast<std::size_t>(p.width) * sizeof(float), p.height);
+        vsh::bitblt(op, ds, sp, ss, static_cast<std::size_t>(p.width) * d.vi.format.bytesPerSample, p.height);
     }
 }
 
@@ -994,7 +1040,7 @@ const VSFrame* frame_output(Driver* d, int n, VSFrameContext* ctx, VSCore* core,
     // A unit is one plane, or all three planes of a joint filter.
     for (int unit = 0; unit < (channels > 1 ? 1 : d->vi.format.numPlanes); ++unit) {
         const GroupPlane& p = d->planes[unit];
-        const std::size_t row_bytes = static_cast<std::size_t>(p.width) * sizeof(float);
+        const std::size_t row_bytes = static_cast<std::size_t>(p.width) * d->vi.format.bytesPerSample;
         if (!p.active) {
             for (int c = 0; c < channels; ++c) identity(unit + c);
             continue;
@@ -1036,16 +1082,13 @@ const VSFrame* frame_output(Driver* d, int n, VSFrameContext* ctx, VSCore* core,
             Slot& s = *slot;
             // On an error the queued copies must not outlive the leases of
             // the staging they read and write.
-            struct Drain {
-                cudaStream_t stream;
-                bool armed = true;
-                ~Drain() {
-                    if (armed) cudaStreamSynchronize(stream);
-                }
-            } drain{s.stream};
+            StreamDrain drain{s.stream};
             region = 0;
             const auto upload = [&](const VSFrame* frame, int plane, float* device) {
-                if (direct_in[region]) {
+                if (d->packed_host) {
+                    unpack_host16(frame, plane, d->vi.format, vsapi, g.regions[region], direct_in[region] != nullptr,
+                                  s.packed_io.get(), device, p.width, p.height, s.stream);
+                } else if (direct_in[region]) {
                     upload_direct(vsapi->getReadPtr(frame, plane), vsapi->getStride(frame, plane), row_bytes, p.height,
                                   device, row_bytes, s.stream);
                 } else {
@@ -1067,13 +1110,18 @@ const VSFrame* frame_output(Driver* d, int n, VSFrameContext* ctx, VSCore* core,
             if (d->two_stage) run_first_stage(*d, s, unit, n);
             run_rounds(*d, s, p, n);
             queue_downloads(*d, s, p, [&](int c, int k, const float* device) {
+                const void* output = device;
+                if (d->packed_host) {
+                    pack_host16(src0, unit + c, d->vi.format, vsapi, device, s.packed_io.get(), p.width, p.height, s.stream);
+                    output = s.packed_io.get();
+                }
                 if (direct_out[c]) {
                     auto* op = static_cast<std::uint8_t*>(static_cast<void*>(vsapi->getWritePtr(dst, unit + c)));
                     const std::ptrdiff_t ds = vsapi->getStride(dst, unit + c);
-                    download_direct(device, row_bytes, row_bytes, p.height, op + static_cast<std::ptrdiff_t>(k) * p.height * ds,
+                    download_direct(output, row_bytes, row_bytes, p.height, op + static_cast<std::ptrdiff_t>(k) * p.height * ds,
                                     ds, s.stream);
                 } else {
-                    begin_download(device, row_bytes, row_bytes, p.height, g.regions[slot_region(c, k)], s.stream);
+                    begin_download(output, row_bytes, row_bytes, p.height, g.regions[slot_region(c, k)], s.stream);
                 }
             });
             NSS_CUDA_CHECK(cudaEventRecord(g.done, s.stream));
@@ -1143,16 +1191,10 @@ const VSFrame* frame_output_gpu(Driver* d, int n, VSFrameContext* ctx, VSCore* c
             auto slot = d->pool->acquire();
             Slot& s = *slot;
             s.gpu->begin();
-            struct Drain {
-                cudaStream_t stream;
-                bool armed = true;
-                ~Drain() {
-                    if (armed) cudaStreamSynchronize(stream);
-                }
-            } drain{s.stream};
+            StreamDrain drain{s.stream};
             const auto identity = [&](int plane) {
                 if (!radius) {
-                    s.gpu->copy(src0, plane, dst, plane, row_bytes, p.height);
+                    s.gpu->copy_plane(src0, dst, plane);
                     return;
                 }
                 for (int sl = 0; sl < d->ntemp; ++sl) {
@@ -1346,7 +1388,11 @@ private:
 // state's sums (a unit's channels one after the other, 2R+1 ring cells each,
 // the first stage's too), the frames staged at base + i * step, and the
 // device pointer arrays of the current center's window.
-using RollDirect = std::array<const VSFrame*, 6>;
+struct RollSource {
+    const VSFrame* frame = nullptr;
+    bool staged = false;
+};
+using RollDirect = std::array<RollSource, 6>;
 
 struct PlaneRun {
     Driver& d;
@@ -1433,16 +1479,22 @@ struct PlaneRun {
                 throw std::logic_error(prefix(d) + "rolling plan and device state disagree");
             }
             const auto put = [&](int clip, int c, float* device) {
-                if (const VSFrame* f = direct[staged][static_cast<std::size_t>(clip * channels + c)]) {
-                    if (d.gpu) {
-                        s.gpu_up->read(f, plane + c, device, row_bytes, row_bytes, p.height);
-                    } else {
-                        upload_direct(vsapi->getReadPtr(f, plane + c), vsapi->getStride(f, plane + c), row_bytes, p.height,
-                                      device, row_bytes, s.up);
-                    }
+                const auto& input = direct[staged][static_cast<std::size_t>(clip * channels + c)];
+                const VSFrame* f = input.frame;
+                if (d.gpu) {
+                    s.gpu_up->read(f, plane + c, device, row_bytes, row_bytes, p.height);
+                    return;
+                }
+                if (d.packed_host) {
+                    unpack_host16(f, plane + c, d.vi.format, vsapi,
+                                  base + ((staged * clips + clip) * channels + c) * step, f && !input.staged,
+                                  s.packed_io.get(), device, p.width, p.height, s.up);
+                } else if (f) {
+                    upload_direct(vsapi->getReadPtr(f, plane + c), vsapi->getStride(f, plane + c), row_bytes,
+                                  p.height, device, row_bytes, s.up);
                 } else {
-                    upload_staged(base + ((staged * clips + clip) * channels + c) * step, row_bytes, p.height, device,
-                                  row_bytes, s.up);
+                    upload_staged(base + ((staged * clips + clip) * channels + c) * step, row_bytes,
+                                  p.height, device, row_bytes, s.up);
                 }
             };
             // On the upload stream, once the frames these buffers held are read for the last time.
@@ -1570,12 +1622,11 @@ struct PlaneRun {
         }
         for (int c = 0; c < channels; ++c) {
             if (!d.channel_out[c]) continue;
-            // The chunk's frames wait in s.out and are downloaded together at
-            // the end: downloads between the centers measured 30% longer each.
-            // Without room for that, s.out is one plane, downloaded before
-            // the next finish overwrites it (stream order).
-            float* result = s.out.as<float>() +
-                            (d.roll_batch_out ? (static_cast<std::size_t>(frame - start) * channels + c) * p.floats : 0);
+            // Direct stores are ready at the compute event. Otherwise
+            // s.out holds a batch for download, or one plane at a time.
+            const auto offset = (static_cast<std::size_t>(frame - start) * channels + c) * p.floats;
+            float* result = d.roll_device_store ? store.plane(frame - start, plane + c)
+                                                : s.out.as<float>() + (d.roll_batch_out ? offset : 0);
             const std::size_t cell = c * ring_floats + static_cast<std::size_t>(frame % nt) * p.floats;
             const float* source = r.src_frames[frame % ring].as<float>() + c * p.floats;
             if (p.fused) {
@@ -1584,14 +1635,8 @@ struct PlaneRun {
             } else {
                 aggregate_finish(acc_num + cell, acc_den + cell, source, p.width, p.height, p.width, result, s.stream);
             }
-            if (!d.roll_batch_out) {
-                if (d.gpu) {
-                    NSS_CUDA_CHECK(cudaMemcpyAsync(store.plane(frame - start, plane + c), result, row_bytes * p.height,
-                                                   cudaMemcpyDeviceToDevice, s.stream));
-                } else {
-                    begin_download(result, row_bytes, row_bytes, p.height, store.plane(frame - start, plane + c), s.stream);
-                }
-            }
+            if (!d.roll_device_store && !d.roll_batch_out)
+                begin_download(result, row_bytes, row_bytes, p.height, store.plane(frame - start, plane + c), s.stream);
         }
         clear_sums(frame % nt);  // the slice is a later frame's from here on
         NSS_CUDA_CHECK(cudaEventRecord(r.read[frame % ring].event, s.stream));
@@ -1659,12 +1704,7 @@ void queue_plane(Driver& d, RollTurn& turn, int plane, int start, int count, Chu
             for (int c = 0; c < channels; ++c) {
                 if (!d.channel_out[c]) continue;
                 const float* result = s.out.as<float>() + (static_cast<std::size_t>(i) * channels + c) * p.floats;
-                if (d.gpu) {
-                    NSS_CUDA_CHECK(cudaMemcpyAsync(store.plane(i, plane + c), result, row_bytes * p.height,
-                                                   cudaMemcpyDeviceToDevice, s.down));
-                } else {
-                    begin_download(result, row_bytes, row_bytes, p.height, store.plane(i, plane + c), s.down);
-                }
+                begin_download(result, row_bytes, row_bytes, p.height, store.plane(i, plane + c), s.down);
             }
         }
         NSS_CUDA_CHECK(cudaEventRecord(s.out_free.event, s.down));
@@ -1690,7 +1730,6 @@ std::shared_ptr<ChunkStore> compute_chunk(Driver* d, std::optional<SlotPool<Stag
         staging.emplace(d->staging->acquire());
     }
     Staging& g = **staging;
-    DeviceGuard guard(d->device.index);
     const bool w = guide_clip(*d);
     auto store = d->cache.make_store(start, count);
     const auto get = [&](VSNode* node, int fn) {
@@ -1706,8 +1745,8 @@ std::shared_ptr<ChunkStore> compute_chunk(Driver* d, std::optional<SlotPool<Stag
         const GroupPlane& p = d->planes[plane];
         if (p.active && !(unit && plane > 0)) active.push_back(plane);
         if (unit ? d->planes[0].active && d->channel_out[plane] : p.active) continue;
-        if (d->gpu) continue;
-        const std::size_t row_bytes = static_cast<std::size_t>(p.width) * sizeof(float);
+        if (d->gpu || d->packed_host) continue;
+        const std::size_t row_bytes = static_cast<std::size_t>(p.width) * d->vi.format.bytesPerSample;
         for (int i = 0; i < count; ++i) {
             const VSFrame* f = get(d->node, start + i);
             vsh::bitblt(store->plane(i, plane), row_bytes, vsapi->getReadPtr(f, plane), vsapi->getStride(f, plane),
@@ -1746,7 +1785,7 @@ std::shared_ptr<ChunkStore> compute_chunk(Driver* d, std::optional<SlotPool<Stag
             for (std::size_t j = 0; j < step; ++j) {
                 const int plane = active[first + j];
                 const GroupPlane& p = d->planes[plane];
-                const std::size_t row_bytes = static_cast<std::size_t>(p.width) * sizeof(float);
+                const std::size_t row_bytes = static_cast<std::size_t>(p.width) * d->vi.format.bytesPerSample;
                 std::uint8_t* base = g.roll_base[plane];
                 const std::size_t region = g.roll_step[plane];
                 const RollTurn& turn = *turns[j];
@@ -1756,11 +1795,15 @@ std::shared_ptr<ChunkStore> compute_chunk(Driver* d, std::optional<SlotPool<Stag
                     bool used = false;
                     for (std::size_t c = 0; c < channels; ++c) {
                         if (d->gpu || d->frame_memory->pinned(f, plane + static_cast<int>(c))) {
-                            direct[j][i][clip * channels + c] = f;
+                            direct[j][i][clip * channels + c] = {f, false};
                             used = true;
                         } else {
                             stage_plane(vsapi->getReadPtr(f, plane + c), vsapi->getStride(f, plane + c), row_bytes,
                                         p.height, base + ((i * clips + clip) * channels + c) * region);
+                            if (d->packed_host) {
+                                direct[j][i][clip * channels + c] = {f, true};
+                                used = true;
+                            }
                         }
                     }
                     if (used) {
@@ -1829,6 +1872,9 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
 
     const int start = n / d->rolling.rolling_chunk * d->rolling.rolling_chunk;
     const int count = std::min(d->rolling.rolling_chunk, nframes - start);
+    // A cache hit skips compute_chunk but still maps GPU frames and
+    // submits work on the output stream of the filter's device.
+    DeviceGuard guard(d->device.index);
     // The chunk, then the permit for the output frame (see Driver::outputs); a chunk this request computes
     // keeps its staging set until the frame is out.
     std::optional<SlotPool<Staging>::Lease> staging;
@@ -1842,6 +1888,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     VSFrame* dst = d->gpu ? d->gpu->new_frame(frames, &d->vi.format, d->vi.width, d->vi.height, src)
                           : frames.newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
     nss::stamp_contribution(dst, 0, n, d->model, vsapi);
+    StreamDrain drain{permit->stream.get(), permit->gpu != nullptr || d->packed_host};
     if (permit->gpu) permit->gpu->begin();
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
         const GroupPlane& p = d->planes[plane];
@@ -1851,15 +1898,36 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             if (written) {
                 permit->gpu->write(chunk->plane(n - chunk->start, plane), row_bytes, dst, plane, row_bytes, p.height);
             } else {
-                permit->gpu->copy(src, plane, dst, plane, row_bytes, p.height);
+                // Exportable input planes cannot be returned to the core.
+                permit->gpu->copy_plane(src, dst, plane);
             }
             permit->gpu->publish(dst, &plane, 1);
+        } else if (d->packed_host) {
+            const bool written = d->channels > 1 ? d->planes[0].active && d->channel_out[plane] : p.active;
+            const std::size_t packed_pitch = row_bytes / 2;
+            auto* target = vsapi->getWritePtr(dst, plane);
+            const auto stride = vsapi->getStride(dst, plane);
+            if (!written) {
+                vsh::bitblt(target, stride, vsapi->getReadPtr(src, plane), vsapi->getStride(src, plane),
+                            packed_pitch, p.height);
+                continue;
+            }
+            pack_host16(src, plane, d->vi.format, vsapi, chunk->plane(n - chunk->start, plane),
+                        permit->packed.get(), p.width, p.height, permit->stream);
+            const bool direct = d->frame_memory->pinned(dst, plane);
+            if (direct)
+                download_direct(permit->packed.get(), packed_pitch, packed_pitch, p.height, target, stride, permit->stream);
+            else
+                begin_download(permit->packed.get(), packed_pitch, packed_pitch, p.height, permit->staged.get(), permit->stream);
+            permit->stream.synchronize();
+            if (!direct) finish_download(permit->staged.get(), packed_pitch, p.height, target, stride);
         } else {
             copy_to_frame(chunk->plane(n - chunk->start, plane), static_cast<std::ptrdiff_t>(row_bytes),
                           vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), row_bytes, p.height);
         }
     }
     if (permit->gpu) permit->stream.synchronize();
+    drain.armed = false;
     frames.freeFrame(src);
     return frames.keep(dst);
 }
@@ -1929,9 +1997,10 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
     if (d->gpu_api) d->gpu = std::make_shared<GpuFrames>(core, d->gpu_api, vsapi);
     DeviceGuard guard(d->device.index);
     d->frame_memory = std::make_unique<FrameMemory>(core, vsapi);
+    d->packed_host = !d->gpu && d->vi.format.bitsPerSample == 16;
     plan_planes(*d);
     d->cache.configure(d->rolling.rolling_chunk, d->frame_bytes, d->plane_offset, d->cache_size, d->cache_cap,
-                       chunk_blocks(d->budget, d->gpu != nullptr));
+                       chunk_blocks(d->budget, d->roll_device_store));
     if (d->gpu && d->budget) {
         d->gpu->reserve(d->budget->snapshot().bytes[static_cast<std::size_t>(nss::ResourceKind::Workspace)] +
                         d->frame_bytes * static_cast<std::size_t>(d->cache_cap));
@@ -1950,6 +2019,11 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
         for (int i = 0; i < std::max(d->staging_sets, 1); ++i) {
             auto permit = std::make_unique<Driver::OutputPermit>();
             if (d->gpu) permit->gpu = std::make_unique<GpuStream>(d->gpu, permit->stream);
+            if (d->packed_host) {
+                const auto bytes = d->plane_floats * sizeof(std::uint16_t);
+                permit->packed = DeviceBuffer(bytes, d->budget);
+                permit->staged = PinnedBuffer(bytes, d->budget);
+            }
             permits.push_back(std::move(permit));
         }
         d->outputs = std::make_unique<SlotPool<Driver::OutputPermit>>(std::move(permits));

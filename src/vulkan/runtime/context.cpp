@@ -127,21 +127,17 @@ std::shared_ptr<Device> Device::open(int index, bool allow_unsupported) {
         throw std::runtime_error("device_id " + std::to_string(index) + " out of range (" +
                                  std::to_string(vk.devices.size()) + " Vulkan devices)");
     }
-    // One logical device per physical device for the life of the process, as
-    // CUDA's primary context: filters come and go, the device stays, and
-    // creating a filter never pays for vkCreateDevice again (owner,
-    // 2026-10-24). The registry is never destroyed: no Vulkan calls at exit
-    // or plugin unload, where the loader may already be gone. The price is
-    // one leaked device per plugin reload when VapourSynth unloads plugins
-    // with their cores (unless disableLibraryUnloading).
+    // Share a logical device across filters and cores. Release it from
+    // the last owner, after slots settle and before loader teardown, so
+    // the driver can finish its background compiler work.
     static auto* mutex = new std::mutex();
-    static auto* devices = new std::map<int, std::shared_ptr<Device>>();
+    static auto* devices = new std::map<int, std::weak_ptr<Device>>();
     // A poisoned device (a wait timed out or the device was lost) leaks
     // everything freed on it: it is set aside here, never destroyed, and the
     // next filter gets a fresh device.
     static auto* poisoned = new std::vector<std::shared_ptr<Device>>();
     std::lock_guard lock(*mutex);
-    std::shared_ptr<Device> slot = (*devices)[index];
+    std::shared_ptr<Device> slot = (*devices)[index].lock();
     if (slot && slot->poisoned()) {
         poisoned->push_back(std::move(slot));
         slot.reset();
@@ -527,10 +523,56 @@ void Device::save_pipeline_cache() {
     cache_saved_hash_ = hash;
 }
 
+namespace {
+
+// The weak process registry lets cores share devices. Keep one extra owner
+// per core and device across short-lived filters, so constructing the next
+// filter does not repeatedly start the driver's compiler threads.
+struct CoreLease {
+    VSCore* core;
+    std::shared_ptr<Device> device;
+};
+struct LeaseRegistry {
+    std::mutex mutex;
+    std::set<std::pair<VSCore*, Device*>> entries;
+};
+
+LeaseRegistry& leases() {
+    static auto* registry = new LeaseRegistry();
+    return *registry;
+}
+
+void VS_CC discard_message(int, const char*, void*) noexcept {}
+
+// VS releases its log handlers on freeCore, before unloading plugins.
+// Only drop this cache reference here. A still-live slot or filter has
+// its own shared_ptr. No calls into VS or waits for frame requests.
+void VS_CC release_lease(void* data) noexcept {
+    std::unique_ptr<CoreLease> lease(static_cast<CoreLease*>(data));
+    auto& registry = leases();
+    std::lock_guard lock(registry.mutex);
+    registry.entries.erase({lease->core, lease->device.get()});
+}
+
+void retain_for_core(VSCore* core, const VSAPI* api, const std::shared_ptr<Device>& device) {
+    auto lease = std::make_unique<CoreLease>(CoreLease{core, device});
+    auto& registry = leases();
+    {
+        std::lock_guard lock(registry.mutex);
+        if (!registry.entries.emplace(core, device.get()).second) return;
+    }
+    // No registry lock across VS callbacks. Failure simply loses reuse.
+    auto* raw = lease.release();
+    if (!api->addLogHandler(discard_message, release_lease, raw, core)) release_lease(raw);
+}
+
+}  // namespace
+
 std::shared_ptr<Device> acquire_device(int device_id, const char* filter, VSCore* core, const VSAPI* vsapi) {
     std::shared_ptr<Device> device;
     try {
         device = Device::open(device_id);
+        retain_for_core(core, vsapi, device);
     } catch (const std::exception& error) {
         throw std::invalid_argument(prefix(filter) + error.what());
     }

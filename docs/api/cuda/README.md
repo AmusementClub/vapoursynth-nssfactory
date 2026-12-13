@@ -7,6 +7,11 @@ and is identical from run to run on a given GPU, driver and build. Each page
 below describes every argument of one function; the papers and the reasoning
 behind the defaults are on the CPU pages.
 
+All filters here accept [U16, F16 and F32](../README.md#sample-formats).
+Finished output retains the input format. Legacy temporal output stays
+F32 for `core.nss.VAggregate`. Existing performance and quality figures
+refer to F32 unless otherwise indicated.
+
 ## Speed
 
 What each filter costs: frames per second at 1920x1080 YUV420 (MCWNNM: RGB)
@@ -209,7 +214,8 @@ and the output is a CPU frame.
 - The release packages include it; a source build has it when it is built
   against R81 or newer headers ([Building](../building.md)).
 - `NSS_CUDA_GPU_IMPORT_CACHE=2..16` sets how many VapourSynth frame
-  allocations each stream keeps imported (default 8).
+  allocations each stream keeps imported (default 8 for F32 and 16 for
+  filters processing U16 or F16).
 - `Backend()["gpu_frames"]` reports the mode.
 - [`nss_vk`](../vk/README.md#gpu-frames-vapoursynth-r80) takes GPU frames on
   R80 as well.

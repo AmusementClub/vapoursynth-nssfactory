@@ -5,6 +5,7 @@
 // driver (common/group_driver.hpp) around the BM3D group kernels, as
 // nss_cuda.BM3D. `ref` is the guide clip: it drives matching and supplies the
 // Wiener reference cube.
+#include "vulkan/common/format_filter.hpp"
 #include "frontend/bm3d_args.hpp"
 #include "frontend/temporal_args.hpp"
 #include "frontend/validate.hpp"
@@ -13,6 +14,7 @@
 #include "vulkan/runtime/gpu_frames.hpp"
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace nss_vk {
@@ -33,7 +35,14 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     config.guide = nss::get_node(vsapi, in, "ref", 0, &err);
     if (err) config.guide = nullptr;
     const VSVideoInfo* ref_vi = config.guide ? vsapi->getVideoInfo(config.guide) : nullptr;
-    const nss::Bm3dParams p = nss::frontend::parse_bm3d(vsapi, in, config.vi, ref_vi, "nss_vk");
+    const auto working = nss::frontend::working_info(config.vi, core, vsapi);
+    if (ref_vi && config.vi.format.bitsPerSample == 16) {
+        // Check storage as well as geometry before presenting the matching
+        // F32 layouts to the parameter parser.
+        if (!nss::same_video(config.vi, *ref_vi)) throw std::invalid_argument("nss_vk.BM3D: ref must match clip");
+        ref_vi = &working;
+    }
+    const nss::Bm3dParams p = nss::frontend::parse_bm3d(vsapi, in, working, ref_vi, "nss_vk");
     if (rolling) config.rolling = nss::frontend::parse_rolling(vsapi, in, p.radius, "BM3D", "nss_vk", kRollingCache);
     // final: the driver keeps the first stage's estimate on the device for
     // spatial and rolling output. The legacy intermediate chains two nodes.
@@ -115,7 +124,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_bm3d(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kBm3dSignature), gpu_frames);
-    vspapi->registerFunction("BM3D", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("BM3D", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

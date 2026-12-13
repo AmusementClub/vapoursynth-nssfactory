@@ -2,6 +2,8 @@
 #include "cuda/runtime/gpu_frames.hpp"
 
 #include "cuda/runtime/error.hpp"
+#include "cuda/runtime/format16_kernel.hpp"
+#include "frontend/format16.hpp"
 #include "cuda/runtime/gpu_fill.hpp"
 #include "cuda/runtime/vs_api.hpp"
 
@@ -44,12 +46,15 @@ constexpr std::size_t kMaxMemoryImports = 16;
 constexpr std::size_t kMaxSemaphoreImports = 16;
 
 std::size_t memory_import_limit() {
+    // Conversion nodes map a different set of source and destination frames
+    // at once. Evicting one import synchronizes the entire stream.
+    const auto fallback = nss::frontend::building_format16_graph() ? kMaxMemoryImports : kDefaultMemoryImports;
     const char* value = std::getenv("NSS_CUDA_GPU_IMPORT_CACHE");
-    if (!value || !*value) return kDefaultMemoryImports;
+    if (!value || !*value) return fallback;
     char* end = nullptr;
     const long parsed = std::strtol(value, &end, 10);
     return end == value || parsed < static_cast<long>(kMinMemoryImports) || parsed > static_cast<long>(kMaxMemoryImports)
-               ? kDefaultMemoryImports
+               ? fallback
                : static_cast<std::size_t>(parsed);
 }
 
@@ -500,12 +505,32 @@ void GpuStream::begin() {
 #endif
 }
 
+#if NSS_CUDA_GPU_FRAMES
+// The filters use F32 device rows. Convert directly
+// between its buffers and the imported plane, on the same stream as a copy.
+static void transfer16(const VSAPI* api, const VSFrame* frame, int plane, std::ptrdiff_t pitch,
+                       const void* src, void* dst, std::size_t device_pitch, std::size_t row_bytes,
+                       int rows, bool pack, cudaStream_t stream) {
+    const int width = api->getFrameWidth(frame, plane);
+    if (width <= 0 || pitch <= 0 || pitch % 2 || pitch / 2 < width ||
+        rows != api->getFrameHeight(frame, plane) || row_bytes != sizeof(float) * width ||
+        device_pitch < row_bytes || device_pitch % sizeof(float))
+        throw std::invalid_argument("nss_cuda: invalid packed plane");
+    const auto range = nss::frontend::range16(frame, plane, *api->getVideoFrameFormat(frame), api);
+    launch_convert16(src, pack ? device_pitch : pitch, dst, pack ? pitch : device_pitch,
+                     width, rows, pack, range.offset, range.scale, stream);
+}
+#endif
+
 void GpuStream::read(const VSFrame* frame, int plane, void* device, std::size_t device_pitch, std::size_t row_bytes,
                      int rows) {
 #if NSS_CUDA_GPU_FRAMES
     impl_->wait_input(frame, plane);
     const void* source = impl_->map_plane(frame, plane);
     const std::ptrdiff_t pitch = impl_->frames->vsapi()->getStride(frame, plane);
+    const auto* api = impl_->frames->vsapi();
+    if (api->getVideoFrameFormat(frame)->bytesPerSample == 2)
+        return transfer16(api, frame, plane, pitch, source, device, device_pitch, row_bytes, rows, false, impl_->stream);
     NSS_CUDA_CHECK(cudaMemcpy2DAsync(device, device_pitch, source, static_cast<std::size_t>(pitch), row_bytes,
                                      static_cast<std::size_t>(rows), cudaMemcpyDeviceToDevice, impl_->stream));
 #else
@@ -523,6 +548,11 @@ void GpuStream::write_rows(const void* device, std::size_t device_pitch, VSFrame
 #if NSS_CUDA_GPU_FRAMES
     auto* target = static_cast<std::uint8_t*>(impl_->map_plane(frame, plane));
     const std::ptrdiff_t pitch = impl_->frames->vsapi()->getStride(frame, plane);
+    const auto* api = impl_->frames->vsapi();
+    if (api->getVideoFrameFormat(frame)->bytesPerSample == 2) {
+        if (first_row) throw std::logic_error("nss_cuda: packed output requires complete planes");
+        return transfer16(api, frame, plane, pitch, device, target, device_pitch, row_bytes, rows, true, impl_->stream);
+    }
     target += pitch * static_cast<std::ptrdiff_t>(first_row);
     NSS_CUDA_CHECK(cudaMemcpy2DAsync(target, static_cast<std::size_t>(pitch), device, device_pitch, row_bytes,
                                      static_cast<std::size_t>(rows), cudaMemcpyDeviceToDevice, impl_->stream));
@@ -531,9 +561,15 @@ void GpuStream::write_rows(const void* device, std::size_t device_pitch, VSFrame
 #endif
 }
 
-void GpuStream::copy(const VSFrame* source, int source_plane, VSFrame* target, int target_plane, std::size_t row_bytes,
-                     int rows) {
-    copy_rows(source, source_plane, 0, target, target_plane, 0, row_bytes, rows);
+void GpuStream::copy_plane(const VSFrame* source, VSFrame* target, int plane) {
+#if NSS_CUDA_GPU_FRAMES
+    const auto* api = impl_->frames->vsapi();
+    const auto bytes = static_cast<std::size_t>(api->getFrameWidth(source, plane)) *
+                       api->getVideoFrameFormat(source)->bytesPerSample;
+    copy_rows(source, plane, 0, target, plane, 0, bytes, api->getFrameHeight(source, plane));
+#else
+    (void)source, (void)target, (void)plane;
+#endif
 }
 
 void GpuStream::copy_rows(const VSFrame* source, int source_plane, int source_first_row, VSFrame* target,
@@ -552,6 +588,22 @@ void GpuStream::copy_rows(const VSFrame* source, int source_plane, int source_fi
 #else
     (void)source, (void)source_plane, (void)source_first_row, (void)target, (void)target_plane, (void)target_first_row,
     (void)row_bytes, (void)rows;
+#endif
+}
+
+void GpuStream::convert16(const VSFrame* source, VSFrame* target, int plane, int width, int height, bool pack,
+                          float offset, float scale) {
+#if NSS_CUDA_GPU_FRAMES
+    // As in copy_rows, keep both imports live until the work has been queued.
+    impl_->wait_input(source, plane);
+    const void* from = impl_->map_plane(source, plane);
+    void* to = impl_->map_plane(target, plane);
+    const auto* api = impl_->frames->vsapi();
+    launch_convert16(from, api->getStride(source, plane), to, api->getStride(target, plane),
+                     width, height, pack, offset, scale, impl_->stream);
+#else
+    (void)source, (void)target, (void)plane, (void)width, (void)height, (void)pack, (void)offset, (void)scale;
+    throw std::logic_error("nss_cuda: GPU frames were not built");
 #endif
 }
 

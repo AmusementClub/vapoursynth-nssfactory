@@ -182,7 +182,8 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    runs-on: windows-latest
+    # VS 2026 headers require Clang 22. The runner supplies Clang 20.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -397,7 +398,8 @@ jobs:
           if-no-files-found: error
 
   build-windows-vk:
-    runs-on: windows-latest
+    # VS 2026 headers require Clang 22. The runner supplies Clang 20.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4

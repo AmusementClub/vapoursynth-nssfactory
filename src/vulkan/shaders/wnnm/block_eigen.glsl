@@ -205,26 +205,18 @@ const int kCoef = 20 * kK + 8;  // the reflectors' coefficients: 10 a step
 // own row, and for a missing (j >= k - 2) or empty (tau 0) reflector.
 float reflector(int j, int c) { return j < kK - 2 && c > j && s_v[j * kK + j] != 0.0f ? s_v[j * kK + c] : 0.0f; }
 
-int g_shift;
-int bound(int p) { return (p * kK) >> g_shift; }
-int node_of(int i, int width) {
-    int p = 0;
-    while (bound((p + 1) * 2 * width) <= i) ++p;
-    return p;
-}
-
 // d (s_slow[0 .. k)), e (s_slow[k .. 2k)): the tridiagonal matrix; on return d
 // holds the eigenvalues (no order) and s_g the vectors, one per row.
 void block_eigen_dc() {
     const int k = kK, lane = int(gl_LocalInvocationID.x), lanes = 32;
     // s_g's contents are not read: the vectors in the tridiagonal basis, rows.
-    g_shift = 0;
-    while (((k + (1 << g_shift) - 1) >> g_shift) > kWarpEigen) ++g_shift;
-    const int leaves = 1 << g_shift;
+    // This shader always solves a 32-by-32 matrix, including padded
+    // short groups. The split is exactly two 16-by-16 leaves.
+    const int leaves = 2;
     sync();
     // The tears: T = diag(T1 - |b| e_last e_last', T2 - |b| e_0 e_0') + |b| v v'.
     for (int p = 1 + lane; p < leaves; p += lanes) {
-        const int s = bound(p);
+        const int s = p * kWarpEigen;
         const float b = abs(s_slow[k + s - 1]);
         s_slow[s - 1] -= b;
         s_slow[s] -= b;
@@ -232,7 +224,7 @@ void block_eigen_dc() {
     for (int i = lane; i < k * k; i += lanes) s_g[i] = 0.0f;
     sync();
     for (int p = 0; p < leaves; ++p) {  // one warp: every leaf in turn
-        const int lo = bound(p), n = bound(p + 1) - lo, l = lane & 31;
+        const int lo = p * kWarpEigen, n = kWarpEigen, l = lane & 31;
         const int g = kU + lo * kWarpEigen;
         for (int i = l; i < n * n; i += 32) {
             const int r = i / n, c = i % n;
@@ -243,14 +235,12 @@ void block_eigen_dc() {
         for (int i = l; i < n * n; i += 32) s_g[(lo + i / n) * k + lo + i % n] = DM(g + i);
     }
     sync();
-    for (int width = 1; width < leaves; width *= 2) {
-        // The nodes of a level are merged together: node p spans leaves
-        // [2 p width, 2 (p + 1) width), its arrays are at its first row.
-        const int nodes = leaves / (2 * width);
+    {
+        // One merge, node 0, at the start of every work vector.
+        const int p = 0, lo = 0, mid = kWarpEigen, n = k;
         // z' v in the children's vectors, over sqrt 2 (|v| = sqrt 2), by value.
         for (int j = lane; j < k; j += lanes) {
-            const int p = node_of(j, width), lo = bound(p * 2 * width), mid = bound((2 * p + 1) * width);
-            const int n = bound((p + 1) * 2 * width) - lo, t = j - lo;
+            const int t = j - lo;
             const float beta = s_slow[k + mid - 1];
             const float w = (j < mid ? s_g[j * k + mid - 1] : copysign_f(1.0f, beta) * s_g[j * k + mid]) * 0.70710678118654752f;
             const float mine = DV(kLam + j);
@@ -265,10 +255,7 @@ void block_eigen_dc() {
         }
         sync();
         // Deflation, one invocation a node.
-        const int stride = nodes * 32 <= lanes ? 32 : 1;
-        if (lane % stride == 0 && lane / stride < nodes) {
-            const int p = lane / stride, lo = bound(p * 2 * width), mid = bound((2 * p + 1) * width);
-            const int n = bound((p + 1) * 2 * width) - lo;
+        if (lane == 0) {
             const float rho = 2.0f * abs(s_slow[k + mid - 1]);
             float dmax = 0.0f, zmax = 0.0f;
             for (int i = 0; i < n; ++i) dmax = max(dmax, abs(DV(kDs + lo + i))), zmax = max(zmax, abs(DV(kZs + lo + i)));
@@ -329,7 +316,6 @@ void block_eigen_dc() {
         // The roots of 1 + rho sum kz^2 / (kd - x), one an invocation, as tau
         // from the nearer pole kd[o]; Newton on tau f(tau) inside a bracket.
         for (int j = lane; j < k; j += lanes) {
-            const int p = node_of(j, width), lo = bound(p * 2 * width), mid = bound((2 * p + 1) * width);
             const int t = j - lo, kept = DVI(kCounts + 2 * p);
             if (t >= kept) {
                 DV(kNewlam + j) = DV(kDd + lo + t - kept);
@@ -381,7 +367,6 @@ void block_eigen_dc() {
         // Weights consistent with the roots (Gu and Eisenstat); the deflating
         // rotations of the vectors, one column an invocation.
         for (int j = lane; j < k; j += lanes) {
-            const int p = node_of(j, width), lo = bound(p * 2 * width), mid = bound((2 * p + 1) * width);
             const int t = j - lo, kept = DVI(kCounts + 2 * p);
             if (t < kept) {
                 const float rho = 2.0f * abs(s_slow[k + mid - 1]);
@@ -405,7 +390,6 @@ void block_eigen_dc() {
         sync();
         // The secular vectors, scaled to unit length in the product.
         for (int j = lane; j < k; j += lanes) {
-            const int p = node_of(j, width), lo = bound(p * 2 * width);
             const int t = j - lo, kept = DVI(kCounts + 2 * p);
             if (t >= kept) continue;
             const int row = kU + lo * k + t * kept;
@@ -421,10 +405,9 @@ void block_eigen_dc() {
         sync();
         // New rows: the kept vectors times the secular vectors, then the
         // deflated ones; four columns an item.
-        const int width_quads = (bound(2 * width) + 3) / 4 + 1;
+        const int width_quads = (k + 3) / 4 + 1;
         for (int item = lane; item < k * width_quads; item += lanes) {
             const int j = item / width_quads, c0 = (item % width_quads) * 4;
-            const int p = node_of(j, width), lo = bound(p * 2 * width), n = bound((p + 1) * 2 * width) - lo;
             const int t = j - lo, kept = DVI(kCounts + 2 * p);
             if (c0 >= n) continue;
             float acc[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
@@ -452,7 +435,6 @@ void block_eigen_dc() {
         }
         sync();
         for (int j = 0; j < k; ++j) {  // a row a warp: every row in turn
-            const int p = node_of(j, width), lo = bound(p * 2 * width), n = bound((p + 1) * 2 * width) - lo;
             for (int c = lane & 31; c < n; c += 32) s_g[j * k + lo + c] = DM(kTmp + lo * k + (j - lo) * n + c);
         }
         for (int j = lane; j < k; j += lanes) DV(kLam + j) = DV(kNewlam + j);

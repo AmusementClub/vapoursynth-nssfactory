@@ -29,7 +29,8 @@ jobs:
   # Windows CI and release artifacts use GNU-driver Clang targeting the MSVC ABI.
   build-clang:
     name: clang-${{ matrix.mode }}
-    runs-on: windows-latest
+    # VS 2026 headers require Clang 22. The runner supplies Clang 20.
+    runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:

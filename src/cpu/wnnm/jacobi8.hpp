@@ -5,6 +5,10 @@
 
 namespace nss {
 
+#if defined(NSS_WNNM_CROSS_JACOBI)
+bool wnnm_cross_jacobi_available();
+void wnnm_cross_jacobi(int n, float** r, float** u, float** s, float** vt);
+#endif
 void jacobi_svd_8(const float* A, int lda, float* U, int ldu, float* S, float* Vt, int ldvt, float* V);
 // jacobi_svd_n for 9 <= n <= kSvdMaxN with the column work in vectors (same
 // pair order and stopping rules; dot products in another order).

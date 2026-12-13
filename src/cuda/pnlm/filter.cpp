@@ -12,9 +12,11 @@
 // so requests cannot wait for one another in a circle). Page-locked
 // VapourSynth planes (FrameMemory, vapoursynth-classic) go to and from the
 // device directly; others through pinned staging.
+#include "cuda/common/format_filter.hpp"
 #include "cuda/pnlm/kernels.hpp"
 #include "cuda/runtime/context.hpp"
 #include "cuda/runtime/frame_io.hpp"
+#include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "cuda/runtime/memory.hpp"
@@ -165,7 +167,7 @@ private:
 struct Slot {
     Stream stream;
     std::unique_ptr<GpuStream> gpu;
-    DeviceBuffer out, est, keys;
+    DeviceBuffer out, est, keys, packed;
 };
 
 // Where a frame in flight has its result downloaded to.
@@ -187,6 +189,7 @@ struct PnlmData : nss::PnlmParams {
     int planes[3] = {};
     int count = 0;               // filtered planes
     std::size_t frame_floats = 0;
+    bool packed_host = false;
     FrameCache cache;
     std::unique_ptr<SlotPool<Stage>> stages;
     std::unique_ptr<SlotPool<Slot>> pool;
@@ -243,7 +246,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
                     continue;
                 }
                 stage_plane(vsapi->getReadPtr(frame, plane), vsapi->getStride(frame, plane),
-                            static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float),
+                            static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * d->vi.format.bytesPerSample,
                             nss::plane_height(d->vi, plane), f->staging.as<float>() + d->offset[c]);
             }
         }
@@ -254,7 +257,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
             if (d->sigma[plane] != 0.f) continue;
             vsh::bitblt(vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), vsapi->getReadPtr(src, plane),
-                        vsapi->getStride(src, plane), static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float),
+                        vsapi->getStride(src, plane), static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * d->vi.format.bytesPerSample,
                         nss::plane_height(d->vi, plane));
         }
     }
@@ -265,22 +268,15 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     window.wait_queued();
     auto* out_bytes = stage->bytes.as<std::uint8_t>();
     // On an error the queued copies must not outlive the pins, the frames and the stage.
-    struct Drain {
-        cudaEvent_t done;
-        bool armed = false;
-        ~Drain() {
-            if (armed) cudaEventSynchronize(done);
-        }
-    } drain{stage->done.event};
     {
         auto slot = d->pool->acquire(n);
         Slot& s = *slot;
+        StreamDrain drain{s.stream};
         if (s.gpu) {
             s.gpu->begin();
             for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
                 if (d->sigma[plane] != 0.f) continue;
-                const std::size_t row = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float);
-                s.gpu->copy(src, plane, dst, plane, row, nss::plane_height(d->vi, plane));
+                s.gpu->copy_plane(src, dst, plane);
                 s.gpu->publish(dst, &plane, 1);
             }
         }
@@ -292,7 +288,12 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
                 const int w = nss::plane_width(d->vi, plane), h = nss::plane_height(d->vi, plane);
                 const std::size_t row = static_cast<std::size_t>(w) * sizeof(float);
                 float* device = f->planes.as<float>() + d->offset[c];
-                if (direct_in[static_cast<std::size_t>(t)][static_cast<std::size_t>(c)]) {
+                if (d->packed_host) {
+                    unpack_host16(sources[static_cast<std::size_t>(t)], plane, d->vi.format, vsapi,
+                                  f->staging.as<float>() + d->offset[c],
+                                  direct_in[static_cast<std::size_t>(t)][static_cast<std::size_t>(c)],
+                                  s.packed.get(), device, w, h, s.stream);
+                } else if (direct_in[static_cast<std::size_t>(t)][static_cast<std::size_t>(c)]) {
                     const VSFrame* frame = sources[static_cast<std::size_t>(t)];
                     if (s.gpu) {
                         s.gpu->read(frame, plane, device, row, row, h);
@@ -310,7 +311,6 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         for (CachedFrame* f : window.frames()) {
             if (!window.uploads(f)) NSS_CUDA_CHECK(cudaStreamWaitEvent(s.stream, f->ready.event, 0));
         }
-        drain.armed = true;
         for (int c = 0; c < d->count; ++c) {
             const int plane = d->planes[c];
             const int w = nss::plane_width(d->vi, plane), h = nss::plane_height(d->vi, plane);
@@ -332,6 +332,13 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             if (s.gpu) {
                 s.gpu->write(out, row, dst, plane, row, h);
                 s.gpu->publish(dst, &plane, 1);
+            } else if (d->packed_host) {
+                pack_host16(src, plane, d->vi.format, vsapi, out, s.packed.get(), w, h, s.stream);
+                if (direct_out[c])
+                    download_direct(s.packed.get(), row / 2, row / 2, h, vsapi->getWritePtr(dst, plane),
+                                    vsapi->getStride(dst, plane), s.stream);
+                else
+                    begin_download(s.packed.get(), row / 2, row / 2, h, out_bytes + d->offset[c] * sizeof(float), s.stream);
             } else if (direct_out[c]) {
                 download_direct(out, row, row, h, vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), s.stream);
             } else {
@@ -340,16 +347,16 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         }
         // The stream goes to the next request once this one's work is queued.
         NSS_CUDA_CHECK(cudaEventRecord(stage->done.event, s.stream));
+        drain.armed = false;
     }
     {
         NSS_CUDA_RANGE("pnlm.wait");
-        drain.armed = false;
         NSS_CUDA_CHECK(cudaEventSynchronize(stage->done.event));
     }
     for (int c = 0; c < d->count; ++c) {
         if (d->gpu || direct_out[c]) continue;
         const int plane = d->planes[c];
-        const std::size_t row = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float);
+        const std::size_t row = static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * d->vi.format.bytesPerSample;
         finish_download(out_bytes + d->offset[c] * sizeof(float), row, nss::plane_height(d->vi, plane),
                         vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane));
     }
@@ -374,13 +381,15 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     PnlmData& d = *data;
     d.node = nss::get_node(vsapi, in, "clip", 0, nullptr);
     d.vi = *vsapi->getVideoInfo(d.node);
-    static_cast<nss::PnlmParams&>(d) = nss::frontend::parse_pnlm(vsapi, in, d.vi, "nss_cuda");
+    const auto working = nss::frontend::working_info(d.vi, core, vsapi);
+    static_cast<nss::PnlmParams&>(d) = nss::frontend::parse_pnlm(vsapi, in, working, "nss_cuda");
     const VSVULKANAPI* gpu_api = take_clips("PNLM", {{"clip", &d.node}}, core, vsapi);
     d.backend = parse_backend_args(vsapi, in, "PNLM");
     d.device = gpu_api ? acquire_core_device(d.backend, "PNLM", core, vsapi, gpu_api)
                        : acquire_device(d.backend.device_id, "PNLM", core, vsapi);
     d.budget = nss::current_budget();
     if (gpu_api) d.gpu = std::make_shared<GpuFrames>(core, gpu_api, vsapi);
+    d.packed_host = !d.gpu && d.vi.format.bitsPerSample == 16;
     d.frame_memory = std::make_unique<FrameMemory>(core, vsapi);
     std::size_t est = 0, keys = 0;
     for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
@@ -405,9 +414,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     // A stream: the output, the estimates and the keys. A stage: the pinned
     // output and the output frame it holds. A cached frame: device and pinned.
-    const std::size_t stream_bytes = frame_bytes + std::max<std::size_t>(est, 1) + keys;
-    const std::size_t stage_bytes = frame_bytes + output_bytes;
-    const std::size_t cached_bytes = 2 * frame_bytes;
+    const std::size_t stream_bytes = frame_bytes + (d.packed_host ? frame_bytes / 2 : 0) + std::max<std::size_t>(est, 1) + keys;
+    const std::size_t stage_bytes = (d.gpu ? 0 : frame_bytes) + output_bytes;
+    const std::size_t cached_bytes = (d.gpu ? 1 : 2) * frame_bytes;
     const std::size_t limit = d.budget ? d.budget->snapshot().limit : SIZE_MAX;
     const auto plan_bytes = [&](std::size_t streams, std::size_t stages, std::size_t cached) {
         return streams * stream_bytes + stages * stage_bytes + cached * cached_bytes;
@@ -431,7 +440,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         for (std::size_t i = 0; i < cached; ++i) {
             auto f = std::make_unique<CachedFrame>();
             f->planes = DeviceBuffer(frame_bytes, d.budget);
-            f->staging = PinnedBuffer(frame_bytes, d.budget);
+            if (!d.gpu) f->staging = PinnedBuffer(frame_bytes, d.budget);
             d.cache.frames.push_back(std::move(f));
         }
         std::vector<std::unique_ptr<Slot>> slots;
@@ -439,6 +448,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
             auto s = std::make_unique<Slot>();
             if (d.gpu) s->gpu = std::make_unique<GpuStream>(d.gpu, s->stream);
             s->out = DeviceBuffer(frame_bytes, d.budget);
+            if (d.packed_host) s->packed = DeviceBuffer(frame_bytes / 2, d.budget);
             s->est = DeviceBuffer(std::max<std::size_t>(est, 1), d.budget);
             if (keys) s->keys = DeviceBuffer(keys, d.budget);
             slots.push_back(std::move(s));
@@ -447,7 +457,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         std::vector<std::unique_ptr<Stage>> staged;
         for (std::size_t i = 0; i < stages; ++i) {
             staged.push_back(std::make_unique<Stage>());
-            staged.back()->bytes = PinnedBuffer(frame_bytes, d.budget);
+            if (!d.gpu) staged.back()->bytes = PinnedBuffer(frame_bytes, d.budget);
         }
         d.stages = std::make_unique<SlotPool<Stage>>(std::move(staged));
     }
@@ -467,7 +477,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 void register_pnlm(VSPlugin* plugin, const VSPLUGINAPI* vspapi, bool gpu_frames) {
     const std::string args = residency_args(signature(nss::frontend::kPnlmSignature), gpu_frames);
-    vspapi->registerFunction("PNLM", args.c_str(), clip_return(gpu_frames), nss::checked_create<create, kDefaultMemoryLimitMb>,
+    vspapi->registerFunction("PNLM", args.c_str(), clip_return(gpu_frames), gpu_create<create>,
                              nullptr, plugin);
 }
 

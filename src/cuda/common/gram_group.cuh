@@ -191,10 +191,10 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
         if (heev_info != 0) {
             for (int e = lane; e < N * N; e += N) g[e] = v[e];
             __syncthreads();
-            block_eigen<float, true>(g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * kGramDcFloats);
+            block_eigen<float, true, Model::kSharedDc32>(g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * kGramDcFloats);
         }
 #else
-        block_eigen<float, true>(g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * kGramDcFloats);
+        block_eigen<float, true, Model::kSharedDc32>(g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * kGramDcFloats);
 #endif
         __syncthreads();
         for (int e = lane; e < N * N; e += N) v[e] = g[(e % N) * N + e / N];
@@ -202,7 +202,8 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
         for (int e = lane; e < N * N; e += N) g[e] = e / N == e % N ? values[e / N] : 0.f;
         __syncthreads();
     } else {
-        block_jacobi<float, N>(g, v, cs, &flag, true, lane);
+        // N=16 has exactly two matrices in one full 32-thread CTA.
+        block_jacobi<float, N, N == 16 && Model::kWarpJacobi16>(g, v, cs, &flag, true, lane);
     }
     if constexpr (GramLaneFinish<Model>::value && N <= GramLaneFinishMax<Model>::value) {
         const float w = model.template finish_lane<N>(g, v, m, n, area, lane);
@@ -432,6 +433,23 @@ __global__ void gram_apply_kernel(GramGroupArgs a, Model model) {
 }
 
 template <class Model>
+void launch_gram_blocks(const GramGroupArgs& args, const Model& model, cudaStream_t stream) {
+    if (args.batch <= 0) return;
+    const unsigned batch = static_cast<unsigned>(args.batch);
+    if (args.group <= 16) {
+        gram_block_kernel<16, Model><<<(batch + 1) / 2, 32, 0, stream>>>(args, model);
+    } else {
+        if constexpr (GramDivide<Model>::value) {
+            if (!args.scratch) throw std::logic_error("nss_cuda: groups above 16 need the eigen scratch");
+            gram_block_bounded_kernel<32, Model><<<batch, 32, 0, stream>>>(args, model);  // nss::kWnnmMaxGroup
+        } else {
+            gram_block_kernel<32, Model><<<batch, 32, 0, stream>>>(args, model);
+        }
+    }
+    NSS_CUDA_CHECK_LAUNCH();
+}
+
+template <class Model>
 void launch_gram_groups(const GramGroupArgs& args, const Model& model, cudaStream_t stream) {
     if (args.batch <= 0) return;
     const unsigned batch = static_cast<unsigned>(args.batch);
@@ -443,17 +461,10 @@ void launch_gram_groups(const GramGroupArgs& args, const Model& model, cudaStrea
         gram_solve_kernel<Model><<<(batch + kGramChunk - 1) / kGramChunk, kGramChunk, 0, stream>>>(args, model);
         NSS_CUDA_CHECK_LAUNCH();
         gram_apply_kernel<Model><<<(batch + per_block - 1) / per_block, kGramWarps * 32, 0, stream>>>(args, model);
-    } else if (args.group <= 16) {
-        gram_block_kernel<16, Model><<<(batch + 1) / 2, 32, 0, stream>>>(args, model);
+        NSS_CUDA_CHECK_LAUNCH();
     } else {
-        if constexpr (GramDivide<Model>::value) {
-            if (!args.scratch) throw std::logic_error("nss_cuda: groups above 16 need the eigen scratch");
-            gram_block_bounded_kernel<32, Model><<<batch, 32, 0, stream>>>(args, model);  // nss::kWnnmMaxGroup
-        } else {
-            gram_block_kernel<32, Model><<<batch, 32, 0, stream>>>(args, model);
-        }
+        launch_gram_blocks(args, model, stream);
     }
-    NSS_CUDA_CHECK_LAUNCH();
 }
 
 }  // namespace nss_cuda

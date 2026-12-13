@@ -10,6 +10,11 @@ build. On VapourSynth R80 and later it also processes frames that are already
 on the GPU ([GPU frames](#gpu-frames-vapoursynth-r80)), so a chain of GPU
 filters keeps its frames in video memory.
 
+All filters here accept [U16, F16 and F32](../README.md#sample-formats).
+Finished output retains the input format. Legacy temporal output stays
+F32 for `core.nss.VAggregate`. Existing performance and quality figures
+refer to F32 unless otherwise indicated.
+
 ## Speed
 
 What each filter costs: frames per second at 1920x1080 YUV420 (MCWNNM: RGB)
@@ -107,11 +112,16 @@ BM3D's matching windows at blocks 12 and 16 use less shared memory there. The
 matches are the same; the output stays within the same tolerances, at some
 cost in speed for those shapes.
 
+On GPUs that support both 32- and 64-lane subgroups, WNNM and MCWNNM
+prefer 32 lanes. On wave64-only GPUs, groups of up to 8 patches use native
+8-lane segments for the Gram rows. Groups of 9 to 32 patches keep the
+emulated path for their 32-thread block solvers.
+
 `core.nss_vk.Backend(device_id)` reports it:
 
 | Key | Meaning |
 |---|---|
-| `support` | `native`: every kernel runs on subgroups of 32 lanes. `emulated`: the widest subgroup is below 32; kernels with more lanes per reference run on an emulated warp (same results, slower). `unsupported`: `missing` lists what the device lacks. |
+| `support` | `native`: the device supports subgroups of at least 32 lanes. `emulated`: the widest subgroup is below 32; kernels with more lanes per reference run on an emulated warp (same results, slower). `unsupported`: `missing` lists what the device lacks. |
 | `name`, `driver_name`, `driver_info`, `api_version` | The device and its driver. |
 | `optional` | Optional features present: `external_memory_host` (direct transfers), `transfer_queue` (copies beside the kernels), `host_visible_device_memory` (resizable BAR uploads). |
 | `probe_ok`, `probe_ms` | A kernel run at load. |
@@ -124,6 +134,12 @@ cost in speed for those shapes.
   software device (lavapipe, 32 KiB) runs it `emulated`, very slowly.
 - **No loader needed to load.** The plugin finds the Vulkan loader when a
   filter is created; without one, `Backend()` says so.
+- **Host device lifetime.** CPU-frame filters on a physical device share a
+  Vulkan device. Each active core retains a cache reference across filter
+  creations. A VS log handler releases that reference when the core removes
+  its handlers. The device closes after the last core and filter release it.
+  The handler does not collect messages. On hosts that print to stderr only
+  when no handler is present, install a log handler to keep receiving messages.
 - **Pipeline cache.** Compiled kernels are kept on disk per device and driver
   (`~/.cache/nssfactory/vk`, `%LOCALAPPDATA%\nssfactory\vk` on Windows), so
   only the first filter creation after an update compiles them.
