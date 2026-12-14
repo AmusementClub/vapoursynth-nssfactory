@@ -91,6 +91,10 @@ def main():
     cases = [
         ("gray default", gray, {}),
         ("gray d0", gray, dict(d=0)),
+        # Fixed spatial offsets: full interior tiles plus a one-pixel tail on both axes.
+        ("gray d0 padded", make_clip(core, vs.GRAYS, 129, 97, 25), dict(d=0, a=2, s=4, h=12.0)),
+        ("UV d0 padded", make_clip(core, vs.YUV420PS, 258, 194, 26),
+         dict(channels="UV", d=0, a=2, s=4, h=12.0)),
         ("gray d2 a1 s1", gray, dict(d=2, a=1, s=1)),
         ("gray a3 s0 h3", gray, dict(a=3, s=0, h=3.0)),
         ("gray s6 wref0.5", gray, dict(s=6, wref=0.5)),
@@ -99,6 +103,7 @@ def main():
         ("yuv420 UV", yuv420, dict(channels="UV")),
         ("yuv444 YUV", yuv444, dict(channels="YUV")),
         ("rgb default", rgb, {}),
+        ("rgb spatial", make_clip(core, vs.RGBS, 129, 97, 27), dict(d=0, a=2, s=4, h=12.0)),
         ("rgb d0 a3", rgb, dict(d=0, a=3)),
         # Beyond the one-launch path: its shared memory (s) and its window (d).
         ("gray s18", gray, dict(s=18)),  # the tile path's maps above 32 KiB (the plane path on a 32 KiB device)
@@ -143,7 +148,16 @@ def main():
     # requests in order give.
     long_gray = make_clip(core, vs.GRAYS, 53, 47, 21, length=24)
     long_rgb = make_clip(core, vs.RGBS, 41, 37, 22, length=24)
+    long_uv = make_clip(core, vs.YUV420PS, 202, 198, 24, length=24)
+    wide_rgb = make_clip(core, vs.RGBS, 101, 91, 28, length=24)
     orders = [("d1", long_gray, {}), ("d2 rclip", long_gray, dict(d=2, rclip=make_clip(core, vs.GRAYS, 53, 47, 23, length=24))),
+              ("d1 RGB interior", wide_rgb, dict(d=1, a=2, s=4)),
+              ("d2 RGB reuse", wide_rgb, dict(d=2, a=2, s=4)),
+              ("d2 RGB limited", wide_rgb, dict(d=2, a=2, s=4, memory_limit_mb=4)),
+              ("d4 RGB partial", wide_rgb, dict(d=4, a=2, s=4, memory_limit_mb=6)),
+              ("d2 Y reuse", long_gray, dict(d=2, a=2, s=4)),
+              ("d3 UV reuse", long_uv, dict(channels="UV", d=3, a=2, s=4)),
+              ("d4 UV partial", long_uv, dict(channels="UV", d=4, a=2, s=4, memory_limit_mb=6)),
               ("rgb d1", long_rgb, {}), ("d3 s30", long_gray, dict(d=3, a=1, s=30)),
               ("d1 wmode2", long_gray, dict(wmode=2, h=20.0))]
     for label, clip, kw in ([orders[0]] if args.quick else orders):
@@ -201,7 +215,7 @@ def main():
     # More VapourSynth threads than slots: requests that wait for a frame
     # another request uploads must not hold the slots that one needs.
     core.num_threads = 16
-    for label, clip, kw in ([orders[0]] if args.quick else [orders[0], orders[1], orders[3]]):
+    for label, clip, kw in ([orders[0]] if args.quick else [orders[0], orders[1], orders[3], orders[6]]):
         expected = [frame_planes(vk(clip, **kw), n) for n in range(clip.num_frames)]
         node = vk(clip, num_streams=1, **kw)
         order = [int(n) for n in np.random.default_rng(9).permutation(clip.num_frames)] * 2

@@ -116,14 +116,10 @@ float pnlm_mix(float raw, vec2 rule) {
 }
 
 #ifdef PNLM_WEIGH
-// The estimate of one reference patch (nss_cuda's weigh): k matches, their
-// positions and weights in shared sxy[slot] / sw[slot] (k <= group; dead
-// slots have k = 0), by the WARP_L lanes of a segment, lane ll taking the
-// patch pixels ll, ll + WARP_L, ... Every lane of the workgroup calls it in
-// uniform control flow (the warp layer's rule): the loop runs `group`
-// iterations everywhere and entries past k add zeros, which leaves every sum
-// bit for bit as it is (no sum here can be -0, so x + 0 == x). Stores the
-// estimate at est[ref * AREA] when k > 0.
+// One estimate per segment, lane ll taking pixels ll, ll + WARP_L, ...
+// The packed path pads incomplete lists with zeros. The address path
+// reads only the k initialized entries, then rejoins before the butterfly.
+// Dead slots have k = 0 and still participate in all warp operations.
 #define PPL ((AREA + WARP_L - 1) / WARP_L)
 void weigh(int k, int slot, int ref, Params pr, Floats est, int ll) {
     precise float acc[PPL];
@@ -136,14 +132,22 @@ void weigh(int k, int slot, int ref, Params pr, Floats est, int ll) {
         offset[j] = on[j] ? (p / P) * pr.pitch + p % P : 0;
         acc[j] = 0.0;
     }
+#ifdef PNLM_PATCH_ADDRESS
+    for (int i = 0; i < k; ++i) {
+        const bool valid = true;
+        const float wt = sw[slot][i];
+        Plane plane = Plane(patch_base[slot][i]);
+        const int at = 0;
+#else
     const int group = pr.group;
     for (int i = 0; i < group; ++i) {
         const bool valid = i < k;
         const uint pos = valid ? sxy[slot][i] : 0u;
         const float wt = valid ? sw[slot][i] : 0.0;
-        wsum = wsum + wt;
         Plane plane = Plane(pr.frames[pnlm_pos_t(pos)]);
         const int at = pnlm_pos_y(pos) * pr.pitch + pnlm_pos_x(pos);
+#endif
+        wsum = wsum + wt;
         [[unroll]] for (int j = 0; j < PPL; ++j) {
             const float v = plane.v[at + offset[j]];
             const float vv = valid && on[j] ? v : 0.0;
@@ -152,6 +156,9 @@ void weigh(int k, int slot, int ref, Params pr, Floats est, int ll) {
             s2 = fma(vv, vv, s2);
         }
     }
+#ifdef PNLM_PATCH_ADDRESS
+    barrier();
+#endif
     s1 = w_sum_f(s1);
     s2 = w_sum_f(s2);
     if (k == 0) return;

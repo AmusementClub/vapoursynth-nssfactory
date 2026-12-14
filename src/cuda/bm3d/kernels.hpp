@@ -44,6 +44,8 @@ bool bm3d_fuses(int block, int group, bool wiener);
 // Floats of ref_cube per group the Wiener stage of this shape needs (0 for
 // the shapes that keep the reference cube in registers or shared memory).
 std::size_t bm3d_scratch_floats(int block, int group, bool wiener);
+void bm3d_predict_groups(const Bm3dGroupArgs& args, TemporalWindow window, RasterGrid grid, int begin, int height,
+                         cudaStream_t stream);
 void bm3d_filter_groups(const Bm3dGroupArgs& args, cudaStream_t stream);
 
 }  // namespace nss_cuda

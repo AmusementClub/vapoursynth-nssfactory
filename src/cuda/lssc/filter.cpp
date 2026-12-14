@@ -11,6 +11,7 @@
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
+#include "cuda/runtime/shared_planes.hpp"
 #include "cuda/runtime/memory.hpp"
 #include "cuda/runtime/nvtx.hpp"
 #include "cuda/runtime/stream_pool.hpp"
@@ -127,6 +128,7 @@ struct LsscData : nss::LsscParams {
     // Direct DMA to and from page-locked VS frame planes (vapoursynth-classic).
     std::unique_ptr<FrameMemory> frame_memory;
     std::shared_ptr<GpuFrames> gpu;
+    SharedPlanes shared;
 };
 
 // nss fill_dct_atoms: unit impulses through the orthonormal inverse 2D DCT,
@@ -229,6 +231,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
                         const VSAPI* vsapi) {
     auto* d = static_cast<LsscData*>(instance);
     if (activation == arInitial) {
+        d->shared.request(n, d->node, ctx, vsapi);
         vsapi->requestFrameFilter(n, d->node, ctx);
         return nullptr;
     }
@@ -241,8 +244,9 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     DeviceGuard guard(d->device.index);
     nss::ResourceScope resource_scope(d->budget);
     nss::FrameScope frames(vsapi);
+    const VSFrame* original = d->shared.take(n, d->node, ctx, frames);
     const VSFrame* src = d->gpu ? d->gpu->get_frame(n, d->node, ctx, frames) : frames.getFrameFilter(n, d->node, ctx);
-    VSFrame* dst = d->gpu ? d->gpu->new_frame(frames, &d->vi.format, d->vi.width, d->vi.height, src)
+    VSFrame* dst = d->gpu ? d->shared.output(*d->gpu, frames, d->vi, original, src)
                           : frames.newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
     const std::size_t sample = d->gpu ? sizeof(float) : d->vi.format.bytesPerSample;
     const bool whole = d->gpu || d->regions == d->denoised;
@@ -291,11 +295,6 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         if (s.gpu) {
             s.gpu->begin();
             if (s.gpu_load) s.gpu_load->begin();
-            for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
-                if (d->sigma[plane] != 0.f) continue;
-                s.gpu->copy_plane(src, dst, plane);
-                s.gpu->publish(dst, &plane, 1);
-            }
         }
         for (int plane = 0, r = 0; plane < d->vi.format.numPlanes; ++plane) {
             if (d->sigma[plane] == 0.f) continue;
@@ -443,7 +442,11 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     d.device = gpu_api ? acquire_core_device(d.backend, "LSSC", core, vsapi, gpu_api)
                        : acquire_device(d.backend.device_id, "LSSC", core, vsapi);
     d.budget = nss::current_budget();
-    if (gpu_api) d.gpu = std::make_shared<GpuFrames>(core, gpu_api, vsapi);
+    if (gpu_api) {
+        d.gpu = std::make_shared<GpuFrames>(core, gpu_api, vsapi);
+        for (int p = 0; p < d.vi.format.numPlanes; ++p)
+            if (d.sigma[p] == 0.f) d.shared.add(p);
+    }
     d.frame_memory = std::make_unique<FrameMemory>(core, vsapi);
     d.dct = dct_atoms(d.block_size);
     std::size_t frame_bytes = 0;

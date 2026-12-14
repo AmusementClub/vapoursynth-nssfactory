@@ -57,6 +57,9 @@ struct GroupPlane {
 
 // One batch of matched groups, recorded into `commands` (compute).
 struct GroupLaunch {
+    VkDeviceAddress spatial_source = 0;  // match this plane inside the spatial BM3D filter
+    const TemporalWindow* prediction = nullptr;  // complete spatial seeds in the filter
+    int ref_begin = 0;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     VkDeviceAddress src = 0;    // table: window slot t -> source unit (2R+1 entries)
     VkDeviceAddress guide = 0;  // same for the guide (Wiener reference), 0 without one

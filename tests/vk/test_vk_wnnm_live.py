@@ -176,19 +176,21 @@ def main():
     # Temporal: legacy against the CPU, rolling against the reduced legacy.
     seq = make_clip(core, vs.GRAYS, 64, 56, 5, length=6)
     for radius in (1,) if args.quick else (1, 2):
-        for group in (8, 16, 32):
-            kw = dict(sigma=10, radius=radius, bm_range=5, group_size=group)
+        for group, search in ((8, 5), (16, 5), (32, 5), (8, 7)):
+            kw = dict(sigma=10, radius=radius, bm_range=search, group_size=group)
+            if search == 7:
+                kw.update(block_size=8, block_step=8, ps_num=2, ps_range=4)
             want = frames(core.nss.VAggregate(core.nss.WNNM(seq, **kw), seq, radius=radius))
             legacy = frames(core.nss.VAggregate(vk(seq, temporal_mode="legacy", **kw), seq, radius=radius))
             legacy_again = frames(core.nss.VAggregate(vk(seq, temporal_mode="legacy", **kw), seq, radius=radius))
-            check(f"legacy r{radius} g{group}", want, legacy, legacy_again)
+            check(f"legacy r{radius} g{group} range{search}", want, legacy, legacy_again)
             reduced = frames(Reduced(vk(seq, temporal_mode="legacy", **kw), seq, radius))
             rolling = frames(vk(seq, **kw))  # rolling is the device default
-            check(f"rolling r{radius} g{group}", want, rolling, frames(vk(seq, **kw)))
+            check(f"rolling r{radius} g{group} range{search}", want, rolling, frames(vk(seq, **kw)))
             # rolling sums every center's patches in one set of fixed-point
             # cells; the reduced legacy slices sum the same terms in float
             if not psnr(reduced, rolling) >= 120:
-                failures.append(f"rolling r{radius} g{group}: {psnr(reduced, rolling):.1f} dB from the reduced legacy output")
+                failures.append(f"rolling r{radius} g{group} range{search}: {psnr(reduced, rolling):.1f} dB from the reduced legacy output")
     # The emulated layer gives the native layer's bits: a native run of one
     # case in a subprocess without the switch.
     if emulated:

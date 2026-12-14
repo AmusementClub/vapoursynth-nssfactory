@@ -521,23 +521,26 @@ static void transfer16(const VSAPI* api, const VSFrame* frame, int plane, std::p
 }
 #endif
 
-void GpuStream::read_half_uv(const VSFrame* frame, void* device, int width, int height) {
+void GpuStream::read_uv(const VSFrame* frame, void* device, int width, int height) {
 #if NSS_CUDA_GPU_FRAMES
     const auto* api = impl_->frames->vsapi();
     const auto* fmt = api->getVideoFrameFormat(frame);
-    if (fmt->colorFamily != cfYUV || fmt->sampleType != stFloat || fmt->bytesPerSample != 2)
-        throw std::invalid_argument("nss_cuda: expected half YUV input");
+    const int bytes = fmt->bytesPerSample;
+    if (fmt->colorFamily != cfYUV || (bytes != 2 && bytes != 4))
+        throw std::invalid_argument("nss_cuda: expected YUV input");
     for (int p : {1, 2}) {
         const auto pitch = api->getStride(frame, p);
         if (api->getFrameWidth(frame, p) != width || api->getFrameHeight(frame, p) != height ||
-            pitch % 2 || pitch / 2 < width)
-            throw std::invalid_argument("nss_cuda: invalid half chroma plane");
+            pitch % bytes || pitch / bytes < width)
+            throw std::invalid_argument("nss_cuda: invalid chroma plane");
         impl_->wait_input(frame, p);
     }
     // The import cache holds at least two mappings until the launch is queued.
     const void* u = impl_->map_plane(frame, 1);
     const void* v = impl_->map_plane(frame, 2);
-    launch_half_uv(u, api->getStride(frame, 1), v, api->getStride(frame, 2), device, width, height, impl_->stream);
+    const auto range = nss::frontend::range16(frame, 1, *fmt, api);
+    launch_uv(u, api->getStride(frame, 1), v, api->getStride(frame, 2), device, width, height,
+              bytes, range.offset, range.scale, impl_->stream);
 #else
     (void)frame, (void)device, (void)width, (void)height;
 #endif

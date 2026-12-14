@@ -76,6 +76,21 @@ foreach(_nss_s RANGE -1 8)
                       DEFINES S=${_nss_s} IMG=${_nss_img})
   endforeach()
 endforeach()
+# Single-frame Welsch, fixed search and patch radii. Interleave resident half UV only.
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_spatial_a2_s4 nlm/tile.comp
+                  DEFINES S=4 IMG=0 SPATIAL_A2=1 TH=26)
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_spatial_a2_s4_half nlm/tile.comp
+                  DEFINES S=4 IMG=0 SPATIAL_A2=1 TH=28 HALF_UV=1)
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_pack_uv nlm/pack_uv.comp)
+foreach(_half 0 1)
+  nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_uv28_h${_half} nlm/tile.comp
+                    DEFINES S=4 IMG=0 TH=28 HALF_UV=${_half})
+endforeach()
+# Isolate the per-offset cache check from the full-bank shader.
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_rgb28_partial nlm/tile.comp
+                  DEFINES S=4 IMG=0 TH=28 PARTIAL_MAPS=1)
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_uv28_u16 nlm/tile.comp
+                  DEFINES S=4 IMG=0 TH=28 UINT_UV=1)
 # Warp layer test (tests/vk/test_vk_warp.cpp): segments of 1 to 32 lanes,
 # native (n) and emulated (e).
 foreach(_nss_l 1 2 4 8 16 32)
@@ -237,6 +252,10 @@ endforeach()
 # lane kernels it seeds), chain (groups 34 to 64, match_block.comp's
 # arithmetic; blocks 2, 4 and 8, BM3D's below 12) and split (blocks 12 and
 # 16; _pair the lane kernels' eight-lane layout).
+foreach(_side 15 19)
+  nss_vk_add_shader(NSS_VK_SPIRV_SOURCES match_window_top7_s${_side} common/match_window.comp
+                    DEFINES B=8 NY=4 MODE=0 TOP7_SIDE=${_side})
+endforeach()
 foreach(_nss_ny 2 3 4 5 6)
   foreach(_nss_b 4 8)
     nss_vk_add_shader(NSS_VK_SPIRV_SOURCES match_window_tree_b${_nss_b}_ny${_nss_ny} common/match_window.comp
@@ -284,6 +303,10 @@ endforeach()
 # emulated e), the block kernel for every other shape of the BM3D blocks and
 # groups. LIGHT: spirv-opt -O's global value numbering after the unrolling
 # needs up to 25 GB on these (cmake/Vulkan.cmake).
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_spatial_b8_g8 bm3d/group_warp.comp LIGHT
+                  DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 SPATIAL_BM3D=1 TOP7_SIDE=19 NY=4)
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_predict_b8_g8 bm3d/group_warp.comp LIGHT
+                  DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 JOINT_BM3D=1)
 set(_nss_bm3d_warp 402 404 408 416 432 802 804 808 816 1602 1604 1608 1616)
 set(_nss_bm3d_warp_hard 464 832 1632)
 foreach(_nss_b 1 2 4 8 12 16 32)

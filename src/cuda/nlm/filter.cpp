@@ -214,6 +214,7 @@ struct NlmData : nss::NlmParams {
     std::shared_ptr<GpuFrames> gpu;
     std::unique_ptr<SlotPool<Slot>> pool;  // plane path
     bool tiles = false;
+    bool share_y = false;
     NlmTileMode tile_mode = NlmTileMode::Generic;
     bool packed_host = false;
     std::unique_ptr<SlotPool<TileSlot>> tile_pool;
@@ -604,14 +605,19 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
                     upload_staged(staging + d.plane_bytes * region, row_bytes, h, device, row_bytes, s.stream);
                 }
             };
-            if (d.tile_mode == NlmTileMode::Half2) {
-                s.gpu->read_half_uv(srcf[upload_time[i]], f->planes.src[0].get(), w, h);
+            if (s.gpu && d.tile_mode != NlmTileMode::Generic) {
+                s.gpu->read_uv(srcf[upload_time[i]], f->planes.src[0].get(), w, h);
             } else {
                 for (int c = 0; c < nc; ++c) {
-                    upload(d.first_plane + c, c, f->planes.src[c].get());
+                    upload(d.first_plane + c, c, d.tile_mode == NlmTileMode::UV ? s.out[c].get() : f->planes.src[c].get());
                     if (d.rclip) upload(d.first_plane + c, nc + c, f->planes.ref[c].get());
                 }
             }
+            // Host uploads use the idle output planes as staging. GPU uploads
+            // already interleave both planes directly into the window slot.
+            if (!s.gpu && d.tile_mode == NlmTileMode::UV)
+                nlm_pack_uv(s.out[0].as<float>(), s.out[1].as<float>(), f->planes.src[0].get(),
+                            d.plane_bytes / sizeof(float), s.stream);
             NSS_CUDA_CHECK(cudaEventRecord(f->ready.event, s.stream));
         }
         window.mark_queued();
@@ -622,7 +628,7 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
         args.mode = d.tile_mode;
         for (int t = 0; t < 2 * d.d + 1; ++t) {
             const FramePlanes& planes = window.slot(t).planes;
-            args.src[t] = planes_of(planes.src, nc);
+            args.src[t] = planes_of(planes.src, d.tile_mode == NlmTileMode::Generic ? nc : 1);
             args.ref[t] = d.rclip ? planes_of(planes.ref, nc) : args.src[t];
         }
         args.distance = d.distance;
@@ -660,7 +666,7 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
                 begin_download(s.out[c].get(), row_bytes, row_bytes, h, out + d.plane_bytes * c, s.stream);
             }
         }
-        if (s.gpu) {
+        if (s.gpu && !d.share_y) {
             for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
                 if (plane >= d.first_plane && plane < d.first_plane + nc) continue;
                 s.gpu->copy_plane(srcf[d.d], dst, plane);
@@ -696,6 +702,9 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
                         const VSAPI* vsapi) {
     auto* d = static_cast<NlmData*>(instance);
     if (activation == arInitial) {
+        // R81 consumes one request per take. Keep an ordinary center frame
+        // for the shared Y plane, separate from the foreign read-only copy.
+        if (d->share_y) vsapi->requestFrameFilter(n, d->node, ctx);
         for (int i = std::max(0, n - d->d); i <= temporal_last(n, d->d, d->vi.numFrames); ++i) {
             vsapi->requestFrameFilter(i, d->node, ctx);
             if (d->rclip) vsapi->requestFrameFilter(i, d->rclip, ctx);
@@ -708,6 +717,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     nss::ResourceScope resource_scope(d->budget);
     nss::FrameScope frames(vsapi);
 
+    const VSFrame* original = d->share_y ? frames.getFrameFilter(n, d->node, ctx) : nullptr;
     const int ntemp = 2 * d->d + 1;
     std::vector<const VSFrame*> srcf(ntemp), reff(ntemp, nullptr);
     // Exportable frames are consumed from availableFrames; temporal edge duplicates take references instead.
@@ -728,8 +738,12 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     const VSFrame* src_center = srcf[d->d];
     VSFrame* dst = nullptr;
     const MakeOutput make_output = [&]() -> VSFrame* {
-        // Exportable input planes are read-only and cannot return to the core, so every output plane is fresh.
-        if (d->gpu) {
+        // Never return a plane from getExportableFrameFilter to the core.
+        if (original) {
+            const VSFrame* fr[3]{original, nullptr, nullptr};
+            const int pl[3]{0, 1, 2};
+            dst = frames.newVideoFrame2(&d->vi.format, d->vi.width, d->vi.height, fr, pl, original, core);
+        } else if (d->gpu) {
             dst = d->gpu->new_frame(frames, &d->vi.format, d->vi.width, d->vi.height, src_center);
         } else if (d->channels == nss::ChannelMode::Y && d->vi.format.numPlanes > 1) {
             const VSFrame* fr[3]{nullptr, src_center, src_center};
@@ -827,16 +841,20 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // the first thing a limit takes, and without a limit they may use a
     // quarter of the device.
     const std::size_t span = static_cast<std::size_t>(2 * d->a + 1);
+    const bool common_uv = uv && !d->rclip && d->a == 2 && d->s == 4 && d->weight == nss::NlmWeight::Welsch;
+    const bool resident_uv = d->gpu && common_uv && d->d <= 1;
+    // Paired UV computes both directions together without frame-sized maps.
+    const bool reuse_weights = d->d == 1 && !resident_uv;
     const auto plan_tiles = [&](std::size_t n) {
         streams = n;
         stages = streams + kTileExtraStages;
         cached = window + stages;
-        weight_sets = d->d == 1 ? streams + 1 : 0;
+        weight_sets = reuse_weights ? streams + 1 : 0;
         if (weight_sets * span * span * d->plane_bytes > d->device.total_memory / kWeightShare) weight_sets = 0;
     };
     // Only the source window changes layout. U16 keeps the normal per-frame
     // range conversion. All outputs are still normalized in float.
-    if (uv && !d->rclip && d->a == 2 && d->s == 4 && d->d == 2 && d->weight == nss::NlmWeight::Welsch) {
+    if (resident_uv || (common_uv && d->d == 2)) {
         const bool half = d->gpu && d->vi.format.sampleType == stFloat && d->vi.format.bitsPerSample == 16;
         d->tile_mode = half ? NlmTileMode::Half2 : NlmTileMode::UV;
     }
@@ -849,18 +867,19 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     };
     d->tiles = nlm_tile_supported(d->d, d->a, d->s);
     if (d->tiles) {
-        // Without num_streams: two (1080p YUV420 d = 1: 614 fps with one
-        // stream, 758 with two or three), fewer where their weight maps or
-        // the whole plan would not fit.
-        plan_tiles(d->backend.streams_explicit ? static_cast<std::size_t>(d->backend.num_streams) : 2);
+        // Spatial GPU UV spends more time exporting planes than filtering.
+        // Overlap those transfers unless the caller or the budget limits us.
+        const std::size_t preferred = resident_uv && d->d == 0 ? 4 : 2;
+        plan_tiles(d->backend.streams_explicit ? static_cast<std::size_t>(d->backend.num_streams) : preferred);
         while (!d->backend.streams_explicit && streams > 1 &&
-               ((d->d == 1 && weight_sets == 0) || tile_bytes() > limit))
+               ((reuse_weights && weight_sets == 0) || tile_bytes() > limit))
             plan_tiles(streams - 1);
         d->backend.num_streams = static_cast<int>(streams);
         if (tile_bytes() > limit) weight_sets = 0;
         while (tile_bytes() > limit && stages > streams) cached = window + --stages;
         while (tile_bytes() > limit && cached > window) --cached;
         d->tiles = tile_bytes() <= limit;
+        d->share_y = d->tiles && resident_uv;
     }
     if (!d->tiles) {
         // Per slot: device planes, pinned staging and the leased output frame.
@@ -879,8 +898,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         const std::size_t frame_bytes = d->plane_bytes * cached_planes;
         for (std::size_t i = 0; i < cached; ++i) {
             auto frame = std::make_unique<WindowFrame>();
-            for (int c = 0; c < source_planes; ++c) {
-                frame->planes.src[c] = DeviceBuffer(d->plane_bytes, d->budget);
+            const bool pair = d->tile_mode == NlmTileMode::UV;
+            for (int c = 0; c < (pair ? 1 : source_planes); ++c) {
+                frame->planes.src[c] = DeviceBuffer((pair ? 2 : 1) * d->plane_bytes, d->budget);
                 if (d->rclip) frame->planes.ref[c] = DeviceBuffer(d->plane_bytes, d->budget);
             }
             if (!d->gpu) frame->staging = PinnedBuffer(frame_bytes, d->budget);

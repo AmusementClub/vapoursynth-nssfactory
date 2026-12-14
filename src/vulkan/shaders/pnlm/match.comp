@@ -34,7 +34,7 @@
 
 layout(local_size_x = 256) in;
 
-shared float part[2][SIDE][SIDE + 1];
+shared float part[2][Q][SIDE][SIDE + 1];
 #if MODE == 2
 shared uint sxy[SLOTS][K + 1];
 shared float sw[SLOTS][K + 1];
@@ -103,10 +103,12 @@ void main() {
             }
             const int xc = x0 + dx;
             const bool col_ok = live && xc >= 0 && xc <= max_x;
-            int dy = -a;
-            while (dy <= a) {
+            // A full turn of the row ring produces Q independent quarter
+            // sums. Publish them together, then insert keys in dy order.
+            for (int first = -a; first <= a; first += Q) {
                 [[unroll]] for (int s = 0; s < Q; ++s) {
-                    if (dy <= a) {  // uniform over the workgroup
+                    const int dy = first + s;
+                    if (dy <= a) {
                         const int at = min(max(y0 + dy + Q - 1, 0), last_row) * pitch;
                         [[unroll]] for (int c = 0; c < Q; ++c) v[s][c] = plane.v[at + xs[c]];
                         float cs[Q];
@@ -119,13 +121,18 @@ void main() {
                             cs[c] = sum;
                         }
                         precise float quarter = PNLM_COLUMNS(cs);
-                        part[buf][ty][tx] = quarter;
-                        memoryBarrierShared();
-                        barrier();
+                        part[buf][s][ty][tx] = quarter;
+                    }
+                }
+                memoryBarrierShared();
+                barrier();
+                [[unroll]] for (int s = 0; s < Q; ++s) {
+                    const int dy = first + s;
+                    if (dy <= a) {
                         const int yc = y0 + dy;
                         if (col_ok && yc >= 0 && yc <= max_y && ((dx | dy) != 0 || other)) {
-                            precise float sum = (part[buf][ty][tx] + part[buf][ty][tx + 1]) +
-                                                (part[buf][ty + 1][tx] + part[buf][ty + 1][tx + 1]);
+                            precise float sum = (part[buf][s][ty][tx] + part[buf][s][ty][tx + 1]) +
+                                                (part[buf][s][ty + 1][tx] + part[buf][s][ty + 1][tx + 1]);
                             const uint64_t key = uint64_t(min(floatBitsToUint(sum), kInfinity)) << 32 |
                                                  uint64_t(pnlm_pos(t, yc, xc));
                             if (key < best[K - 1]) {
@@ -136,12 +143,11 @@ void main() {
                                 best[0] = key < best[0] ? key : best[0];
                             }
                         }
-                        // The other buffer is written next: the barrier above
-                        // ordered every read of it (two displacements ago) before.
-                        buf ^= 1;
-                        ++dy;
                     }
                 }
+                // The next batch writes the other bank. Its barrier also
+                // protects this batch's reads before this bank is reused.
+                buf ^= 1;
             }
         }
     }

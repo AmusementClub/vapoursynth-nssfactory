@@ -71,7 +71,7 @@ def source(core, layout, kind, range_prop, seed, reference):
 
 
 def run_case(core, ns, gpu, name, layout, kind, range_prop=None, mode="spatial", *,
-             guided=True, guide_range=None, **overrides):
+             guided=True, guide_range=None, packed_uv=False, **overrides):
     family, sw, sh, w, h = layout
     fat = mode == "legacy"
     options = OPTIONS.get(name, {}).copy()
@@ -116,6 +116,10 @@ def run_case(core, ns, gpu, name, layout, kind, range_prop=None, mode="spatial",
     print(label, flush=True)
     src, actual = run(False)
     _, reference = run(True)
+    if packed_uv:
+        # Repeated requests are held to the same bit-exact standard as before.
+        core.std.SetVideoCache(actual, mode=0)
+        first = tuple(np.asarray(plane).tobytes() for plane in actual.get_frame(2))
     # Start with the incomplete last chunk, then consume both frames of the first.
     edges = mode == "rolling" or options.get("d", 0) or name == "BM4D"
     for n in ((2, 0, 1) if edges else (1,)):
@@ -146,17 +150,60 @@ def run_case(core, ns, gpu, name, layout, kind, range_prop=None, mode="spatial",
             # Compare representation, including F16 negative zero on bypassed planes.
             word = np.uint32 if fat else np.uint16
             different = pixels.view(word) != expected.view(word)
+            if packed_uv and p not in bypass:
+                # Reciprocal multiplication rounds once per decoded UV sample.
+                # Only this resident Vulkan path permits a one-code difference.
+                delta = np.abs(pixels.astype(np.int32) - expected.astype(np.int32))
+                different = delta > 1
             if different.any():
                 y, x = np.argwhere(different)[0]
                 raise AssertionError(f"{label} frame={n} plane={p}: {different.sum()} mismatches, "
                                      f"first at ({x},{y}): {pixels[y, x]} != {expected[y, x]}")
 
+    if packed_uv:
+        assert first == tuple(np.asarray(plane).tobytes() for plane in actual.get_frame(2)), label
 
-def check_packed_paths(core, ns, names, kind, gpu):
+
+def check_pnlm_budget(core, ns):
+    # Keep the same two streams and full window. The extra 8x8 match keys
+    # fit only in the unlimited node. Include short windows at both ends.
+    src = source(core, (vs.GRAY, 0, 0, 512, 256), vs.FLOAT, 1, 103, False).std.GPUUpload()
+    opts = dict(block_size=8, group_size=16, a=2, d=1, num_streams=2, sigma=6.)
+    nodes = [ns.PNLM(src, **opts), ns.PNLM(src, memory_limit_mb=11, **opts)]
+    reads = [n.std.GPUDownload() for n in nodes]
+    for n in (2, 0, 1):
+        a, b = (read.get_frame(n) for read in reads)
+        assert np.asarray(a[0]).tobytes() == np.asarray(b[0]).tobytes()
+        assert b.props["_NSSResourcePeak"] <= 11 << 20
+
+
+def check_shared_planes(core, ns, kind):
+    # An ordinary plane survives two CUDA hand-offs and a rolling cache hit.
+    # Compare bytes to catch signed zero changes on unfiltered half planes.
+    src = source(core, YUV420, kind, (0, 1, 0), 103, False)
+    first = ns.PNLM(src.std.GPUUpload(), sigma=[7, 0, 0], d=1)
+    second = ns.WNNM(first, sigma=[0, 6, 0], radius=1, temporal_mode="rolling", rolling_chunk=2)
+    assert first.gpu_resident and second.gpu_resident
+    core.std.SetVideoCache(second, mode=0)
+    read = second.std.GPUDownload()
+    core.std.SetVideoCache(read, mode=0)
+    previous = {}
+    for n in (2, 1, 0, 1, 2):
+        out = read.get_frame(n)
+        original = src.get_frame(n)
+        assert out.props["_Format16Frame"] == n + 103
+        assert np.asarray(out[2]).tobytes() == np.asarray(original[2]).tobytes()
+        bits = tuple(np.asarray(out[p]).tobytes() for p in range(3))
+        assert previous.setdefault(n, bits) == bits
+
+
+def check_packed_paths(core, ns, names, kind, gpu, vulkan):
     # The source and guide can have different ranges, even for the same frame.
     # Decode them independently and encode using the requested output frame.
     ranges = (0, 1, 0)
     guide = (1, 0, 1)
+    if gpu and not vulkan:
+        check_shared_planes(core, ns, kind)
     for name in names:
         if name in TEMPORAL:
             layout = RGB if name == "MCWNNM" else YUV420
@@ -170,12 +217,38 @@ def check_packed_paths(core, ns, names, kind, gpu):
              final=1, chroma=1, sigma=[0, 7, 9], sigma_basic=[6, 7, 8])
     run_case(core, ns, gpu, "BM3D", YUV444, kind, 1, chroma=1, guide_range=0)
 
-    # Half UV is interleaved on upload only for the unguided Welsch tile.
+    # Both seeded BM3D paths, including a partial last warp, clipped bottom
+    # reference row and a short final chunk. Odd widths skip column reuse.
+    for step, width in ((8, 101), (4, 100), (4, 101)):
+        run_case(core, ns, gpu, "BM3D", (vs.GRAY, 0, 0, width, 93), kind, ranges, mode="rolling",
+                 guided=False, radius=2, rolling_chunk=2, block_step=step, block_size=8,
+                 group_size=8, bm_range=9, ps_num=2, ps_range=4)
+
+    # Resident 16-bit UV is interleaved on upload only for the unguided Welsch tile.
     # Odd chroma dimensions exercise partial blocks and independent pitches.
     if "NLM" in names:
+        if gpu and not vulkan:
+            # CUDA reads an exportable copy but shares Y from the ordinary frame.
+            for d in (0, 1):
+                run_case(core, ns, gpu, "NLM", (vs.YUV, 1, 1, 258, 226), kind, ranges,
+                         guided=False, channels="UV", d=d, a=2, s=4, h=12., wmode=0)
         for guided, wmode in ((False, 0), (True, 0), (False, 1)):
             run_case(core, ns, gpu, "NLM", (vs.YUV, 1, 1, 202, 198), kind, ranges,
-                     guided=guided, guide_range=guide, channels="UV", d=2, a=2, s=4, h=12., wmode=wmode)
+                     guided=guided, guide_range=guide, channels="UV", d=2, a=2, s=4, h=12., wmode=wmode,
+                     packed_uv=vulkan and gpu and kind == vs.INTEGER and not guided and wmode == 0)
+        if vulkan:
+            for d in (0, 1, 2, 4):
+                run_case(core, ns, gpu, "NLM", (vs.RGB, 0, 0, 101, 91), kind, ranges,
+                         guided=False, channels="RGB", d=d, a=2, s=4, h=12., wmode=0)
+            run_case(core, ns, gpu, "BM3D", (vs.RGB, 0, 0, 87, 71), kind, ranges, guided=False,
+                     sigma=[7, 5, 4], block_size=8, group_size=8, block_step=8, bm_range=9)
+            for channels in ("Y", "UV"):
+                run_case(core, ns, gpu, "NLM", (vs.YUV, 1, 1, 258, 226), kind, ranges,
+                         guided=False, channels=channels, d=0, a=2, s=4, h=12., wmode=0)
+        if vulkan and gpu and kind == vs.INTEGER:
+            for d in (3, 4):
+                run_case(core, ns, gpu, "NLM", (vs.YUV, 1, 1, 202, 198), kind, (1, 0, 1),
+                         guided=False, channels="UV", d=d, a=2, s=4, h=12., wmode=0, packed_uv=True)
 
     # The common case already exercises UV. Include both joint layouts, a
     # luma-only plane path and the default channel mapping without a guide.
@@ -271,6 +344,7 @@ def main():
             return 77
         core.set_vulkan_device(0)
         if args.ns == "nss_cuda":
+            check_pnlm_budget(core, ns)
             # Device-resident rolling WNNM imports source and guide directly.
             # ResourceKind::Pinned is the third entry in the budget snapshot.
             for fmt in (vs.YUV420P16, vs.YUV420PH, vs.YUV420PS):
@@ -298,7 +372,7 @@ def main():
             # first chunk. Check all three packed slices against the F32 path.
             run_case(core, ns, False, "BM3D", YUV420, kind, (0, 1, 0), mode="rolling",
                      guided=False, sigma=[3, 5, 7], rolling_chunk=2, num_streams=2)
-        check_packed_paths(core, ns, names, kind, args.gpu)
+        check_packed_paths(core, ns, names, kind, args.gpu, args.ns == "nss_vk")
     run_case(core, ns, args.gpu, "PNLM", YUV444, vs.INTEGER, 0)
     run_case(core, ns, args.gpu, "PNLM", GRAY, vs.INTEGER, 0)
     print(f"{args.ns} format16 OK: {len(names)} filters, GPU input={args.gpu}")

@@ -108,9 +108,15 @@ def temporal(core, vk, cpu, floor, quick):
     clips = [make_clip(core, vs.GRAYS, 64, 56, 3, length=6)]
     if not quick:
         clips += [make_clip(core, vs.RGBS, 48, 40, 4, length=6), make_clip(core, vs.YUV420PS, 66, 50, 10, length=6)]
-    for clip in clips:
+    # Include the two-seed joint window and square kernels with a partial last warp.
+    joint = make_clip(core, vs.GRAYS, 85, 79, 19, length=6)
+    square = make_clip(core, vs.GRAYS, 87, 79, 20, length=6)
+    for clip in [*clips, joint, square]:
         for radius in (1, 2):
             kw = dict(sigma=10, radius=radius, bm_range=5)
+            if clip is joint or clip is square:
+                step = 4 if clip is square else 8
+                kw.update(block_size=8, group_size=8, block_step=step, bm_range=9, ps_num=2, ps_range=4)
             want = core.nss.VAggregate(cpu(clip, **kw), clip, radius=radius)
             legacy = Reduced(vk(clip, temporal_mode="legacy", **kw), clip, radius)
             legacy_again = Reduced(vk(clip, temporal_mode="legacy", **kw), clip, radius)
@@ -377,6 +383,11 @@ def main():
     odd = make_clip(core, vs.GRAYS, 61, 45, 6)  # rows that are not tight in VapourSynth frames
     others = [
         ("defaults gray", gray, dict(sigma=10)),
+        # 11 x 9 references, partial last subgroup and clamped right and bottom edges.
+        ("spatial window RGB", make_clip(core, vs.RGBS, 87, 71, 27),
+         dict(sigma=[10, 6, 3], block_size=8, group_size=8, block_step=8, bm_range=9)),
+        ("spatial window tiny", make_clip(core, vs.GRAYS, 9, 8, 28),
+         dict(sigma=10, block_size=8, group_size=8, block_step=8, bm_range=9)),
         ("final=1 gray", gray, dict(sigma=10, final=1)),
         ("final=1 rgb", rgb, dict(sigma=[10, 6, 3], final=1)),
         ("yuv420", yuv420, dict(sigma=[10, 7, 7])),

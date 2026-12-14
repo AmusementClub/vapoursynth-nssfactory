@@ -19,6 +19,8 @@
 
 namespace nss_vk {
 
+struct TemporalWindow;
+
 struct Bm3dGroupArgs {
     // Device tables of plane addresses indexed by DeviceMatch::t (one entry
     // when spatial). ref == 0: the hard threshold, else the Wiener stage.
@@ -52,6 +54,10 @@ public:
     // Creates the pipeline of a shape and stage (at filter creation).
     void prepare(int block, int group, bool wiener);
     // Records the filtering of args.batch groups into `commands` (compute).
+    void spatial(VkCommandBuffer commands, const Bm3dGroupArgs& args, VkDeviceAddress source,
+                 int nx, int height, int begin);
+    void predict(VkCommandBuffer commands, const Bm3dGroupArgs& args, const TemporalWindow& window,
+                 int nx, int height, int begin, int step);
     void filter(VkCommandBuffer commands, const Bm3dGroupArgs& args);
     // Tests: the emulated warp layer on any device.
     void force_emulation(bool on) noexcept { force_emulation_ = on; }

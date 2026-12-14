@@ -5,6 +5,7 @@
 //
 // Defines: Q.
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_GOOGLE_include_directive : require
@@ -35,6 +36,25 @@ int grid_pos(int i, int n) {
 void main() {
     const int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     if (x >= pc.width || y >= pc.height) return;
+    // Away from the first and clamped last references, exactly two patches
+    // cover each axis. Keep the same row-major weights and FMA order.
+    if (x >= Q && y >= Q && x < pc.width - P && y < pc.height - P) {
+        const int ix = x / Q - 1, iy = y / Q - 1;
+        const int px = x % Q + Q, py = y % Q + Q;
+        precise float total = 0.0f, norm = 0.0f;
+        [[unroll]] for (int j = 0; j < 2; ++j) {
+            const int dy = py - j * Q;
+            const float wy = pnlm_tent(dy);
+            [[unroll]] for (int i = 0; i < 2; ++i) {
+                const int dx = px - i * Q;
+                precise float w = wy * pnlm_tent(dx);
+                norm = norm + w;
+                total = fma(w, pc.est.v[((iy + j) * pc.nx + ix + i) * AREA + dy * P + dx], total);
+            }
+        }
+        pc.out_plane.v[y * pc.pitch + x] = div_rn(total, norm);
+        return;
+    }
     int xlo, xhi, xlast, ylo, yhi, ylast;
     cover(x, pc.width, pc.nx, xlo, xhi, xlast);
     cover(y, pc.height, pc.ny, ylo, yhi, ylast);

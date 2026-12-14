@@ -62,7 +62,9 @@ void nlm_finish(const float* src, const float* weight, const float* max_weight, 
 inline constexpr int kNlmTileFrames = 17;
 
 // The UV specialization uses the same offset and box-sum order as the
-// generic tile. Half2 stores both input channels in p[0], one word per pixel.
+// generic tile. UV and Half2 store a float2 or ushort2 per pixel in p[0].
+void nlm_pack_uv(const float* u, const float* v, void* dst, size_t pixels, cudaStream_t stream);
+
 enum class NlmTileMode { Generic, UV, Half2 };
 
 struct NlmTileArgs {

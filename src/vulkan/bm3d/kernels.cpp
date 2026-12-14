@@ -1,11 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "vulkan/bm3d/kernels.hpp"
+#include "vulkan/common/match.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 
 namespace nss_vk {
 namespace {
+
+struct SpatialPush {
+    VkDeviceAddress src, source;
+    FixedTarget fused;
+    std::int32_t pitch, height, nx, ref_begin, batch;
+    float sigma;
+};
+static_assert(sizeof(SpatialPush) == 104);
+
+struct PredictPush {
+    VkDeviceAddress src, matches, counts;
+    FixedTarget fused;
+    std::int32_t pitch, height, nx, ref_begin, batch, radius, valid_begin, valid_end;
+    float sigma;
+    std::int32_t step;
+};
+static_assert(sizeof(PredictPush) == 128);
 
 struct Push {
     VkDeviceAddress src, ref, matches, counts, scratch;
@@ -107,6 +125,42 @@ const Pipeline& Bm3dKernels::pipeline(int block, int group, bool wiener, bool& w
 void Bm3dKernels::prepare(int block, int group, bool wiener) {
     bool warp = false;
     pipeline(block, group, wiener, warp);
+}
+
+void Bm3dKernels::spatial(VkCommandBuffer commands, const Bm3dGroupArgs& a, VkDeviceAddress source,
+                          int nx, int height, int begin) {
+    const SpatialPush push{a.src, source, a.fused, a.pitch, height, nx, begin, a.batch, a.sigma};
+    const auto& p = [&]() -> const Pipeline& {
+        std::lock_guard lock(mutex_);
+        const std::string id = "bm3d_spatial_b8_g8";
+        auto it = pipelines_.find(id);
+        if (it == pipelines_.end()) {
+            it = pipelines_.emplace(id, Pipeline(device_, {id, sizeof(SpatialPush), 32, {}})).first;
+        }
+        return it->second;
+    }();
+    const std::uint32_t groups = (static_cast<std::uint32_t>(a.batch) + 3) / 4;
+    const std::uint32_t x = std::min(groups, max_groups_x_);
+    p.dispatch(commands, &push, x, (groups + x - 1) / x);
+}
+
+void Bm3dKernels::predict(VkCommandBuffer commands, const Bm3dGroupArgs& a, const TemporalWindow& w,
+                          int nx, int height, int begin, int step) {
+    const PredictPush push{a.src, a.matches, a.counts, a.fused, a.pitch, height, nx, begin, a.batch,
+                           w.radius, w.valid_begin, w.valid_end, a.sigma, step};
+    const auto& p = [&]() -> const Pipeline& {
+        std::lock_guard lock(mutex_);
+        const std::string id = "bm3d_predict_b8_g8";
+        auto it = pipelines_.find(id);
+        if (it == pipelines_.end()) {
+            // SPLIT_SEEDS distributes the nine vertical offsets across lanes.
+            it = pipelines_.emplace(id, Pipeline(device_, {id, sizeof(PredictPush), 32, {1u}})).first;
+        }
+        return it->second;
+    }();
+    const std::uint32_t groups = (static_cast<std::uint32_t>(a.batch) + 3) / 4;
+    const std::uint32_t x = std::min(groups, max_groups_x_);
+    p.dispatch(commands, &push, x, (groups + x - 1) / x);
 }
 
 void Bm3dKernels::filter(VkCommandBuffer commands, const Bm3dGroupArgs& a) {

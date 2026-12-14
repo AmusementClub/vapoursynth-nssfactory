@@ -9,6 +9,7 @@
 #include "frontend/format16.hpp"
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
+#include "cuda/runtime/shared_planes.hpp"
 #include "cuda/runtime/memory.hpp"
 #include "cuda/runtime/nvtx.hpp"
 #include "cuda/runtime/pointer_table.hpp"
@@ -178,6 +179,7 @@ struct Driver : GroupFilterConfig {
     // planes where the host allows it (vapoursynth-classic VSFrameMemory.h).
     std::unique_ptr<FrameMemory> frame_memory;
     std::shared_ptr<GpuFrames> gpu;
+    SharedPlanes shared;
     // Rolling takes its slots by turn (see RollState) instead of from the pool.
     std::vector<Slot*> slots;
     std::vector<int> roll_state;  // plane -> index in Slot::roll
@@ -848,12 +850,23 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
     if (tensor) spatial_match_prepare(match_plane, geometry, s.match_scratch.get(), stream);
     for (int begin = 0; begin < p.grid.count(); begin += p.batch) {
         const int count = std::min(p.batch, p.grid.count() - begin);
+        bool seeded = false;
         {
             NSS_CUDA_RANGE("group.match");
             if (radius > 0) {
                 // The centre frame by the square matcher where it takes it,
                 // else by the window matcher (the lane kernels' matches).
-                if (!(d.square_match &&
+                if (d.model == nss::Model::BM3D && p.fused && !p.wiener && !match_guide && d.channels == 1 &&
+                    radius <= 2 && p.block == 8 && p.group == 8 && p.ps_num == 2 && p.ps_range == 4 &&
+                    (p.step == 4 || p.step == 8) && p.width <= 65535 && p.height <= 65535) {
+                    seeded = (d.square_match &&
+                              spatial_match_square_frame(window.frames, radius, geometry, p.grid, begin, count,
+                                                         s.matches.as<DeviceMatch>(), s.counts.as<int>(), stream)) ||
+                             (predictive_match_window_takes(geometry, p.grid) &&
+                              spatial_match_window_frame(window.frames, radius, geometry, p.grid, begin, count,
+                                                         s.matches.as<DeviceMatch>(), s.counts.as<int>(), stream));
+                }
+                if (!seeded && !(d.square_match &&
                       predictive_match_square(geometry, window, p.grid, begin, count, s.matches.as<DeviceMatch>(),
                                               s.counts.as<int>(), stream)) &&
                     !predictive_match_window(geometry, window, p.grid, begin, count, s.matches.as<DeviceMatch>(),
@@ -874,6 +887,8 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
             }
         }
         GroupLaunch launch{};
+        launch.prediction = seeded ? &window : nullptr;
+        launch.ref_begin = begin;
         launch.src = frames ? frames : s.src_ptrs.as<const float*>();
         launch.guide = p.wiener ? s.ref_ptrs.as<const float*>() : nullptr;
         launch.pitch = p.width;
@@ -1168,6 +1183,7 @@ const VSFrame* frame_output_gpu(Driver* d, int n, VSFrameContext* ctx, VSCore* c
     DeviceGuard guard(d->device.index);
     nss::ResourceScope resource_scope(d->budget);
     nss::FrameScope frames(vsapi);
+    const VSFrame* original = d->shared.take(n, d->node, ctx, frames);
     const int radius = d->radius;
     const bool w = guide_clip(*d);
     std::vector<const VSFrame*> srcf(d->ntemp), reff(d->ntemp, nullptr);
@@ -1185,13 +1201,14 @@ const VSFrame* frame_output_gpu(Driver* d, int n, VSFrameContext* ctx, VSCore* c
         if (w) reff[t] = take(d->guide, reff, t, fn);
     }
     const VSFrame* src0 = srcf[radius];
-    VSFrame* dst = d->gpu->new_frame(frames, &d->vi_out.format, d->vi_out.width, d->vi_out.height, src0);
+    VSFrame* dst = d->shared.output(*d->gpu, frames, d->vi_out, original, src0);
     nss::stamp_contribution(dst, radius, n, d->model, vsapi);
 
     const int channels = d->channels;
     for (int unit = 0; unit < (channels > 1 ? 1 : d->vi.format.numPlanes); ++unit) {
         const GroupPlane& p = d->planes[unit];
         const std::size_t row_bytes = static_cast<std::size_t>(p.width) * sizeof(float);
+        if (original && !p.active) continue;
         // As frame_output: the slot is held only while this unit's work is
         // queued (the next frame's work on its stream runs after it, and the
         // input frames stay referenced until the event below has passed).
@@ -1239,6 +1256,7 @@ const VSFrame* frame_output_gpu(Driver* d, int n, VSFrameContext* ctx, VSCore* c
             }
             for (int c = 0; c < channels; ++c) {
                 const int plane = unit + c;
+                if (d->shared.contains(plane)) continue;
                 if (!p.active || !d->channel_out[c]) identity(plane);
                 s.gpu->publish(dst, &plane, 1);
             }
@@ -1856,6 +1874,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     auto* d = static_cast<Driver*>(instance);
     const int nframes = d->vi.numFrames;
     if (activation == arInitial) {
+        d->shared.request(n, d->node, ctx, vsapi);
         int first = n, last = n;
         if (d->mode == GroupMode::Legacy) {
             first = std::max(0, n - d->radius);
@@ -1888,12 +1907,13 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     std::optional<SlotPool<Staging>::Lease> staging;
     nss::ResourceScope resource_scope(d->budget);
     nss::FrameScope frames(vsapi);
+    const VSFrame* original = d->shared.take(n, d->node, ctx, frames);
     GpuFrameCache cache(vsapi);
     auto chunk = rolling_chunk(d, staging, start, count, ctx, vsapi, frames, cache);
     auto permit = d->outputs->acquire();
-    const VSFrame* src = d->gpu ? take_gpu_frame(*d, cache, d->node, n, frames, ctx, vsapi)
+    const VSFrame* src = original ? original : d->gpu ? take_gpu_frame(*d, cache, d->node, n, frames, ctx, vsapi)
                                 : frames.getFrameFilter(n, d->node, ctx);
-    VSFrame* dst = d->gpu ? d->gpu->new_frame(frames, &d->vi.format, d->vi.width, d->vi.height, src)
+    VSFrame* dst = d->gpu ? d->shared.output(*d->gpu, frames, d->vi, original, src)
                           : frames.newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
     nss::stamp_contribution(dst, 0, n, d->model, vsapi);
     StreamDrain drain{permit->stream.get(), permit->gpu != nullptr || d->packed_host};
@@ -1917,13 +1937,8 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         const GroupPlane& p = d->planes[plane];
         const std::size_t row_bytes = static_cast<std::size_t>(p.width) * sizeof(float);
         if (permit->gpu) {
-            const bool written = d->channels > 1 ? d->planes[0].active && d->channel_out[plane] : p.active;
-            if (written) {
-                permit->gpu->write(chunk->plane(n - chunk->start, plane), row_bytes, dst, plane, row_bytes, p.height);
-            } else {
-                // Exportable input planes cannot be returned to the core.
-                permit->gpu->copy_plane(src, dst, plane);
-            }
+            if (d->shared.contains(plane)) continue;
+            permit->gpu->write(chunk->plane(n - chunk->start, plane), row_bytes, dst, plane, row_bytes, p.height);
             permit->gpu->publish(dst, &plane, 1);
         } else if (d->packed_host) {
             const bool written = d->channels > 1 ? d->planes[0].active && d->channel_out[plane] : p.active;
@@ -2035,6 +2050,12 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
     d->frame_memory = std::make_unique<FrameMemory>(core, vsapi);
     d->packed_host = !d->gpu && d->vi.format.bitsPerSample == 16;
     plan_planes(*d);
+    if (d->gpu && d->mode != GroupMode::Legacy) {
+        for (int p = 0; p < d->vi.format.numPlanes; ++p) {
+            const bool written = d->channels > 1 ? d->planes[0].active && d->channel_out[p] : d->planes[p].active;
+            if (!written) d->shared.add(p);
+        }
+    }
     d->cache.configure(d->rolling.rolling_chunk, d->frame_bytes, d->plane_offset, d->cache_size, d->cache_cap,
                        chunk_blocks(d->budget, d->roll_device_store));
     if (d->gpu && d->budget) {

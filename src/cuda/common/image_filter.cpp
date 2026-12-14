@@ -30,6 +30,7 @@
 #include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
+#include "cuda/runtime/shared_planes.hpp"
 #include "cuda/runtime/memory.hpp"
 #include "cuda/runtime/pointer_table.hpp"
 #include "cuda/runtime/nvtx.hpp"
@@ -192,6 +193,7 @@ struct ImageData : nss::FullImageParams {
     // Direct DMA from and to page-locked VS frame planes (vapoursynth-classic).
     std::unique_ptr<FrameMemory> frame_memory;
     std::shared_ptr<GpuFrames> gpu;
+    SharedPlanes shared;
     int radius() const { return model == nss::Model::TWSC ? twsc.radius : nlh.radius; }
     const char* name() const { return model == nss::Model::TWSC ? "TWSC" : "NLH"; }
 };
@@ -1119,11 +1121,13 @@ const VSFrame* rolling_frame(ImageData& d, int n, VSFrameContext* ctx, VSCore* c
     nss::ResourceScope scope(d.budget);
     nss::FrameScope owned(api);
     DeviceGuard guard(d.device.index);
+    const VSFrame* original = d.shared.take(n, d.node, ctx, owned);
     GpuFrameCache cache(api);
     auto chunk = d.cache.get(start, [&] { return compute_chunk(d, staging, start, count, ctx, api, owned, cache); });
     auto permit = d.outputs->acquire();
-    const VSFrame* src = d.gpu ? take_gpu_frame(d, cache, d.node, n, owned, ctx, api) : owned.getFrameFilter(n, d.node, ctx);
-    VSFrame* dst = d.gpu ? d.gpu->new_frame(owned, &d.vi.format, d.vi.width, d.vi.height, src)
+    const VSFrame* src = original ? original : d.gpu ? take_gpu_frame(d, cache, d.node, n, owned, ctx, api)
+                                                     : owned.getFrameFilter(n, d.node, ctx);
+    VSFrame* dst = d.gpu ? d.shared.output(*d.gpu, owned, d.vi, original, src)
                          : owned.newVideoFrame(&d.vi.format, d.vi.width, d.vi.height, src, core);
     nss::stamp_contribution(dst, 0, n, d.model, api);
     StreamDrain drain{permit->stream.get(), permit->gpu != nullptr || d.packed_host};
@@ -1131,6 +1135,7 @@ const VSFrame* rolling_frame(ImageData& d, int n, VSFrameContext* ctx, VSCore* c
     for (int c = 0; c < d.planes; ++c) {
         const std::size_t row_bytes = static_cast<std::size_t>(d.width[c]) * sizeof(float);
         if (permit->gpu) {
+            if (d.shared.contains(c)) continue;
             if (!d.estimate && d.sigma[c] == 0)
                 permit->gpu->copy_plane(src, dst, c);
             else
@@ -1359,6 +1364,7 @@ const VSFrame* window_frame(ImageData& d, int n, int first, int last, VSFrameCon
     std::vector<Upload> uploads;
     std::vector<const VSFrame*> source(count), references;
     int regions = 0;
+    const VSFrame* original = d.shared.take(n, d.node, ctx, owned);
     GpuFrameCache cache(api);
     const auto get = [&](VSNode* node, int fn) {
         return d.gpu ? take_gpu_frame(d, cache, node, fn, owned, ctx, api) : owned.getFrameFilter(fn, node, ctx);
@@ -1417,7 +1423,7 @@ const VSFrame* window_frame(ImageData& d, int n, int first, int last, VSFrameCon
     }
     const int downloads = regions;
     const int rows = d.radius() ? 2 * (2 * d.radius() + 1) : 1;
-    VSFrame* dst = d.gpu ? d.gpu->new_frame(owned, &d.output.format, d.output.width, d.output.height, source[f.center])
+    VSFrame* dst = d.gpu ? d.shared.output(*d.gpu, owned, d.output, original, source[f.center])
                          : owned.newVideoFrame(&d.output.format, d.output.width, d.output.height, source[f.center], core);
     nss::stamp_contribution(dst, d.radius(), n, d.model, api);
     // Output planes page-locked for direct DMA take the downloads themselves.
@@ -1430,6 +1436,7 @@ const VSFrame* window_frame(ImageData& d, int n, int first, int last, VSFrameCon
     if (d.gpu) {
         for (int c = 0; c < d.planes; ++c) {
             const bool filtered = !work.bypass && (d.estimate || d.sigma[c] != 0);
+            if (d.shared.contains(c)) continue;
             write_plane_gpu(d, f, *s.gpu, dst, source[f.center], c, filtered, n, first, rows);
         }
     }
@@ -1456,6 +1463,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     int first = nss::host_detail::temporal_first(n, radius);
     int last = nss::host_detail::temporal_last(n, radius, d.vi.numFrames);
     if (activation == arInitial) {
+        d.shared.request(n, d.node, ctx, api);
         if (d.rolling) {
             // Always the full chunk window: a cache hit seen now may be evicted before arAllFramesReady.
             const int start = n / d.roll.rolling_chunk * d.roll.rolling_chunk;
@@ -1771,6 +1779,12 @@ void create(const VSMap* in, VSMap* out, VSCore* core, const VSAPI* api, nss::Mo
     d.rgb = !twsc && d.vi.format.colorFamily == cfRGB;  // NLH works in YUV
     d.split = twsc && nss::twsc_color_split(d.twsc, d.vi.format.colorFamily == cfRGB, d.estimate, d.sigma_units.data());
     describe_planes(d);
+    // Estimated sigmas are frame-dependent. Split color transforms also
+    // write all channels, and legacy temporal output has a different layout.
+    if (d.gpu && !d.estimate && !d.split && (d.rolling || !d.radius())) {
+        for (int c = 0; c < d.planes; ++c)
+            if (d.sigma[c] == 0) d.shared.add(c);
+    }
     const MemoryPlan plan = plan_memory(d);
     allocate(d, plan);
     if (d.gpu && d.budget) {
