@@ -170,6 +170,13 @@ def check_packed_paths(core, ns, names, kind, gpu):
              final=1, chroma=1, sigma=[0, 7, 9], sigma_basic=[6, 7, 8])
     run_case(core, ns, gpu, "BM3D", YUV444, kind, 1, chroma=1, guide_range=0)
 
+    # Half UV is interleaved on upload only for the unguided Welsch tile.
+    # Odd chroma dimensions exercise partial blocks and independent pitches.
+    if "NLM" in names:
+        for guided, wmode in ((False, 0), (True, 0), (False, 1)):
+            run_case(core, ns, gpu, "NLM", (vs.YUV, 1, 1, 202, 198), kind, ranges,
+                     guided=guided, guide_range=guide, channels="UV", d=2, a=2, s=4, h=12., wmode=wmode)
+
     # The common case already exercises UV. Include both joint layouts, a
     # luma-only plane path and the default channel mapping without a guide.
     for layout, channels in ((YUV420, "Y"), (YUV444, "YUV"), (RGB, "RGB"), (YUV420, "AUTO")):

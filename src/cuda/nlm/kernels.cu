@@ -2,6 +2,8 @@
 #include "cuda/nlm/kernels.hpp"
 #include "cuda/runtime/error.hpp"
 
+#include <cuda_fp16.h>
+
 #include <cfloat>
 #include <cstddef>
 
@@ -192,7 +194,16 @@ __device__ __forceinline__ void load_window(float* dst, const NlmPlanes& from, i
     }
 }
 
-template <int NT, int S, bool IMG>
+template <NlmTileMode Mode>
+__device__ __forceinline__ float2 load_uv(const NlmPlanes& planes, int at) {
+    if constexpr (Mode == NlmTileMode::Half2) {
+        const ushort2 pair = reinterpret_cast<const ushort2*>(planes.p[0])[at];
+        return make_float2(__half2float(__ushort_as_half(pair.x)), __half2float(__ushort_as_half(pair.y)));
+    }
+    return make_float2(planes.p[0][at], planes.p[1][at]);
+}
+
+template <int NT, int S, bool IMG, NlmTileMode Mode>
 __device__ __forceinline__ void tile_weights(float* dm, float* hs, float* wt, const float* center_window,
                                              const float* neighbor_window, const NlmPlanes& center,
                                              const NlmPlanes& neighbor, NlmDistance mode, int ox, int oy, int s,
@@ -211,6 +222,11 @@ __device__ __forceinline__ void tile_weights(float* dm, float* hs, float* wt, co
         if (IMG) {
             return pair_distance_of(mode, [&](int c) { return center_window[c * plane + at]; },
                                     [&](int c) { return neighbor_window[c * plane + nat]; });
+        }
+        if constexpr (Mode != NlmTileMode::Generic) {
+            const float2 l = load_uv<Mode>(center, at), r = load_uv<Mode>(neighbor, nat);
+            const float u = l.x - r.x, v = l.y - r.y;
+            return 1.5f * (u * u + v * v);
         }
         return pair_distance(mode, center, at, neighbor, nat);
     };
@@ -334,17 +350,22 @@ constexpr bool tile_two_blocks() {
 #endif
 }
 
-template <int TW, int TH, int PIX, int S, bool IMG, bool KEEP>
+template <int TW, int TH, int PIX, int S, bool IMG, bool KEEP, NlmTileMode Mode = NlmTileMode::Generic>
 __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
+    constexpr bool uv = Mode != NlmTileMode::Generic;
+    static_assert(!uv || (S == 4 && !IMG && !KEEP));
+    const int radius = uv ? 2 : a.d, search = uv ? 2 : a.a;
+    const int channels = uv ? 2 : a.channels;
+    const NlmWeight weight_mode = uv ? NlmWeight::Welsch : a.weight_mode;
     constexpr int NT = TW * TH / PIX;
     extern __shared__ __align__(16) float shared[];
     const int tid = threadIdx.x;
-    const int width = a.width, height = a.height, s = a.s;
+    const int width = a.width, height = a.height, s = uv ? 4 : a.s;
     const int x0 = blockIdx.x * TW, y0 = blockIdx.y * TH;
     const int x1 = min(x0 + TW, width) - 1, y1 = min(y0 + TH, height) - 1;
     float* const dm = shared;
-    float* const hs = dm + (map_pitch(TW + a.a) + map_pitch(2 * s)) * (TH + a.a + 2 * s);
-    float* const wt = hs + map_pitch(TW + a.a) * (TH + a.a + 2 * s);
+    float* const hs = dm + (map_pitch(TW + search) + map_pitch(2 * s)) * (TH + search + 2 * s);
+    float* const wt = hs + map_pitch(TW + search) * (TH + search + 2 * s);
 
     int x[PIX], y[PIX];
     bool inside[PIX];
@@ -358,35 +379,35 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
         max_weight[k] = FLT_EPSILON;
         for (int c = 0; c < 3; ++c) sum[k][c] = 0.f;
     }
-    const int span = 2 * a.a + 1;
+    const int span = 2 * search + 1;
     const float* const weight_load = KEEP ? a.weight_load : nullptr;
     float* const weight_save = KEEP ? a.weight_save : nullptr;
     // Whether every pixel the tile reads (halo a + s, neighbours a further) is inside the image.
-    const int reach = 2 * a.a + s;
+    const int reach = 2 * search + s;
     const bool interior = x0 >= reach && y0 >= reach && x0 + TW + reach <= width && y0 + TH + reach <= height;
-    const NlmPlanes& center = a.ref[a.d];
-    const int iw = TW + 4 * a.a + 2 * s, ih = TH + 4 * a.a + 2 * s, plane = iw * ih;
-    const int ix0 = x0 - 2 * a.a - s, iy0 = y0 - 2 * a.a - s;
+    const NlmPlanes& center = a.ref[radius];
+    const int iw = TW + 4 * search + 2 * s, ih = TH + 4 * search + 2 * s, plane = iw * ih;
+    const int ix0 = x0 - 2 * search - s, iy0 = y0 - 2 * search - s;
     const int stride = IMG ? iw : width, origin = IMG ? iy0 * iw + ix0 : 0;
-    const float* const img = wt + (TW + a.a) * (TH + a.a);
+    const float* const img = wt + (TW + search) * (TH + search);
     const bool own_src = IMG && a.src[0].p[0] == a.ref[0].p[0];
-    if (IMG) load_window<NT>(wt + (TW + a.a) * (TH + a.a), center, a.channels, ix0, iy0, iw, ih, width, height, tid);
-    for (int i = -a.d; i <= 0; ++i) {
-        const NlmPlanes& bwd = a.ref[a.d + i];
-        const NlmPlanes& fwd = a.ref[a.d - i];
+    if (IMG) load_window<NT>(wt + (TW + search) * (TH + search), center, channels, ix0, iy0, iw, ih, width, height, tid);
+    for (int i = -radius; i <= 0; ++i) {
+        const NlmPlanes& bwd = a.ref[radius + i];
+        const NlmPlanes& fwd = a.ref[radius - i];
         if (IMG) {
             if (i < 0) {
-                float* const pair = wt + (TW + a.a) * (TH + a.a) + a.channels * plane;
+                float* const pair = wt + (TW + search) * (TH + search) + channels * plane;
                 __syncthreads();  // the pair before is no longer read
-                load_window<NT>(pair, bwd, a.channels, ix0, iy0, iw, ih, width, height, tid);
-                load_window<NT>(pair + a.channels * plane, fwd, a.channels, ix0, iy0, iw, ih, width, height, tid);
+                load_window<NT>(pair, bwd, channels, ix0, iy0, iw, ih, width, height, tid);
+                load_window<NT>(pair + channels * plane, fwd, channels, ix0, iy0, iw, ih, width, height, tid);
             }
             __syncthreads();
         }
-        const float* const bwd_img = img + (i < 0 ? a.channels * plane : 0);
-        const float* const fwd_img = img + (i < 0 ? 2 * a.channels * plane : 0);
-        for (int oy = -a.a; oy <= a.a; ++oy) {
-            for (int ox = -a.a; ox <= a.a; ++ox) {
+        const float* const bwd_img = img + (i < 0 ? channels * plane : 0);
+        const float* const fwd_img = img + (i < 0 ? 2 * channels * plane : 0);
+        for (int oy = -search; oy <= search; ++oy) {
+            for (int ox = -search; ox <= search; ++ox) {
                 if (i * span * span + oy * span + ox >= 0) continue;
                 // The mirrored pixels of the tile, q = clamp(p - o).
                 const int qx0 = clampi(x0 - ox, 0, width - 1), qx1 = clampi(x1 - ox, 0, width - 1);
@@ -395,8 +416,8 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
                 if (i == 0) {
                     // One map serves both: the weights of the tile and of its mirror.
                     const int rx0 = min(x0, qx0), rx1 = max(x1, qx1), ry0 = min(y0, qy0), ry1 = max(y1, qy1);
-                    tile_weights<NT, S, IMG>(dm, hs, wt, img, img, center, center, a.distance, ox, oy, s,
-                                             a.weight_mode, a.h2_inv_norm, width, height, rx0, ry0, rx1, ry1, tid,
+                    tile_weights<NT, S, IMG, Mode>(dm, hs, wt, img, img, center, center, a.distance, ox, oy, s,
+                                             weight_mode, a.h2_inv_norm, width, height, rx0, ry0, rx1, ry1, tid,
                                              interior, stride, origin, plane);
                     const int rw = rx1 - rx0 + 1;
                     for (int k = 0; k < PIX; ++k) {
@@ -406,22 +427,22 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
                         u4_mq[k] = wt[(my - ry0) * rw + mx - rx0];
                     }
                 } else {
-                    const long long maps = static_cast<long long>((oy + a.a) * span + ox + a.a) * width * height;
+                    const long long maps = static_cast<long long>((oy + search) * span + ox + search) * width * height;
                     // The frame before saved this map wherever p + o is inside the image.
                     if (weight_load && x0 + ox >= 0 && x1 + ox < width && y0 + oy >= 0 && y1 + oy < height) {
                         for (int k = 0; k < PIX; ++k) {
                             if (inside[k]) u4[k] = weight_load[maps + y[k] * width + x[k]];
                         }
                     } else {
-                        tile_weights<NT, S, IMG>(dm, hs, wt, img, bwd_img, center, bwd, a.distance, ox, oy, s,
-                                                 a.weight_mode, a.h2_inv_norm, width, height, x0, y0, x1, y1, tid,
+                        tile_weights<NT, S, IMG, Mode>(dm, hs, wt, img, bwd_img, center, bwd, a.distance, ox, oy, s,
+                                                 weight_mode, a.h2_inv_norm, width, height, x0, y0, x1, y1, tid,
                                                  interior, stride, origin, plane);
                         for (int k = 0; k < PIX; ++k) {
                             if (inside[k]) u4[k] = wt[(y[k] - y0) * (x1 - x0 + 1) + x[k] - x0];
                         }
                     }
-                    tile_weights<NT, S, IMG>(dm, hs, wt, fwd_img, img, fwd, center, a.distance, ox, oy, s,
-                                             a.weight_mode, a.h2_inv_norm, width, height, qx0, qy0, qx1, qy1, tid,
+                    tile_weights<NT, S, IMG, Mode>(dm, hs, wt, fwd_img, img, fwd, center, a.distance, ox, oy, s,
+                                             weight_mode, a.h2_inv_norm, width, height, qx0, qy0, qx1, qy1, tid,
                                              interior, stride, origin, plane,
                                              weight_save ? weight_save + maps : nullptr);
                     for (int k = 0; k < PIX; ++k) {
@@ -436,15 +457,20 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
                     const int mx = clampi(x[k] - ox, 0, width - 1), my = clampi(y[k] - oy, 0, height - 1);
                     weight[k] += u4[k] + u4_mq[k];
                     max_weight[k] = fmaxf(fmaxf(u4[k], u4_mq[k]), max_weight[k]);
-                    if (own_src) {
+                    if constexpr (uv) {
+                        const float2 l = load_uv<Mode>(a.src[radius + i], py * width + px);
+                        const float2 r = load_uv<Mode>(a.src[radius - i], my * width + mx);
+                        sum[k][0] += u4[k] * l.x + u4_mq[k] * r.x;
+                        sum[k][1] += u4[k] * l.y + u4_mq[k] * r.y;
+                    } else if (own_src) {
                         const int pq = py * stride + px - origin, mq = my * stride + mx - origin;
-                        for (int c = 0; c < a.channels; ++c) {
+                        for (int c = 0; c < channels; ++c) {
                             sum[k][c] += u4[k] * bwd_img[c * plane + pq] + u4_mq[k] * fwd_img[c * plane + mq];
                         }
                     } else {
                         const int pq = py * width + px, mq = my * width + mx;
-                        for (int c = 0; c < a.channels; ++c) {
-                            sum[k][c] += u4[k] * a.src[a.d + i].p[c][pq] + u4_mq[k] * a.src[a.d - i].p[c][mq];
+                        for (int c = 0; c < channels; ++c) {
+                            sum[k][c] += u4[k] * a.src[radius + i].p[c][pq] + u4_mq[k] * a.src[radius - i].p[c][mq];
                         }
                     }
                 }
@@ -455,10 +481,21 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
         if (!inside[k]) continue;
         const int at = y[k] * width + x[k];
         const float mul = a.wref * max_weight[k];
-        for (int c = 0; c < a.channels; ++c) {
-            a.out[c][at] = (mul * a.src[a.d].p[c][at] + sum[k][c]) / (mul + weight[k]);
+        if constexpr (uv) {
+            const float2 src = load_uv<Mode>(a.src[radius], at);
+            a.out[0][at] = (mul * src.x + sum[k][0]) / (mul + weight[k]);
+            a.out[1][at] = (mul * src.y + sum[k][1]) / (mul + weight[k]);
+        } else {
+            for (int c = 0; c < channels; ++c) {
+                a.out[c][at] = (mul * a.src[radius].p[c][at] + sum[k][c]) / (mul + weight[k]);
+            }
         }
     }
+}
+
+template <NlmTileMode Mode>
+__global__ void uv_tile_kernel(NlmTileArgs a) {
+    tile_body<32, 32, 4, 4, false, false, Mode>(a);
 }
 
 template <int TW, int TH, int PIX, int S, bool IMG, bool KEEP>
@@ -566,7 +603,18 @@ bool nlm_tile_supported(int d, int a, int s) {
 }
 
 void nlm_tile(const NlmTileArgs& args, cudaStream_t stream) {
-    launch_shape<kTileWidth, kTileHeight, kTilePixels>(args, stream);
+    if (args.mode == NlmTileMode::Generic) {
+        launch_shape<kTileWidth, kTileHeight, kTilePixels>(args, stream);
+    } else {
+        // Four outputs per thread keep the 32x32 footprint with half as many
+        // threads participating in the distance and box-sum barriers.
+        const dim3 grid((args.width + 31) / 32, (args.height + 31) / 32);
+        constexpr auto bytes = tile_floats(32, 32, 2, 4) * sizeof(float);
+        if (args.mode == NlmTileMode::Half2)
+            uv_tile_kernel<NlmTileMode::Half2><<<grid, 256, bytes, stream>>>(args);
+        else
+            uv_tile_kernel<NlmTileMode::UV><<<grid, 256, bytes, stream>>>(args);
+    }
     NSS_CUDA_CHECK_LAUNCH();
 }
 

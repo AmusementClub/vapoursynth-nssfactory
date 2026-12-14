@@ -297,8 +297,9 @@ void temporal_case(int width, int height, int block, int group, int step, int ra
     nss_cuda::DeviceBuffer d_out(static_cast<std::size_t>(grid.count()) * group * sizeof(nss_cuda::DeviceMatch));
     nss_cuda::DeviceBuffer d_counts(static_cast<std::size_t>(grid.count()) * sizeof(int));
     const nss_cuda::MatchGeometry g{width, height, width, block, range, group};
-    const nss_cuda::TemporalWindow w{d_ptrs.as<const float*>(), ntemp, radius, radius, cfg.valid_t_begin,
+    nss_cuda::TemporalWindow w{d_ptrs.as<const float*>(), ntemp, radius, radius, cfg.valid_t_begin,
                                      cfg.valid_t_end, cfg.ps_num, cfg.ps_range};
+    w.paired_ssd = window;
     if (square) {
         CHECK(nss_cuda::predictive_match_square(g, w, grid, 0, grid.count(), d_out.as<nss_cuda::DeviceMatch>(),
                                                 d_counts.as<int>(), nullptr, true),
@@ -308,6 +309,7 @@ void temporal_case(int width, int height, int block, int group, int step, int ra
                                                 d_counts.as<int>(), nullptr),
               "window temporal %dx%d b%d s%d r%d not taken", width, height, block, step, range);
         nss_cuda::DeviceBuffer l_out(d_out.bytes()), l_counts(d_counts.bytes());
+        w.paired_ssd = false;  // independent lane search, including the centre
         nss_cuda::predictive_match(g, w, grid, 0, grid.count(), l_out.as<nss_cuda::DeviceMatch>(), l_counts.as<int>(),
                                    nullptr);
         std::vector<nss_cuda::DeviceMatch> a(static_cast<std::size_t>(grid.count()) * group), b(a.size());
@@ -639,6 +641,16 @@ int main() {
             temporal_case(97, 83, 8, 16, 6, 10, radius, 0, 9, flat, stats, false, true);  // clip start
             temporal_case(71, 66, 6, 32, 6, 9, radius, 8, 9, flat, stats, false, true);   // clip end
             temporal_case(71, 66, 4, 2, 4, 6, radius, radius, 2 * radius + 1, flat, stats, false, true);
+        }
+    }
+    // Compare both directions of the paired 9x9 search with the generic
+    // matcher, including missing temporal layers, clipped windows and ties.
+    for (bool flat : {false, true}) {
+        for (int radius : {1, 2, 3, 5}) {
+            for (int center : {0, 1, 5, 9, 10}) {
+                for (int step : {4, 8})
+                    temporal_case(97, 83, 8, 8, step, 9, radius, center, 11, flat, stats, false, true);
+            }
         }
     }
     // Other blocks (2 to 7) at and above their smallest admitted sides.

@@ -110,7 +110,7 @@ struct FixedTarget {
 // out = den > 1e-12 ? num / den : src, straight from the accumulators of one
 // slice (aggregate_finish without the float planes) for patches of
 // block x block pixels. rows is scratch of width * height cells (pitch as
-// the target).
+// the target). For block 8 no scratch is needed and rows may be null.
 void fixed_finish(const FixedTarget& target, int block, const float* src, int width, int height,
                   unsigned long long* rows, float* out, cudaStream_t stream);
 

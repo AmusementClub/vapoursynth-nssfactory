@@ -61,7 +61,12 @@ void nlm_finish(const float* src, const float* weight, const float* max_weight, 
 // which the kernels above may contract, so the two agree to rounding.
 inline constexpr int kNlmTileFrames = 17;
 
+// The UV specialization uses the same offset and box-sum order as the
+// generic tile. Half2 stores both input channels in p[0], one word per pixel.
+enum class NlmTileMode { Generic, UV, Half2 };
+
 struct NlmTileArgs {
+    NlmTileMode mode = NlmTileMode::Generic;
     NlmPlanes ref[kNlmTileFrames];  // window slot t: the planes the distances are taken on
     NlmPlanes src[kNlmTileFrames];  // window slot t: the planes that are averaged (ref without rclip)
     NlmDistance distance;

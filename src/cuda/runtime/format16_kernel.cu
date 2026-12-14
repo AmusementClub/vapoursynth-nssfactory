@@ -7,6 +7,18 @@
 namespace nss_cuda {
 namespace {
 
+// One tight 32-bit word per chroma sample. Preserve both half bit patterns.
+__global__ void interleave_half_uv(const unsigned char* u, std::size_t u_pitch, const unsigned char* v,
+                                   std::size_t v_pitch, ushort2* dst, int width, int height) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= width) return;
+    for (int y = blockIdx.y * blockDim.y + threadIdx.y; y < height; y += gridDim.y * blockDim.y) {
+        const auto* ur = reinterpret_cast<const unsigned short*>(u + y * u_pitch);
+        const auto* vr = reinterpret_cast<const unsigned short*>(v + y * v_pitch);
+        dst[static_cast<std::size_t>(y) * width + x] = make_ushort2(ur[x], vr[x]);
+    }
+}
+
 template <bool Pack, bool Half>
 __global__ void convert_plane(const unsigned char* src, std::size_t src_pitch, unsigned char* dst,
                               std::size_t dst_pitch, unsigned width, unsigned height, float offset, float scale) {
@@ -38,6 +50,15 @@ __global__ void convert_plane(const unsigned char* src, std::size_t src_pitch, u
 }
 
 }  // namespace
+
+void launch_half_uv(const void* u, std::size_t u_pitch, const void* v, std::size_t v_pitch,
+                    void* dst, int width, int height, cudaStream_t stream) {
+    const dim3 grid((width + 31) / 32, height > 8 * 65535 ? 65535 : (height + 7) / 8);
+    interleave_half_uv<<<grid, dim3(32, 8), 0, stream>>>(
+        static_cast<const unsigned char*>(u), u_pitch, static_cast<const unsigned char*>(v), v_pitch,
+        static_cast<ushort2*>(dst), width, height);
+    NSS_CUDA_CHECK_LAUNCH();
+}
 
 void launch_convert16(const void* src, std::size_t src_pitch, void* dst, std::size_t dst_pitch,
                       int width, int height, bool pack, float offset, float scale, cudaStream_t stream) {

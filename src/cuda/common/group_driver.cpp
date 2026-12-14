@@ -237,6 +237,13 @@ std::size_t scratch_floats(const Driver& d, const GroupPlane& p) {
     return d.scratch_floats ? d.scratch_floats(p, p.wiener) : 0;
 }
 
+bool needs_fixed_rows(const Driver& d) {
+    for (const GroupPlane* p : stage_planes(d)) {
+        if (p->fused && p->block != 8) return true;
+    }
+    return false;
+}
+
 bool any_fused(const Driver& d) {
     for (const GroupPlane* p : stage_planes(d)) {
         if (p->fused) return true;
@@ -435,7 +442,8 @@ SlotPlan slot_plan(const Driver& d) {
                                       static_cast<std::size_t>(d.channels) *
                                           ((any_ordered(d) ? 2 * d.ntemp : 0) + result_planes +
                                            (d.iters > 1 ? d.ntemp : 0)) +
-                                      (any_fused(d) ? 2 + 4 * static_cast<std::size_t>(d.channels) *
+                                      (needs_fixed_rows(d) ? 2 : 0) +
+                                      (any_fused(d) ? 4 * static_cast<std::size_t>(d.channels) *
                                                               (rolling ? (d.iters > 1 ? d.ntemp : 0) : 1)
                                                     : 0);
     int max_w = 1, max_h = 1;
@@ -760,7 +768,7 @@ std::unique_ptr<Slot> make_slot(const Driver& d) {
             slot->fixed_num = DeviceBuffer(d.plane_floats * d.channels * sizeof(unsigned long long), d.budget);
             slot->fixed_den = DeviceBuffer(d.plane_floats * d.channels * sizeof(unsigned long long), d.budget);
         }
-        slot->fixed_rows = DeviceBuffer(d.plane_floats * sizeof(unsigned long long), d.budget);
+        if (needs_fixed_rows(d)) slot->fixed_rows = DeviceBuffer(d.plane_floats * sizeof(unsigned long long), d.budget);
     }
     slot->matches = DeviceBuffer(matches, d.budget);
     if (d.match_scratch) slot->match_scratch = DeviceBuffer(d.match_scratch, d.budget);
@@ -822,7 +830,7 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
         window.valid_end = radius + std::min(radius + 1, d.vi.numFrames - center);
         window.ps_num = p.ps_num;
         window.ps_range = p.ps_range;
-        window.paired_ssd = d.model == nss::Model::WNNM;
+        window.paired_ssd = d.model == nss::Model::WNNM || d.model == nss::Model::BM3D;
     }
     FixedTarget fixed{s.fixed_num.as<unsigned long long>(), s.fixed_den.as<unsigned long long>(), p.width, p.floats};
     fixed.channel_step = p.floats;

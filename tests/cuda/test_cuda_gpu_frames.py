@@ -150,6 +150,29 @@ def main():
         compare(f"NLM {core.get_video_format(fmt).name} {w}x{h} {kw}",
                 make_clip(core, fmt, w, h, i), lambda c, kw=kw: core.nss_cuda.NLM(c, **kw))
 
+    # A separate but identical guide forces the generic F32 window path.
+    # Check both UV specializations against it, including edges and seeks.
+    for fmt in (vs.YUV420PH, vs.YUV420PS):
+        src = make_clip(core, fmt, 202, 198, 91).std.GPUUpload()
+        guide = make_clip(core, fmt, 202, 198, 91).std.GPUUpload()
+        kw = dict(channels="UV", d=2, a=2, s=4, h=9., wref=0.75)
+        fast = core.nss_cuda.NLM(src, **kw).std.GPUDownload()
+        generic = core.nss_cuda.NLM(src, rclip=guide, **kw).std.GPUDownload()
+        if digest(fast, order) != digest(generic, order):
+            failures.append(f"NLM {core.get_video_format(fmt).name}: UV differs from identical guide")
+
+    # The packed F16 window fits at 3 MiB even when the full cache does
+    # not. Shrinking it must preserve every sample and respect the budget.
+    src = make_clip(core, vs.YUV420PH, 642, 362, 45).std.GPUUpload()
+    opts = dict(channels="UV", d=2, a=2, s=4, h=9., num_streams=1)
+    full = core.nss_cuda.NLM(src, **opts)
+    small = core.nss_cuda.NLM(src, memory_limit_mb=3, **opts)
+    props = small.get_frame(1).props
+    if not 0 < props["_NSSResourcePeak"] <= props["_NSSResourceLimit"] == 3 * 1024 * 1024:
+        failures.append("NLM half UV: incorrect resource accounting")
+    if digest(small.std.GPUDownload(), order) != digest(full.std.GPUDownload(), order):
+        failures.append("NLM half UV: reduced cache changed output")
+
     bm3d = [
         (vs.GRAYS, 134, 112, dict(sigma=8)),
         (vs.GRAYS, 134, 112, dict(sigma=8, final=1)),
