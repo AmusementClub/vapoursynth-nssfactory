@@ -31,6 +31,25 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ma
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Counts { int c[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Scratch { float v[]; };
 
+#ifndef JOINT_BM3D
+#define JOINT_BM3D 0
+#endif
+#if SPATIAL_BM3D
+layout(push_constant) uniform Push {
+    uint64_t src, source;
+    FixedTarget fused;
+    int pitch, height, nx, ref_begin, batch;
+    float sigma;
+} pc;
+#elif JOINT_BM3D
+layout(push_constant) uniform Push {
+    uint64_t src, matches, counts;
+    FixedTarget fused;
+    int pitch, height, nx, ref_begin, batch, radius, valid_begin, valid_end;
+    float sigma;
+    int step;
+} pc;
+#else
 // As vulkan/bm3d/kernels.hpp's Bm3dPush (128 bytes, the push-constant size
 // every Vulkan device has).
 layout(push_constant) uniform Push {
@@ -45,6 +64,7 @@ layout(push_constant) uniform Push {
     int batch;
     float sigma;           // effective (profile-scaled)
 } pc;
+#endif
 
 const float kHardLambda = 2.7f;  // nss::kBmHardLambda
 #define NSS_LINE_SCALE(n) ((n) == 8 ? 4.0f : 1.0f)  // dct_line_scale, as a constant expression
@@ -178,6 +198,12 @@ void HAAR_LINE(G)(precise inout float v[G], bool inverse) {
 #endif
 
 // Address of pixel (x, y) of the plane of window slot t in table `table`.
-uint64_t plane_base(uint64_t table, int t) { return Table(table).p[t] + uint64_t(pc.plane_offset) * 4ul; }
+uint64_t plane_base(uint64_t table, int t) {
+#if JOINT_BM3D || SPATIAL_BM3D
+    return Table(table).p[t];
+#else
+    return Table(table).p[t] + uint64_t(pc.plane_offset) * 4ul;
+#endif
+}
 
 #endif  // NSS_VK_BM3D_COMMON_GLSL

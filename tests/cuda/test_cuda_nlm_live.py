@@ -87,9 +87,15 @@ def main():
         ("yuv420 Y", yuv420, {}),
         ("yuv420 UV", yuv420, dict(channels="UV")),
         ("yuv420 UV d2", yuv420, dict(channels="UV", d=2, a=2, s=4, h=8.0)),
+        # The middle tiles pair temporal maps. The right and bottom edges
+        # still clamp each direction separately.
+        ("UV paired interior", make_clip(core, vs.YUV420PS, 322, 258, 31, length=7),
+         dict(channels="UV", d=2, a=2, s=4, h=12., wref=0.5)),
         ("yuv444 UV d2", yuv444, dict(channels="UV", d=2, a=2, s=4, h=8.0, wref=0.5)),
         ("yuv444 YUV", yuv444, dict(channels="YUV")),
         ("rgb default", rgb, {}),
+        ("rgb spatial", rgb, dict(d=0, a=2, s=4)),
+        ("rgb spatial guided", rgb, dict(d=0, a=2, s=4, rclip=make_clip(core, vs.RGBS, 41, 37, 41))),
         ("rgb d0 a3", rgb, dict(d=0, a=3)),
         # Beyond the one-launch path: its shared memory (s) and its window (d).
         ("gray s30", gray, dict(s=30)),

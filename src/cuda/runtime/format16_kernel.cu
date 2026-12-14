@@ -4,18 +4,27 @@
 
 #include <cuda_fp16.h>
 
+#include <type_traits>
+
 namespace nss_cuda {
 namespace {
 
-// One tight 32-bit word per chroma sample. Preserve both half bit patterns.
-__global__ void interleave_half_uv(const unsigned char* u, std::size_t u_pitch, const unsigned char* v,
-                                   std::size_t v_pitch, ushort2* dst, int width, int height) {
+// Keep half bit patterns. Integer UV uses the same two roundings as convert_plane.
+template <typename Sample, typename Pair>
+__global__ void interleave_uv(const unsigned char* u, std::size_t u_pitch, const unsigned char* v,
+                              std::size_t v_pitch, Pair* dst, int width, int height, float offset, float scale) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     if (x >= width) return;
     for (int y = blockIdx.y * blockDim.y + threadIdx.y; y < height; y += gridDim.y * blockDim.y) {
-        const auto* ur = reinterpret_cast<const unsigned short*>(u + y * u_pitch);
-        const auto* vr = reinterpret_cast<const unsigned short*>(v + y * v_pitch);
-        dst[static_cast<std::size_t>(y) * width + x] = make_ushort2(ur[x], vr[x]);
+        const auto a = reinterpret_cast<const Sample*>(u + y * u_pitch)[x];
+        const auto b = reinterpret_cast<const Sample*>(v + y * v_pitch)[x];
+        auto& pair = dst[static_cast<std::size_t>(y) * width + x];
+        if constexpr (std::is_same_v<Sample, unsigned short> && std::is_same_v<Pair, float2>) {
+            pair = make_float2(__fdiv_rn(__fsub_rn(static_cast<float>(a), offset), scale),
+                               __fdiv_rn(__fsub_rn(static_cast<float>(b), offset), scale));
+        } else {
+            pair = Pair{a, b};
+        }
     }
 }
 
@@ -51,12 +60,20 @@ __global__ void convert_plane(const unsigned char* src, std::size_t src_pitch, u
 
 }  // namespace
 
-void launch_half_uv(const void* u, std::size_t u_pitch, const void* v, std::size_t v_pitch,
-                    void* dst, int width, int height, cudaStream_t stream) {
+void launch_uv(const void* u, std::size_t u_pitch, const void* v, std::size_t v_pitch,
+               void* dst, int width, int height, int bytes, float offset, float scale, cudaStream_t stream) {
     const dim3 grid((width + 31) / 32, height > 8 * 65535 ? 65535 : (height + 7) / 8);
-    interleave_half_uv<<<grid, dim3(32, 8), 0, stream>>>(
-        static_cast<const unsigned char*>(u), u_pitch, static_cast<const unsigned char*>(v), v_pitch,
-        static_cast<ushort2*>(dst), width, height);
+    const auto* up = static_cast<const unsigned char*>(u);
+    const auto* vp = static_cast<const unsigned char*>(v);
+    if (bytes == 4)
+        interleave_uv<float><<<grid, dim3(32, 8), 0, stream>>>(
+            up, u_pitch, vp, v_pitch, static_cast<float2*>(dst), width, height, offset, scale);
+    else if (scale == 0.f)
+        interleave_uv<unsigned short><<<grid, dim3(32, 8), 0, stream>>>(
+            up, u_pitch, vp, v_pitch, static_cast<ushort2*>(dst), width, height, offset, scale);
+    else
+        interleave_uv<unsigned short><<<grid, dim3(32, 8), 0, stream>>>(
+            up, u_pitch, vp, v_pitch, static_cast<float2*>(dst), width, height, offset, scale);
     NSS_CUDA_CHECK_LAUNCH();
 }
 

@@ -17,7 +17,14 @@
 
 layout(local_size_x = 256) in;
 
+// A 32-lane reference reuses one resolved patch address across all lanes.
+// Keep the smaller packed positions for the 16-lane and emulated paths.
+#if Q >= 3 && !WARP_EMULATED
+#define PNLM_PATCH_ADDRESS
+shared uint64_t patch_base[R][MAX_GROUP];
+#else
 shared uint sxy[R][MAX_GROUP];
+#endif
 shared float sw[R][MAX_GROUP];
 shared int sk[R];
 
@@ -44,7 +51,13 @@ void main() {
         if (i == 0) sk[s] = k;
         if (i < k) {
             const uint64_t key = pc.keys.k[ref * group + i];
+#ifdef PNLM_PATCH_ADDRESS
+            const uint pos = uint(key);
+            const int pixel = pnlm_pos_y(pos) * pr.pitch + pnlm_pos_x(pos);
+            patch_base[s][i] = pr.frames[pnlm_pos_t(pos)] + 4ul * uint64_t(pixel);
+#else
             sxy[s][i] = uint(key);
+#endif
             sw[s][i] = i == 0 ? 1.0 : pnlm_weight(uintBitsToFloat(uint(key >> 32)), pr);
         }
     }

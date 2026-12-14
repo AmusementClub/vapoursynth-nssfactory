@@ -741,14 +741,25 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         const int count = std::min(p.batch, p.grid.count() - begin);
         const bool square_seeded = d.radius > 0 && d.square_matcher && d.matcher->lanes(geometry, p.ps_num) &&
                                    spatial_match_square_takes(geometry, p.grid);
-        if (square_seeded) {
+        // Both seed producers feed the same native 32-lane predictive kernel.
+        const bool joint = d.model == nss::Model::BM3D && !p.wiener && u.channels == 1 &&
+                           io.src == io.match && (d.radius == 1 || d.radius == 2) && p.block == 8 && p.group == 8 &&
+                           p.range == 9 && (square_seeded ? p.step == 4 : p.step == 8) && p.ps_num == 2 && p.ps_range == 4 &&
+                           d.device->caps().vendor_id == 0x10de && d.matcher->window_seeds(geometry, p.ps_num);
+        VkDeviceAddress spatial_source = 0;
+        if (joint && !square_seeded) {
+            d.matcher->seed_window(commands, geometry, window, p.grid, begin, count, buffers.matches.address(),
+                                   buffers.counts.address());
+        } else if (square_seeded) {
             d.square_matcher->temporal(commands, io.match, window.t0, geometry, p.grid, begin, count,
                                        buffers.matches.address(), buffers.counts.address());
             timer.square_end();
-            compute_barrier(*d.device, commands);
-            d.matcher->predictive(commands, geometry, window, p.grid, begin, count, buffers.matches.address(),
-                                  buffers.counts.address(), true);
-            timer.predictive_end();
+            if (!joint) {
+                compute_barrier(*d.device, commands);
+                d.matcher->predictive(commands, geometry, window, p.grid, begin, count, buffers.matches.address(),
+                                      buffers.counts.address(), true);
+                timer.predictive_end();
+            }
         } else if (d.radius > 0) {
             // The centre frame by the window kernel where it takes it (the
             // lane kernels' matches), else by the lane kernels themselves.
@@ -763,13 +774,20 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         } else if (d.square_matcher && spatial_match_square_takes(geometry, p.grid)) {
             d.square_matcher->spatial(commands, io.match, geometry, p.grid, begin, count, buffers.matches.address(),
                                       buffers.counts.address());
+        } else if (d.model == nss::Model::BM3D && !p.wiener && u.channels == 1 &&
+                   p.block == 8 && p.group == 8 && p.step == 8 && p.range == 9 &&
+                   d.device->caps().vendor_id == 0x10de && d.matcher->window(geometry)) {
+            spatial_source = io.match;
         } else {
             d.matcher->spatial(commands, io.match, geometry, p.grid, begin, count, buffers.matches.address(),
                                buffers.counts.address());
         }
-        compute_barrier(*d.device, commands);
+        if (!spatial_source) compute_barrier(*d.device, commands);
         timer.match_end();
         GroupLaunch launch{};
+        launch.spatial_source = spatial_source;
+        launch.prediction = joint ? &window : nullptr;
+        launch.ref_begin = begin;
         launch.commands = commands;
         launch.src = io.src;
         launch.guide = p.wiener ? io.guide : 0;
@@ -783,10 +801,11 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         launch.scratch = buffers.scratch ? buffers.scratch.address() : 0;
         launch.channel_active = write;
         launch.fused = fixed;
-        // NVIDIA scheduling workaround for the dense G16 dispatch (RTX 5080).
-        // This is separate from the normal compute dependency after matching.
-        if (d.model == nss::Model::WNNM && d.device->caps().vendor_id == 0x10de &&
-            d.radius == 0 && p.block == 8 && p.group == 16 && p.step == 4 && p.range == 7) {
+        // NVIDIA driver scheduling workaround after dense square matching.
+        // Keep this separate from the normal compute dependency above.
+        const bool dense_wnnm = d.model == nss::Model::WNNM && d.radius == 0 && p.block == 8 &&
+                                p.group == 16 && p.step == 4 && p.range == 7;
+        if (d.device->caps().vendor_id == 0x10de && (dense_wnnm || (joint && square_seeded))) {
             constexpr auto rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
             memory_barrier(*d.device, commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw,
                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw);

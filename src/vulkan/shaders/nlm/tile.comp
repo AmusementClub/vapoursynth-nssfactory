@@ -10,11 +10,11 @@
 // Variants (preprocessor): S = patch radius 0..8 with unrolled box sums, -1 at
 // run time; IMG = the windows of the frames read are copied into shared
 // memory first. Specialization: DISTANCE, WEIGHT, CHANNELS, SHARED_FLOATS.
-// With d = 1 and weight_save / weight_load (nss_cuda's KEEP): the frame
-// saves its forward weight maps for the frame after it, and loads what the
-// frame before it saved instead of computing its backward maps (tiles whose
+// For each cached gap j the frame saves forward maps for frame n+j
+// and loads maps from frame n-j instead of recomputing them (tiles whose
 // pixels plus the offset stay inside the image).
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -27,7 +27,20 @@
 #endif
 
 #define TW 32
+#ifndef TH
 #define TH 32
+#endif
+#ifndef HALF_UV
+#define HALF_UV 0
+#endif
+#ifndef UINT_UV
+#define UINT_UV 0
+#endif
+#ifndef SPATIAL_A2
+#define SPATIAL_A2 0
+#endif
+#define PACKED_UV (HALF_UV || UINT_UV)
+#define DIRECT_UV (TH == 28 && S == 4 && !IMG)
 #define PIX 2
 #define NT (TW * TH / PIX)
 #define FLT_EPSILON 1.1920928955078125e-07
@@ -38,6 +51,11 @@ layout(constant_id = 0) const int DISTANCE = 0;  // 0 luma, 1 chroma, 2 YUV, 3 R
 layout(constant_id = 1) const int WEIGHT = 0;    // 0 Welsch, 1-3 Bisquare A, B, C (NlmWeight)
 layout(constant_id = 2) const int CHANNELS = 1;
 layout(constant_id = 3) const int SHARED_FLOATS = 1;
+
+#ifdef PARTIAL_MAPS
+layout(constant_id = 4) const int PARTIAL_GAP = 0;
+layout(constant_id = 5) const int CACHED_OFFSETS = 0;
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Floats { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Out { float v[]; };
@@ -50,11 +68,15 @@ layout(push_constant) uniform Push {
     uint frame_floats;
     uint ref_offset;       // floats from a frame's averaged planes to its reference planes (0: no rclip)
     uint slots[5];         // cache frame of window slot t: byte t % 4 of slots[t / 4]
-    // d = 1, either may be 0: (2a + 1)^2 maps of width * height, offset (ox, oy)
+    // Each gap has two optional addresses: (2a + 1)^2 maps of width * height, offset (ox, oy)
     // at (oy + a) * (2a + 1) + ox + a (nss_cuda NlmTileArgs::weight_save, weight_load).
-    uint64_t weight_save, weight_load;
+    uint64_t save1, load1, save2, load2, save3, load3;
+    uint full_range;
 } pc;
 
+#if PACKED_UV
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer PackedUV { uint bits[]; };
+#endif
 shared float smem[SHARED_FLOATS];
 
 int clampi(int v, int lo, int hi) { return min(max(v, lo), hi); }
@@ -64,7 +86,36 @@ uint slot_frame(int t) { return (pc.slots[t >> 2] >> (8 * (t & 3))) & 0xffu; }
 
 // The planes of a frame, as offsets: averaged planes at frame_base, reference
 // planes at frame_base + ref_offset.
-uint frame_base(int t) { return slot_frame(t) * pc.frame_floats; }
+uint frame_base(int t) {
+    const uint base = slot_frame(t) * pc.frame_floats;
+#if UINT_UV
+    return base | (((pc.full_range >> t) & 1u) << 31);
+#else
+    return base;
+#endif
+}
+
+#if PACKED_UV
+uint uv_word(uint base, uint at) {
+#if UINT_UV
+    base &= 0x7fffffffu;
+#endif
+    return PackedUV(pc.frames).bits[base + at];
+}
+
+vec2 decode_uv(uint base, uint word) {
+#if UINT_UV
+    // Flip both sign bits to subtract the chroma midpoint before sign extension.
+    // Round here so a reused forward map agrees with a recomputed backward map.
+    const int v = int(word ^ 0x80008000u);
+    const float inv = (base >> 31) == 0u ? 1.0 / 57344.0 : 1.0 / 65535.0;
+    precise vec2 uv = vec2(bitfieldExtract(v, 0, 16), v >> 16) * inv;
+    return uv;
+#else
+    return unpackHalf2x16(word);
+#endif
+}
+#endif
 
 float pair_distance(float c0, float c1, float c2, float n0, float n1, float n2) {
     if (DISTANCE == 0) {
@@ -122,7 +173,11 @@ float weight_of(float sum) {
 float value_at(uint base, int c, int at, int plane) { return smem[base + uint(c * plane + at)]; }
 #else
 float value_at(uint base, int c, int at, int plane) {
+#if PACKED_UV
+    return decode_uv(base, uv_word(base, uint(at)))[c];
+#else
     return Floats(pc.frames).v[base + uint(c * plane + at)];
+#endif
 }
 #endif
 
@@ -155,20 +210,53 @@ void load_window(uint dst, uint from, int ix0, int iy0, int iw, int ih, int tid)
     }
 }
 
-// Weights of the box sums of D(center(x, y), neighbor(clamp(x + ox), clamp(y + oy)))
-// for the pixels [rx0, rx1] x [ry0, ry1] into smem[wt], row by row (nss_cuda's
-// tile_weights). dm and hs are the distance map with a halo of s and its row
-// sums. Every invocation calls it; it ends behind a barrier. save (0: none)
-// takes the weights too, at their pixels in a width * height map.
-void tile_weights(uint dm, uint hs, uint wt, uint center, uint neighbor, int ox, int oy, int rx0, int ry0, int rx1,
-                  int ry1, int tid, bool interior, int stride, int origin, int plane, uint64_t save) {
+#if DIRECT_UV
+// For q = p - offset, the second operand at q + offset is always the
+// same center pixel. Keep each invocation's share of the halo across
+// all temporal offsets. Packed samples take only one word per UV pair.
+const int halo_width = TW + 2 * S;
+const int halo_pixels = halo_width * (TH + 2 * S);
+const int halo_items = (halo_pixels + NT - 1) / NT;
+#if PACKED_UV
+uint halo_uv[halo_items];
+#else
+vec2 halo_uv[halo_items];
+#endif
+
+int halo_index(int x, int y, int e) {
+    return (y - S + e / halo_width) * pc.width + x - S + e % halo_width;
+}
+#endif
+
+// Fill the halo and horizontal sums. The first barrier also protects the
+// previous iteration's column reads before any invocation overwrites hs.
+void tile_rows(uint dm, uint hs, uint center, uint neighbor, int ox, int oy, int rx0, int ry0, int rx1,
+               int ry1, int tid, bool interior, int stride, int origin, int plane, bool forward) {
     const int s = S >= 0 ? S : pc.s;
     const int width = pc.width, height = pc.height;
     const int rw = rx1 - rx0 + 1, rh = ry1 - ry0 + 1;
     const int dw = rw + 2 * s, dh = rh + 2 * s;
     const int hp = map_pitch(rw), dp = S >= 0 ? hp + map_pitch(2 * s) : dw;
     const float inv_dw = 1.0f / float(dw);
-    const float inv_rw = 1.0f / float(rw);
+#if DIRECT_UV
+    // RGB still consumes the column sums directly, but reloading the center
+    // avoids carrying three channels per halo item through the offset loop.
+    if (forward && CHANNELS == 2) {
+        [[unroll]] for (int j = 0; j < halo_items; ++j) {
+            const int e = tid + j * NT;
+            if (e < halo_pixels) {
+                const int at = halo_index(rx0, ry0, e);
+#if PACKED_UV
+                const vec2 ref = decode_uv(neighbor, halo_uv[j]);
+#else
+                const vec2 ref = halo_uv[j];
+#endif
+                smem[dm + uint(e)] = pair_distance(value_at(center, 0, at, plane), value_at(center, 1, at, plane),
+                                                   0.0f, ref.x, ref.y, 0.0f);
+            }
+        }
+    } else
+#endif
     if (interior) {
         const int first = (ry0 - s) * stride + rx0 - s - origin, shift = oy * stride + ox, skip = stride - dw;
         for (int e = tid; e < dw * dh; e += NT) {
@@ -188,8 +276,7 @@ void tile_weights(uint dm, uint hs, uint wt, uint center, uint neighbor, int ox,
     memoryBarrierShared();
     barrier();
 #if S >= 0
-    // Row sums four a thread, then column sums four rows a thread, each in
-    // ascending order (as nss_cuda's S >= 0 path).
+    // Four row sums per thread, each in ascending order (as nss_cuda's S >= 0 path).
     const int kTaps = 2 * S + 1, kVals = 4 + 2 * S;
     const int quads = hp / 4;
     const float inv_quads = 1.0f / float(quads);
@@ -204,8 +291,56 @@ void tile_weights(uint dm, uint hs, uint wt, uint center, uint neighbor, int ox,
             smem[hs + uint(ey * hp + 4 * c4 + k)] = sum;
         }
     }
+#else
+    const float inv_rw = 1.0f / float(rw);
+    for (int e = tid; e < rw * dh; e += NT) {
+        const int ey = element_row(e, inv_rw);
+        const uint first = dm + uint(ey * dp + (e - ey * rw));
+        float sum = 0.0f;
+        for (int t = 0; t < 2 * s + 1; ++t) sum += smem[first + uint(t)];
+        smem[hs + uint(ey * hp + e - ey * rw)] = sum;
+    }
+#endif
     memoryBarrierShared();
     barrier();
+}
+
+#if DIRECT_UV
+// The compact UV tile has two adjacent rows per invocation. In the interior,
+// q = p - offset is one-to-one, so consume the forward weights directly.
+// Spatial mirrors and clamped edges still need the shared weight map.
+void forward_weights(uint dm, uint hs, uint fwd, uint center, int ox, int oy, int qx, int qy, int tid,
+                     uint64_t save, out float weights[PIX]) {
+    tile_rows(dm, hs, fwd, center, ox, oy, qx, qy, qx + TW - 1, qy + TH - 1, tid, true,
+              pc.width, 0, pc.width * pc.height, true);
+    const int x = tid % TW, y = tid / TW * PIX;
+    float rows[PIX + 2 * S];
+    [[unroll]] for (int t = 0; t < PIX + 2 * S; ++t) rows[t] = smem[hs + uint((y + t) * TW + x)];
+    [[unroll]] for (int k = 0; k < PIX; ++k) {
+        float sum = 0.0f;
+        [[unroll]] for (int t = 0; t <= 2 * S; ++t) sum += rows[k + t];
+        weights[k] = weight_of(sum);
+        if (save != 0ul) Out(save).v[(qy + y + k) * pc.width + qx + x] = weights[k];
+    }
+}
+#endif
+
+// Weights of the box sums of D(center(x, y), neighbor(clamp(x + ox), clamp(y + oy)))
+// for the pixels [rx0, rx1] x [ry0, ry1] into smem[wt], row by row (nss_cuda's
+// tile_weights). dm and hs are the distance map with a halo of s and its row
+// sums. Every invocation calls it; it ends behind a barrier. save (0: none)
+// takes the weights too, at their pixels in a width * height map.
+void tile_weights(uint dm, uint hs, uint wt, uint center, uint neighbor, int ox, int oy, int rx0, int ry0, int rx1,
+                  int ry1, int tid, bool interior, int stride, int origin, int plane, uint64_t save) {
+    const int s = S >= 0 ? S : pc.s;
+    const int width = pc.width, height = pc.height;
+    const int rw = rx1 - rx0 + 1, rh = ry1 - ry0 + 1;
+    const int dh = rh + 2 * s;
+    const int hp = map_pitch(rw);
+    const float inv_rw = 1.0f / float(rw);
+    tile_rows(dm, hs, center, neighbor, ox, oy, rx0, ry0, rx1, ry1, tid, interior, stride, origin, plane, false);
+#if S >= 0
+    const int kTaps = 2 * S + 1, kVals = 4 + 2 * S;
     const int groups = (rh + 3) / 4;
     for (int e = tid; e < rw * groups; e += NT) {
         const int g = element_row(e, inv_rw), x = e - g * rw, ey0 = 4 * g;
@@ -222,15 +357,6 @@ void tile_weights(uint dm, uint hs, uint wt, uint center, uint neighbor, int ox,
         }
     }
 #else
-    for (int e = tid; e < rw * dh; e += NT) {
-        const int ey = element_row(e, inv_rw);
-        const uint first = dm + uint(ey * dp + (e - ey * rw));
-        float sum = 0.0f;
-        for (int t = 0; t < 2 * s + 1; ++t) sum += smem[first + uint(t)];
-        smem[hs + uint(ey * hp + e - ey * rw)] = sum;
-    }
-    memoryBarrierShared();
-    barrier();
     for (int e = tid; e < rw * rh; e += NT) {
         const int ey = element_row(e, inv_rw);
         const uint first = hs + uint(ey * hp + e - ey * rw);
@@ -245,9 +371,14 @@ void tile_weights(uint dm, uint hs, uint wt, uint center, uint neighbor, int ox,
     barrier();
 }
 
+// Resolve the optional map at its use site. Carrying both addresses across
+// the distance and box-sum loops was slower in the UV tile.
+uint64_t load_map(int i) { return i == -1 ? pc.load1 : i == -2 ? pc.load2 : i == -3 ? pc.load3 : 0ul; }
+uint64_t save_map(int i) { return i == -1 ? pc.save1 : i == -2 ? pc.save2 : i == -3 ? pc.save3 : 0ul; }
+
 void main() {
     const int tid = int(gl_LocalInvocationID.x);
-    const int width = pc.width, height = pc.height, a = pc.a;
+    const int width = pc.width, height = pc.height, a = SPATIAL_A2 != 0 ? 2 : pc.a;
     const int s = S >= 0 ? S : pc.s;
     const int x0 = int(gl_WorkGroupID.x) * TW, y0 = int(gl_WorkGroupID.y) * TH;
     const int x1 = min(x0 + TW, width) - 1, y1 = min(y0 + TH, height) - 1;
@@ -259,7 +390,11 @@ void main() {
     bool inside[PIX];
     float weight[PIX], max_weight[PIX], sum0[PIX], sum1[PIX], sum2[PIX];
     [[unroll]] for (int k = 0; k < PIX; ++k) {
+#if DIRECT_UV
+        const int local = tid % TW + (tid / TW * PIX + k) * TW;
+#else
         const int local = tid + k * NT;
+#endif
         x[k] = x0 + local % TW;
         y[k] = y0 + local / TW;
         inside[k] = x[k] <= x1 && y[k] <= y1;
@@ -274,7 +409,8 @@ void main() {
     const int reach = 2 * a + s;
     const bool interior = x0 >= reach && y0 >= reach && x0 + TW + reach <= width && y0 + TH + reach <= height;
     const int frame_plane = width * height;
-    const uint center_ref = frame_base(pc.d) + pc.ref_offset;
+    const int radius = SPATIAL_A2 != 0 ? 0 : pc.d;
+    const uint center_ref = frame_base(radius) + pc.ref_offset;
     const bool own_src = pc.ref_offset == 0u;
 #if IMG
     const int iw = TW + 4 * a + 2 * s, ih = TH + 4 * a + 2 * s, plane = iw * ih;
@@ -286,117 +422,50 @@ void main() {
     const int plane = frame_plane;
     const int stride = width, origin = 0;
 #endif
-    for (int i = -pc.d; i <= 0; ++i) {
-        const uint bwd_frame = frame_base(pc.d + i), fwd_frame = frame_base(pc.d - i);
-#if IMG
-        if (i < 0) {
-            const uint pair = img + uint(CHANNELS * plane);
-            memoryBarrierShared();
-            barrier();  // the pair before is no longer read
-            load_window(pair, bwd_frame + pc.ref_offset, ix0, iy0, iw, ih, tid);
-            load_window(pair + uint(CHANNELS * plane), fwd_frame + pc.ref_offset, ix0, iy0, iw, ih, tid);
-        }
-        memoryBarrierShared();
-        barrier();
-        const uint center = img;
-        const uint bwd = img + (i < 0 ? uint(CHANNELS * plane) : 0u);
-        const uint fwd = img + (i < 0 ? uint(2 * CHANNELS * plane) : 0u);
+#if DIRECT_UV && !SPATIAL_A2
+    if (interior && CHANNELS == 2) {
+        [[unroll]] for (int j = 0; j < halo_items; ++j) {
+            const int e = tid + j * NT;
+            if (e < halo_pixels) {
+                const int at = halo_index(x0, y0, e);
+#if PACKED_UV
+                halo_uv[j] = uv_word(center_ref, uint(at));
 #else
-        const uint center = center_ref;
-        const uint bwd = bwd_frame + pc.ref_offset;
-        const uint fwd = fwd_frame + pc.ref_offset;
+                halo_uv[j] = vec2(value_at(center_ref, 0, at, plane), value_at(center_ref, 1, at, plane));
 #endif
-        for (int oy = -a; oy <= a; ++oy) {
-            for (int ox = -a; ox <= a; ++ox) {
-                if (i * span * span + oy * span + ox >= 0) continue;
-                // The mirrored pixels of the tile, q = clamp(p - o).
-                const int qx0 = clampi(x0 - ox, 0, width - 1), qx1 = clampi(x1 - ox, 0, width - 1);
-                const int qy0 = clampi(y0 - oy, 0, height - 1), qy1 = clampi(y1 - oy, 0, height - 1);
-                float u4[PIX], u4_mq[PIX];
-                if (i == 0) {
-                    // One map serves both: the weights of the tile and of its mirror.
-                    const int rx0 = min(x0, qx0), rx1 = max(x1, qx1), ry0 = min(y0, qy0), ry1 = max(y1, qy1);
-                    tile_weights(dm, hs, wt, center, center, ox, oy, rx0, ry0, rx1, ry1, tid, interior, stride,
-                                 origin, plane, 0ul);
-                    const int rw = rx1 - rx0 + 1;
-                    [[unroll]] for (int k = 0; k < PIX; ++k) {
-                        const int mx = clampi(x[k] - ox, 0, width - 1), my = clampi(y[k] - oy, 0, height - 1);
-                        u4[k] = inside[k] ? smem[wt + uint((y[k] - ry0) * rw + x[k] - rx0)] : 0.0f;
-                        u4_mq[k] = inside[k] ? smem[wt + uint((my - ry0) * rw + mx - rx0)] : 0.0f;
-                    }
-                } else {
-                    // Floats from the maps' start to offset o's map (64-bit: (2a + 1)^2 planes).
-                    const uint64_t map = uint64_t((oy + a) * span + ox + a) * uint64_t(frame_plane) * 4ul;
-                    // The frame before saved this map wherever p + o is inside the image (uniform
-                    // in the workgroup, so the barriers in tile_weights are reached by all).
-                    if (pc.weight_load != 0ul && x0 + ox >= 0 && x1 + ox < width && y0 + oy >= 0 && y1 + oy < height) {
-                        [[unroll]] for (int k = 0; k < PIX; ++k) {
-                            u4[k] = inside[k] ? Floats(pc.weight_load + map).v[y[k] * width + x[k]] : 0.0f;
-                        }
-                    } else {
-                        tile_weights(dm, hs, wt, center, bwd, ox, oy, x0, y0, x1, y1, tid, interior, stride, origin,
-                                     plane, 0ul);
-                        [[unroll]] for (int k = 0; k < PIX; ++k) {
-                            u4[k] = inside[k] ? smem[wt + uint((y[k] - y0) * (x1 - x0 + 1) + x[k] - x0)] : 0.0f;
-                        }
-                    }
-                    tile_weights(dm, hs, wt, fwd, center, ox, oy, qx0, qy0, qx1, qy1, tid, interior, stride, origin,
-                                 plane, pc.weight_save != 0ul ? pc.weight_save + map : 0ul);
-                    [[unroll]] for (int k = 0; k < PIX; ++k) {
-                        const int mx = clampi(x[k] - ox, 0, width - 1), my = clampi(y[k] - oy, 0, height - 1);
-                        u4_mq[k] = inside[k] ? smem[wt + uint((my - qy0) * (qx1 - qx0 + 1) + mx - qx0)] : 0.0f;
-                    }
-                }
-                [[unroll]] for (int k = 0; k < PIX; ++k) {
-                    if (!inside[k]) continue;
-                    const int px = clampi(x[k] + ox, 0, width - 1), py = clampi(y[k] + oy, 0, height - 1);
-                    const int mx = clampi(x[k] - ox, 0, width - 1), my = clampi(y[k] - oy, 0, height - 1);
-                    weight[k] += u4[k] + u4_mq[k];
-                    max_weight[k] = max(max(u4[k], u4_mq[k]), max_weight[k]);
-                    // The averaged planes: the windows when they are the reference, else the frames.
-                    float b0, b1 = 0.0f, b2 = 0.0f, f0, f1 = 0.0f, f2 = 0.0f;
-#if IMG
-                    if (own_src) {
-                        const int pq = py * stride + px - origin, mq = my * stride + mx - origin;
-                        b0 = smem[bwd + uint(pq)];
-                        f0 = smem[fwd + uint(mq)];
-                        if (CHANNELS > 1) {
-                            b1 = smem[bwd + uint(plane + pq)];
-                            f1 = smem[fwd + uint(plane + mq)];
-                        }
-                        if (CHANNELS > 2) {
-                            b2 = smem[bwd + uint(2 * plane + pq)];
-                            f2 = smem[fwd + uint(2 * plane + mq)];
-                        }
-                    } else
-#endif
-                    {
-                        const uint pq = uint(py * width + px), mq = uint(my * width + mx);
-                        const uint fp = uint(frame_plane);
-                        b0 = Floats(pc.frames).v[bwd_frame + pq];
-                        f0 = Floats(pc.frames).v[fwd_frame + mq];
-                        if (CHANNELS > 1) {
-                            b1 = Floats(pc.frames).v[bwd_frame + fp + pq];
-                            f1 = Floats(pc.frames).v[fwd_frame + fp + mq];
-                        }
-                        if (CHANNELS > 2) {
-                            b2 = Floats(pc.frames).v[bwd_frame + 2u * fp + pq];
-                            f2 = Floats(pc.frames).v[fwd_frame + 2u * fp + mq];
-                        }
-                    }
-                    sum0[k] += u4[k] * b0 + u4_mq[k] * f0;
-                    if (CHANNELS > 1) sum1[k] += u4[k] * b1 + u4_mq[k] * f1;
-                    if (CHANNELS > 2) sum2[k] += u4[k] * b2 + u4_mq[k] * f2;
-                }
             }
         }
     }
-    const uint center_src = frame_base(pc.d);
+#endif
+    // F16 benefits from compiling the spatial offsets separately. Keep the
+    // U16 and planar variants in one loop to limit shader size.
+#if !SPATIAL_A2
+#define SPATIAL_ONLY 0
+    for (int i = -pc.d; i <= (HALF_UV != 0 ? -1 : 0); ++i) {
+        const bool spatial = HALF_UV == 0 && i == 0;
+#include "nlm/layer.glsl"
+    }
+#endif
+#if HALF_UV || SPATIAL_A2
+#undef SPATIAL_ONLY
+#define SPATIAL_ONLY 1
+    {
+        const int i = 0;
+        const bool spatial = true;
+#include "nlm/layer.glsl"
+    }
+#endif
+    const uint center_src = frame_base(radius);
     [[unroll]] for (int k = 0; k < PIX; ++k) {
         if (!inside[k]) continue;
         const uint at = uint(y[k] * width + x[k]);
         const uint fp = uint(frame_plane);
         const float mul = pc.wref * max_weight[k];
+#if PACKED_UV
+        const vec2 center_uv = decode_uv(center_src, uv_word(center_src, at));
+        Out(pc.result).v[at] = (mul * center_uv.x + sum0[k]) / (mul + weight[k]);
+        Out(pc.result).v[fp + at] = (mul * center_uv.y + sum1[k]) / (mul + weight[k]);
+#else
         Out(pc.result).v[at] = (mul * Floats(pc.frames).v[center_src + at] + sum0[k]) / (mul + weight[k]);
         if (CHANNELS > 1) {
             Out(pc.result).v[fp + at] = (mul * Floats(pc.frames).v[center_src + fp + at] + sum1[k]) / (mul + weight[k]);
@@ -405,5 +474,6 @@ void main() {
             Out(pc.result).v[2u * fp + at] =
                 (mul * Floats(pc.frames).v[center_src + 2u * fp + at] + sum2[k]) / (mul + weight[k]);
         }
+#endif
     }
 }

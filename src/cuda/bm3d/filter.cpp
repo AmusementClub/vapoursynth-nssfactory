@@ -77,8 +77,14 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // Spatial matching by the square or column matcher where it applies.
     config.square_match = true;
     config.column_match = true;
-    // Only the shapes whose Wiener stage keeps its reference cube in device memory need scratch.
-    config.scratch_floats = [](const GroupPlane& g, bool guide) { return bm3d_scratch_floats(g.block, g.group, guide); };
+    // Two 64-bit keys in each direction per reference. The regular slot planner
+    // accounts for this workspace and can shrink the batch under memory pressure.
+    config.scratch_floats = [columns = p.radius == 2 && rolling && !p.chroma](const GroupPlane& g, bool guide) {
+        if (columns && !guide && g.fused && g.block == 8 && g.group == 8 && g.step == 4 && g.ps_num == 2 &&
+            g.ps_range == 4 && g.width % 4 == 0 && g.width <= 65535 && g.height <= 65535)
+            return std::size_t{8};
+        return bm3d_scratch_floats(g.block, g.group, guide);
+    };
     if (p.chroma) {
         // CBM3D: one unit of three planes, groups matched on plane 0. Plane 0
         // carries the geometry, which the frontend made the same for all.
@@ -111,7 +117,11 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                 args.fused.num += c * l.fused.channel_step;
                 args.fused.den += c * l.fused.channel_step;
             }
-            bm3d_filter_groups(args, l.stream);
+            if (l.prediction) {
+                bm3d_predict_groups(args, *l.prediction, l.plane->grid, l.ref_begin, l.plane->height, l.stream);
+            } else {
+                bm3d_filter_groups(args, l.stream);
+            }
         }
     };
     group_filter_install(std::move(config), out, core, vsapi);

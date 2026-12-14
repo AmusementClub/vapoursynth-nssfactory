@@ -51,6 +51,9 @@ struct GroupPlane {
 
 // One batch of matched groups. Patch id = group index * plane->group + j.
 struct GroupLaunch {
+    // When set, matches contain spatial seeds. The filter completes prediction inline.
+    const TemporalWindow* prediction = nullptr;
+    int ref_begin = 0;
     const float* const* src;    // device array: window slot t -> source plane
     const float* const* guide;  // same for the guide clip, nullptr without one
     int pitch;                  // floats

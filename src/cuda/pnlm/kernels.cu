@@ -16,7 +16,7 @@
 // lattice shifted to put them on it, all in one launch.
 //
 // Weighting: L lanes of a warp take a reference (pnlm_lanes), lane l the
-// patch pixels l, l + L, ... For small windows (pnlm_fused) the matcher
+// patch pixels l, l + L, ... For small windows the matcher
 // block does it from shared memory right after matching; otherwise the
 // matcher writes the keys, and a second kernel, with more blocks resident,
 // weights them. The gather then forms every output pixel from the estimates
@@ -25,6 +25,7 @@
 #include "cuda/runtime/error.hpp"
 
 #include <algorithm>
+#include <type_traits>
 
 namespace nss_cuda {
 namespace {
@@ -49,7 +50,7 @@ struct Passes {
 template <int K>
 __device__ __forceinline__ void insert_sorted(unsigned long long (&t)[K], unsigned long long key) {
 #pragma unroll
-    for (int i = K - 1; i > 0; --i) t[i] = key < t[i - 1] ? t[i - 1] : (key < t[i] ? key : t[i]);
+    for (int i = K - 1; i > 0; --i) t[i] = key >= t[i] ? t[i] : (key < t[i - 1] ? t[i - 1] : key);
     t[0] = key < t[0] ? key : t[0];
 }
 
@@ -61,11 +62,16 @@ __device__ __forceinline__ int grid_index(int v, int max_v, int count) {
     return v % Q == 0 ? v / Q : -1;
 }
 
+__device__ __forceinline__ const float* patch_base(const PnlmPlane& pl, unsigned pos) {
+    return pl.frames[nss::pnlm_pos_t(pos)] + static_cast<long long>(nss::pnlm_pos_y(pos)) * pl.pitch +
+           nss::pnlm_pos_x(pos);
+}
+
 // The estimate of one reference (k matches: positions xy, weights w) by the L
 // lanes of its group; lane ll. Every lane of the warp calls it (the butterfly
 // shuffles span the warp); dst null: nothing is stored.
-template <int Q>
-__device__ __forceinline__ void weigh(int k, const unsigned* xy, const float* w, const PnlmPlane& pl, float* dst,
+template <int Q, int Batch, class Position>
+__device__ __forceinline__ void weigh(int k, const Position* xy, const float* w, const PnlmPlane& pl, float* dst,
                                       int ll) {
     constexpr int P = 2 * Q, A = P * P, L = nss::pnlm_lanes(A), PPL = (A + L - 1) / L;
     float acc[PPL], s1 = 0.f, s2 = 0.f, wsum = 0.f;
@@ -78,13 +84,13 @@ __device__ __forceinline__ void weigh(int k, const unsigned* xy, const float* w,
         offset[j] = (p / P) * pl.pitch + p % P;
         acc[j] = 0.f;
     }
-#pragma unroll 4
+#pragma unroll Batch
     for (int i = 0; i < k; ++i) {
-        const unsigned pos = xy[i];
         const float wt = w[i];
         wsum = wsum + wt;
-        const float* at = pl.frames[nss::pnlm_pos_t(pos)] + static_cast<long long>(nss::pnlm_pos_y(pos)) * pl.pitch +
-                          nss::pnlm_pos_x(pos);
+        const float* at;
+        if constexpr (std::is_pointer_v<Position>) at = xy[i];
+        else at = patch_base(pl, xy[i]);
 #pragma unroll
         for (int j = 0; j < PPL; ++j) {
             if (!on[j]) continue;
@@ -246,7 +252,9 @@ __global__ void __launch_bounds__(kThreads, MINB)
         for (int b = warp * SPW; b < kSlots; b += (kThreads / 32) * SPW) {
             const int slot = min(b + lane / L, kSlots - 1);
             const int k = b + lane / L < kSlots ? sk[slot] : 0;
-            weigh<Q>(k, sxy[slot], sw[slot], pl, k ? est + static_cast<long long>(sref[slot]) * A : nullptr, ll);
+            // The 8x8 short list loses throughput with eight-way unrolling at 4K.
+            constexpr int batch = Q == 4 && K == 7 ? 4 : 8;
+            weigh<Q, batch>(k, sxy[slot], sw[slot], pl, k ? est + static_cast<long long>(sref[slot]) * A : nullptr, ll);
         }
     }
 }
@@ -256,7 +264,10 @@ template <int Q>
 __global__ void __launch_bounds__(256) weight_kernel(PnlmPlane pl, int refs, const unsigned long long* keys,
                                                      const int* counts, float* est) {
     constexpr int P = 2 * Q, A = P * P, L = nss::pnlm_lanes(A), R = 256 / L;
-    __shared__ unsigned sxy[R][nss::kPnlmMaxGroup];
+    // Resolve each 8x8 patch once for the whole warp. The fused matcher
+    // and smaller patches keep compact positions to limit shared storage.
+    using Position = std::conditional_t<Q == 4, const float*, unsigned>;
+    __shared__ Position sxy[R][nss::kPnlmMaxGroup];
     __shared__ float sw[R][nss::kPnlmMaxGroup];
     __shared__ int sk[R];
     const int tid = threadIdx.x, r0 = blockIdx.x * R, group = pl.group;
@@ -270,13 +281,14 @@ __global__ void __launch_bounds__(256) weight_kernel(PnlmPlane pl, int refs, con
         if (i == 0) sk[s] = k;
         if (i < k) {
             const unsigned long long key = keys[static_cast<long long>(ref) * group + i];
-            sxy[s][i] = static_cast<unsigned>(key);
+            if constexpr (Q == 4) sxy[s][i] = patch_base(pl, static_cast<unsigned>(key));
+            else sxy[s][i] = static_cast<unsigned>(key);
             sw[s][i] = i == 0 ? 1.f : nss::pnlm_weight(__uint_as_float(static_cast<unsigned>(key >> 32)), pl.scale);
         }
     }
     __syncthreads();
     const int s = tid / L, ll = tid % L, k = sk[s];
-    weigh<Q>(k, sxy[s], sw[s], pl, k ? est + static_cast<long long>(r0 + s) * A : nullptr, ll);
+    weigh<Q, Q == 4 ? 4 : 8>(k, sxy[s], sw[s], pl, k ? est + static_cast<long long>(r0 + s) * A : nullptr, ll);
 }
 
 // Grid entries covering v along an axis (see the CPU kernel's cover()).
@@ -294,11 +306,35 @@ __device__ __forceinline__ Cover cover(int v, int n, int count, int p) {
 }
 
 // Every output pixel: the tent-weighted mean of the estimates covering it.
-__global__ void gather_kernel(const float* est, int nx, int ny, int p, int width, int height, int pitch, float* out) {
+template <int Q>
+__global__ void gather_kernel(const float* est, int nx, int ny, int width, int height, int pitch, float* out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
+    constexpr int p = 2 * Q, area = p * p;
+    // Away from the first and clamped last references, exactly two patches
+    // cover each axis. Keep the same row-major weights and FMA order.
+    if (x >= Q && y >= Q && x < width - p && y < height - p) {
+        const int ix = x / Q - 1, iy = y / Q - 1;
+        const int px = x % Q + Q, py = y % Q + Q;
+        float total = 0.0f, norm = 0.0f;
+
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int dy = py - j * Q;
+            const float wy = nss::pnlm_tent(dy, p);
+
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int dx = px - i * Q;
+                const float w = wy * nss::pnlm_tent(dx, p);
+                norm = norm + w;
+                total = fmaf(w, est[((iy + j) * nx + ix + i) * area + dy * p + dx], total);
+            }
+        }
+        out[static_cast<long long>(y) * pitch + x] = total / norm;
+        return;
+    }
     const Cover cx = cover(x, width, nx, p), cy = cover(y, height, ny, p);
-    const int area = p * p;
     float n = 0.f, d = 0.f;
     for (int ia = 0; ia <= cy.hi - cy.lo + (cy.last >= 0); ++ia) {
         const int iy = cy.lo + ia <= cy.hi ? cy.lo + ia : cy.last;
@@ -351,12 +387,12 @@ void launch_match(const PnlmPlane& pl, int nx, int ny, unsigned long long* keys,
 }
 
 template <int Q>
-void run_q(const PnlmPlane& pl, float* est, void* scratch, cudaStream_t stream) {
+void run_q(const PnlmPlane& pl, float* est, void* scratch, float* out, cudaStream_t stream) {
     const int nx = nss::pnlm_grid_count(pl.width, 2 * Q), ny = nss::pnlm_grid_count(pl.height, 2 * Q);
     const int refs = nx * ny;
     auto* keys = static_cast<unsigned long long*>(scratch);
     int* counts = keys ? reinterpret_cast<int*>(keys + static_cast<std::size_t>(refs) * pl.group) : nullptr;
-    if (pnlm_fused(pl.a, pl.group)) {
+    if (!keys) {
         if (pl.group <= 8) launch_match<Q, 7, 2>(pl, nx, ny, nullptr, nullptr, est, stream);
         else launch_match<Q, 15, 2>(pl, nx, ny, nullptr, nullptr, est, stream);
     } else {
@@ -367,6 +403,9 @@ void run_q(const PnlmPlane& pl, float* est, void* scratch, cudaStream_t stream) 
         weight_kernel<Q><<<(refs + R - 1) / R, 256, 0, stream>>>(pl, refs, keys, counts, est);
         NSS_CUDA_CHECK_LAUNCH();
     }
+    const dim3 t(32, 8), b((pl.width + 31) / 32, (pl.height + 7) / 8);
+    gather_kernel<Q><<<b, t, 0, stream>>>(est, nx, ny, pl.width, pl.height, pl.pitch, out);
+    NSS_CUDA_CHECK_LAUNCH();
 }
 
 }  // namespace
@@ -382,19 +421,15 @@ std::size_t pnlm_keys_bytes(int width, int height, int block, int group) {
     return refs * group * sizeof(unsigned long long) + refs * sizeof(int);
 }
 
-bool pnlm_fused(int a, int group) { return a <= 4 && group <= 16; }
+bool pnlm_can_fuse(int a, int group) { return a <= 4 && group <= 16; }
 
 void pnlm_run(const PnlmPlane& plane, float* est, void* keys, float* out, cudaStream_t stream) {
     switch (plane.block) {
-    case 4: run_q<2>(plane, est, keys, stream); break;
-    case 6: run_q<3>(plane, est, keys, stream); break;
-    case 8: run_q<4>(plane, est, keys, stream); break;
+    case 4: run_q<2>(plane, est, keys, out, stream); break;
+    case 6: run_q<3>(plane, est, keys, out, stream); break;
+    case 8: run_q<4>(plane, est, keys, out, stream); break;
     default: return;
     }
-    const int nx = nss::pnlm_grid_count(plane.width, plane.block), ny = nss::pnlm_grid_count(plane.height, plane.block);
-    const dim3 t(32, 8), b((plane.width + 31) / 32, (plane.height + 7) / 8);
-    gather_kernel<<<b, t, 0, stream>>>(est, nx, ny, plane.block, plane.width, plane.height, plane.pitch, out);
-    NSS_CUDA_CHECK_LAUNCH();
 }
 
 }  // namespace nss_cuda

@@ -54,7 +54,7 @@ constexpr int kSide = 16, kRefs = kSide - 1;
 // Shared memory of the fused matcher (shaders/pnlm/match.comp, MODE 2) for
 // groups of k + 1: the quarter sums, each slot's keys and weights, its count
 // and reference, and on the emulated layer the warp exchange (8 warps). Groups
-// of 9 to 16 take 32,776 bytes natively: above a 32 KiB device's, which runs
+// of 9 to 16 take 34,952 bytes natively: above a 32 KiB device's, which runs
 // them through the key path (nss_cuda's unfused one) instead.
 // Where this plugin weights in the matcher's workgroup (nss_cuda's
 // pnlm_fused: a <= 4, groups up to 16), only patches of 4 with small searches:
@@ -68,9 +68,9 @@ bool vk_fused(int block, int a, int d, int group) {
     return block == 4 && side * side * (2LL * d + 1) * group <= 648;
 }
 
-std::size_t fused_shared_bytes(int k, bool emulated) {
+std::size_t fused_shared_bytes(int q, int k, bool emulated) {
     constexpr std::size_t slots = static_cast<std::size_t>(kRefs) * kRefs;
-    return 2 * kSide * (kSide + 1) * sizeof(float) + 2 * slots * static_cast<std::size_t>(k + 1) * 4 +
+    return 2 * static_cast<std::size_t>(q) * kSide * (kSide + 1) * sizeof(float) + 2 * slots * static_cast<std::size_t>(k + 1) * 4 +
            2 * slots * 4 + (emulated ? 8 * 32 * 8 : 0);
 }
 constexpr int kMaxFrames = 64;  // shaders/pnlm/common.glsl Params::frames (2 kPnlmMaxD + 1 = 63)
@@ -469,7 +469,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // nss_cuda's pnlm_fused narrowed to vk_fused, where the device has the
     // shared memory for it.
     d->fused = d->a <= 4 && d->group <= 16 && vk_fused(d->block, d->a, d->d, d->group) &&
-               fused_shared_bytes(d->k, d->emulate) <= d->device->caps().shared_memory;
+               fused_shared_bytes(d->block / 2, d->k, d->emulate) <= d->device->caps().shared_memory;
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
         if (d->sigma[plane] == 0.f) continue;
         const int w = nss::plane_width(d->vi, plane), h = nss::plane_height(d->vi, plane);

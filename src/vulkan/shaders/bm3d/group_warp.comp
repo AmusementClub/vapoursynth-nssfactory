@@ -15,6 +15,9 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
 
+#if SPATIAL_BM3D
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #ifndef GAINS_GLOBAL
 #define GAINS_GLOBAL 0
 #endif
@@ -24,6 +27,23 @@
 #include "bm3d/common.glsl"
 
 layout(local_size_x = 32) in;
+
+#if SPATIAL_BM3D
+#include "common/match_window.glsl"
+Match group_match(int index) { return selected[index]; }
+#elif JOINT_BM3D
+#define L 8
+#define C 1
+#define PS1 0
+#define PS2 1
+#define PAIR2 1
+#define PREDICTIVE 1
+#define SEEDED 1
+#include "common/match_lane.glsl"
+Match group_match(int index) { return selected[index]; }
+#else
+Match group_match(int index) { return Matches(pc.matches).m[index]; }
+#endif
 
 const int KLANE = G * B;
 const int PER_WARP = 32 / B;
@@ -80,7 +100,7 @@ void line_g(int row, bool inverse) {
 void forward_lanes(uint64_t table, int first, int kk, int lane) {
     const int sub = lane % B;
     [[unroll]] for (int p = 0; p < G; ++p) {
-        const Match m = Matches(pc.matches).m[first + (p < kk ? p : 0)];
+        const Match m = group_match(first + (p < kk ? p : 0));
         const uint64_t plane = plane_base(table, m.t);
         const int at = m.y * pc.pitch + m.x + sub;
         [[unroll]] for (int row = 0; row < B; ++row) v[p * B + row] = p < kk ? Plane(plane).v[at + row * pc.pitch] : 0.0f;
@@ -106,9 +126,23 @@ void main() {
     const int lane = int(gl_LocalInvocationIndex), sub = lane % B;
     const int r = w_workgroup() * PER_WARP + lane / B;
     const bool live = r < pc.batch;
+#if SPATIAL_BM3D
+    // One subgroup searches four windows in turn, then filters all four
+    // groups in parallel. The barrier also protects region before reuse.
+    for (int part = 0; part < PER_WARP; ++part) {
+        select_window(part);
+        barrier();
+    }
+    const int first = (lane / B) * G;
+    const int kk = sizes[lane / B];
+#elif JOINT_BM3D
+    const int first = (r % 4) * G;
+    const int kk = select_matches();
+#else
     const int rr = live ? r : pc.batch - 1;  // idle lanes mirror the last group and add nothing
     const int first = rr * G;
     const int kk = min(Counts(pc.counts).c[rr], G);
+#endif
     float weight;
 #if WIENER
     forward_lanes(pc.ref, first, kk, lane);
@@ -151,7 +185,7 @@ void main() {
     if (!live) return;
     [[unroll]] for (int p = 0; p < G; ++p) {
         if (p >= kk) continue;
-        const Match m = Matches(pc.matches).m[first + p];
+        const Match m = group_match(first + p);
         const int slice = fixed_slice(pc.fused, m.t);
         if (slice < 0) continue;
         const int64_t at = int64_t(slice) * pc.fused.slice_step + int64_t(m.y) * pc.fused.pitch + m.x + sub;

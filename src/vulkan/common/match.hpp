@@ -85,6 +85,10 @@ public:
     // and the seeded lane kernels both serve it, and the window is large
     // enough for the extra dispatch to pay.
     bool window_seeds(const MatchGeometry& g, int ps_num) const;
+    // Spatial seeds only. The caller supplies the dependency before prediction.
+    void seed_window(VkCommandBuffer commands, const MatchGeometry& g, const TemporalWindow& window,
+                     const RasterGrid& grid, int ref_begin, int ref_count, VkDeviceAddress matches,
+                     VkDeviceAddress counts);
     // The predictive search with its centre frame by the window kernel, a
     // barrier, then the seeded lane kernels: the predictive lane search's
     // matches, bit for bit. Returns false (and records nothing) where

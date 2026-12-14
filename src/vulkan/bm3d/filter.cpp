@@ -112,7 +112,14 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
             args.fused = l.fused;
             args.fused.num += static_cast<VkDeviceAddress>(c) * static_cast<VkDeviceAddress>(l.fused.channel_step) * 8;
             args.fused.den += static_cast<VkDeviceAddress>(c) * static_cast<VkDeviceAddress>(l.fused.channel_step) * 8;
-            kernels->filter(l.commands, args);
+            if (l.spatial_source) {
+                kernels->spatial(l.commands, args, l.spatial_source, l.plane->grid.nx, l.plane->height, l.ref_begin);
+            } else if (l.prediction) {
+                kernels->predict(l.commands, args, *l.prediction, l.plane->grid.nx, l.plane->height, l.ref_begin,
+                                 l.plane->grid.step);
+            } else {
+                kernels->filter(l.commands, args);
+            }
             // Channels share the scratch.
             if (c + 1 < l.channels && args.scratch) compute_barrier(kernels->device(), l.commands);
         }

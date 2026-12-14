@@ -155,11 +155,12 @@ def main():
     for fmt in (vs.YUV420PH, vs.YUV420PS):
         src = make_clip(core, fmt, 202, 198, 91).std.GPUUpload()
         guide = make_clip(core, fmt, 202, 198, 91).std.GPUUpload()
-        kw = dict(channels="UV", d=2, a=2, s=4, h=9., wref=0.75)
-        fast = core.nss_cuda.NLM(src, **kw).std.GPUDownload()
-        generic = core.nss_cuda.NLM(src, rclip=guide, **kw).std.GPUDownload()
-        if digest(fast, order) != digest(generic, order):
-            failures.append(f"NLM {core.get_video_format(fmt).name}: UV differs from identical guide")
+        for radius in (0, 1, 2):
+            kw = dict(channels="UV", d=radius, a=2, s=4, h=9., wref=0.75)
+            fast = core.nss_cuda.NLM(src, **kw).std.GPUDownload()
+            generic = core.nss_cuda.NLM(src, rclip=guide, **kw).std.GPUDownload()
+            if digest(fast, order) != digest(generic, order):
+                failures.append(f"NLM {core.get_video_format(fmt).name}: UV d={radius} differs from identical guide")
 
     # The packed F16 window fits at 3 MiB even when the full cache does
     # not. Shrinking it must preserve every sample and respect the budget.

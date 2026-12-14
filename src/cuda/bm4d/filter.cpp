@@ -11,6 +11,7 @@
 #include "cuda/runtime/frame_io.hpp"
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
+#include "cuda/runtime/shared_planes.hpp"
 #include "cuda/runtime/memory.hpp"
 #include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/nvtx.hpp"
@@ -96,6 +97,7 @@ struct Bm4dData : nss::Bm4dParams {
     DeviceBuffer outputs;  // kBm4dChunk planes (the clip's frames if fewer)
     std::unique_ptr<FrameMemory> frame_memory;  // direct DMA (vapoursynth-classic)
     std::shared_ptr<GpuFrames> gpu;
+    SharedPlanes shared;
     DeviceBuffer out_ptrs;
     // chunk cache
     static constexpr int kCacheLimit = 2;
@@ -378,6 +380,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void** frame_data
     int nfirst = 0, ncount = 0, nv0 = 0, nv1 = 0;
     if (lookahead) chunk_window(d, first + nss::kBm4dChunk, &nfirst, &ncount, &nv0, &nv1);
     if (activation == arInitial) {
+        d->shared.request(n, d->node, ctx, vsapi);
         for (int i = v0; i < v1; ++i) vsapi->requestFrameFilter(i, d->node, ctx);
         if (lookahead) {  // only while the next chunk is not cached or claimed (the frames may be decoded again)
             std::lock_guard<std::mutex> lock(d->mu);
@@ -393,6 +396,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void** frame_data
     DeviceGuard guard(d->device.index);
     nss::ResourceScope resource_scope(d->budget);
     nss::FrameScope frames_owned(vsapi);
+    const VSFrame* original = d->shared.take(n, d->node, ctx, frames_owned);
     GpuFrameCache cache(vsapi);
     const auto get = [&](int fn) {
         return d->gpu ? take_gpu_frame(*d, cache, d->node, fn, frames_owned, ctx, vsapi)
@@ -508,19 +512,15 @@ const VSFrame* getFrame(int n, int activation, void* instance, void** frame_data
         result = store;
     }
     auto permit = d->permits->acquire();  // for the output frame, until it is returned
-    const VSFrame* src = get(n);
-    VSFrame* dst = d->gpu ? d->gpu->new_frame(frames_owned, &d->vi.format, d->vi.width, d->vi.height, src)
+    const VSFrame* src = original ? original : get(n);
+    VSFrame* dst = d->gpu ? d->shared.output(*d->gpu, frames_owned, d->vi, original, src)
                           : frames_owned.newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
     StreamDrain drain{permit->stream.get(), permit->gpu != nullptr};
     if (permit->gpu) permit->gpu->begin();
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
         const int pw = nss::plane_width(d->vi, plane), ph = nss::plane_height(d->vi, plane);
         const std::size_t row = static_cast<std::size_t>(pw) * sizeof(float);
-        if (permit->gpu && d->sigma[plane] == 0.f) {
-            permit->gpu->copy_plane(src, dst, plane);
-            permit->gpu->publish(dst, &plane, 1);
-            continue;
-        }
+        if (d->shared.contains(plane)) continue;
         const std::size_t host_row = d->packed_host ? row / 2 : row;
         if (d->packed_host && d->sigma[plane] == 0.f) {
             vsh::bitblt(vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), vsapi->getReadPtr(src, plane),
@@ -583,7 +583,11 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     d.device = gpu_api ? acquire_core_device(d.backend, "BM4D", core, vsapi, gpu_api)
                        : acquire_device(d.backend.device_id, "BM4D", core, vsapi);
     d.budget = nss::current_budget();
-    if (gpu_api) d.gpu = std::make_shared<GpuFrames>(core, gpu_api, vsapi);
+    if (gpu_api) {
+        d.gpu = std::make_shared<GpuFrames>(core, gpu_api, vsapi);
+        for (int p = 0; p < d.vi.format.numPlanes; ++p)
+            if (d.sigma[p] == 0.f) d.shared.add(p);
+    }
     d.frame_memory = std::make_unique<FrameMemory>(core, vsapi);
     d.packed_host = !d.gpu && d.vi.format.bytesPerSample == 2;
     std::size_t max_volume = 0, work = 0;

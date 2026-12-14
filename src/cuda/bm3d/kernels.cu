@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cuda/bm3d/kernels.hpp"
+#include "cuda/common/predictive.cuh"
 #include "cuda/bm3d/dct_codelets.cuh"
 #include "cuda/common/fixed_accumulate.cuh"
 #include "cuda/runtime/error.hpp"
@@ -369,6 +370,74 @@ bool launch_shapes(const Bm3dGroupArgs& args, cudaStream_t stream) {
     }
 }
 
+// Step four: seven adjacent references share eight four-column sums.
+// The eighth quartet supplies the right half of the seventh reference.
+// Keep the FMA sequence and the three levels of the original XOR reduction.
+__global__ void first_columns(TemporalWindow tw, RasterGrid grid, int W, int H, int begin, int count,
+                              unsigned long long* out) {
+    using U = unsigned long long;
+    constexpr int R = 7, L = 4;
+    const int t = tw.t0 + (blockIdx.y ? 1 : -1);
+    if (t < tw.valid_begin || t >= tw.valid_end) return;
+    const float* a = tw.frames[tw.t0];
+    const float* b = tw.frames[t];
+    const int nx = grid.nx;
+    const int row = begin / nx + blockIdx.z;
+    const int r = (blockIdx.x * 4 + threadIdx.x / 32) * R + threadIdx.x % 32 / L;
+    const int rr = row * nx + r - begin;
+    const int x = r * 4, y = grid.y(row * nx);
+    const int sub = threadIdx.x % L;
+    const bool live = threadIdx.x % 32 < R * L && r < nx && rr >= 0 && rr < count;
+    out += blockIdx.y * 2LL * count;
+    float ref[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) ref[i] = a[(y + i) * static_cast<long long>(W) + min(x + sub, W - 1)];
+    U best = ~0ull, next = ~0ull;
+    for (int dx = -4; dx <= 4; dx++) {
+        int sx = min(max(x + sub + dx, 0), W - 1);
+        float v[16];
+#pragma unroll
+        for (int k = 0; k < 16; k++) v[k] = b[min(max(y - 4 + k, 0), H - 1) * static_cast<long long>(W) + sx];
+        float t[9];
+#pragma unroll
+        for (int j = 0; j < 9; j++) {
+            float q = 0;
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                float d = ref[k] - v[k + j];
+                q = fmaf(d, d, q);
+            }
+            t[j] = q;
+        }
+#pragma unroll
+        for (int bit = 1; bit < L; bit *= 2) {
+#pragma unroll
+            for (int j = 0; j < 8; j += 2 * bit) {
+                float lo = t[j], hi = t[j + bit];
+                t[j] = ((sub & bit) ? hi : lo) + __shfl_xor_sync(kAllLanes, (sub & bit) ? lo : hi, bit);
+            }
+            t[8] += __shfl_xor_sync(kAllLanes, t[8], bit);
+        }
+#pragma unroll
+        for (int j = 0; j <= 8; j += L) {
+            float sum = t[j];
+            sum += __shfl_down_sync(kAllLanes, t[j], 4);
+            int xx = x + dx, yy = y - 4 + j + sub;
+            if (j + sub < 9 && xx >= 0 && xx <= W - 8 && yy >= 0 && yy <= H - 8) {
+                U key = U(min(__float_as_uint(sum), kLaneInfinity)) << 32 | lane_position(xx, yy);
+                next = min(next, max(key, best));
+                best = min(best, key);
+            }
+        }
+    }
+#pragma unroll
+    for (int bit = 1; bit < L; bit *= 2) {
+        U p = __shfl_xor_sync(kAllLanes, best, bit), q = __shfl_xor_sync(kAllLanes, next, bit);
+        next = min(min(next, q), max(best, p));
+        best = min(best, p);
+    }
+    if (live && sub < 2) out[rr * 2LL + sub] = sub ? next : best;
+}
 
 // --- Shapes whose cube fits registers: one warp filters 32 / B groups -------
 //
@@ -430,16 +499,13 @@ __device__ __forceinline__ T group_total(T value) {
 // them. A separate instantiation, so that the storing kernel's register
 // allocation is not disturbed.
 template <int B, int G, bool Wiener, bool Fused>
-__global__ void __launch_bounds__(32) group_warp_kernel(Bm3dGroupArgs a) {
+__device__ __forceinline__ void filter_warp(Bm3dGroupArgs a, const DeviceMatch* m, int kk) {
     __shared__ float buffer[B * kWarpStride];
     constexpr int kLane = G * B, kCube = G * B * B, kPerWarp = 32 / B;
     constexpr float kScale = kLineScale<B> * kLineScale<B>;  // the group-axis Haar is orthonormal
     const int lane = threadIdx.x, sub = lane % B;
     const int r = blockIdx.x * kPerWarp + lane / B;
     const bool live = r < a.batch;
-    const int rr = live ? r : a.batch - 1;  // idle lanes mirror the last group and store nothing
-    const DeviceMatch* m = a.matches + static_cast<long long>(rr) * G;
-    const int kk = min(a.counts[rr], G);
     float v[kLane];
     float weight;
     if constexpr (Wiener) {
@@ -508,6 +574,26 @@ __global__ void __launch_bounds__(32) group_warp_kernel(Bm3dGroupArgs a) {
         a.patches[static_cast<long long>(r) * G + g] =
             g < kk ? AggregatePatch{m[g].x, m[g].y, m[g].t, weight} : AggregatePatch{0, 0, -1, 0.f};
     }
+}
+
+template <int B, int G, bool Wiener, bool Fused>
+__global__ void __launch_bounds__(32) group_warp_kernel(Bm3dGroupArgs a) {
+    const int r = blockIdx.x * (32 / B) + threadIdx.x / B;
+    const int rr = r < a.batch ? r : a.batch - 1;  // idle lanes mirror the last group and store nothing
+    const DeviceMatch* m = a.matches + static_cast<long long>(rr) * G;
+    const int kk = min(a.counts[rr], G);
+    filter_warp<B, G, Wiener, Fused>(a, m, kk);
+}
+
+__global__ void __launch_bounds__(32) predict_groups(Bm3dGroupArgs a, MatchGeometry g, TemporalWindow tw,
+                                                   RasterGrid grid, int begin, const unsigned long long* pairs) {
+    // Four disjoint groups per warp. Even the tail participates in all shuffles.
+    __shared__ DeviceMatch list[32];
+    DeviceMatch* dst = list + 8 * (threadIdx.x / 8);
+    const int n = predictive_lanes<8, 8, 1, true, true, 1>(g, tw, grid, begin, a.batch, a.matches, a.counts,
+                                                           true, dst, pairs);
+    __syncwarp();
+    filter_warp<8, 8, false, true>(a, dst, n);
 }
 
 template <int B, int G, bool Wiener>
@@ -582,6 +668,21 @@ bool bm3d_fuses(int block, int group, bool wiener) {
     // kernel fuses except 16 / 32 (512 samples per lane: no registers left).
     if (!warp_serves(block, group, wiener)) return cube_bytes(block, group, wiener) <= kCubeSharedBytes;
     return block * 100 + group != 1632;
+}
+
+void bm3d_predict_groups(const Bm3dGroupArgs& a, TemporalWindow window, RasterGrid grid, int begin, int height,
+                         cudaStream_t stream) {
+    MatchGeometry geometry{a.pitch, height, a.pitch, 8, 0, 8};
+    unsigned long long* pairs = nullptr;
+    if (window.radius == 2 && grid.step == 4 && a.pitch % 4 == 0 && a.ref_cube) {
+        pairs = reinterpret_cast<unsigned long long*>(a.ref_cube);
+        const int rows = (begin + a.batch - 1) / grid.nx - begin / grid.nx + 1;
+        first_columns<<<dim3((grid.nx + 27) / 28, 2, rows), 128, 0, stream>>>(window, grid, a.pitch, height,
+                                                                               begin, a.batch, pairs);
+        NSS_CUDA_CHECK_LAUNCH();
+    }
+    predict_groups<<<(a.batch + 3) / 4, 32, 0, stream>>>(a, geometry, window, grid, begin, pairs);
+    NSS_CUDA_CHECK_LAUNCH();
 }
 
 void bm3d_filter_groups(const Bm3dGroupArgs& args, cudaStream_t stream) {

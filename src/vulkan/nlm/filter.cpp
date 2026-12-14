@@ -19,6 +19,7 @@
 // where CPU frames are uploaded, and the result into the output frame's planes
 // where CPU frames are downloaded (GpuFrames).
 #include "vulkan/common/format_filter.hpp"
+#include "frontend/format16.hpp"
 #include "frontend/nlm_args.hpp"
 #include "frontend/ownership.hpp"
 #include "frontend/temporal.hpp"
@@ -62,7 +63,7 @@ enum class Distance : std::uint32_t { Luma, Chroma, Yuv, Rgb };
 // 32 KiB device fewer shapes take the tile path, or keep their windows out of
 // shared memory), the radii with unrolled sums.
 constexpr int kTileFrames = 17;
-constexpr int kTileWidth = 32, kTileHeight = 32, kTileThreads = kTileWidth * kTileHeight / 2;
+constexpr int kTileWidth = 32, kTileHeight = 32;
 constexpr std::size_t kTileSharedBytes = 48 * 1024;
 constexpr int kTileFixedS = 8;
 constexpr int kTileWindowMinS = 4;  // below it the windows stay in memory (see the tile path)
@@ -80,8 +81,8 @@ constexpr std::size_t kExtraOutputs = 1;
 
 constexpr int map_pitch(int floats) { return (floats + 3) & ~3; }
 // Shared floats of a tile: distance map, row sums, weights (nss_cuda tile_floats).
-constexpr long long tile_floats(int a, int s) {
-    const long long rw = kTileWidth + a, rh = kTileHeight + a, hp = map_pitch(kTileWidth + a),
+constexpr long long tile_floats(int a, int s, int height) {
+    const long long rw = kTileWidth + a, rh = height + a, hp = map_pitch(kTileWidth + a),
                     dp = hp + map_pitch(2 * s);
     return dp * (rh + 2LL * s) + hp * (rh + 2LL * s) + rw * rh;
 }
@@ -90,15 +91,22 @@ constexpr long long window_floats(int a, int s, int channels) {
     return 3LL * channels * (kTileWidth + 4LL * a + 2 * s) * (kTileHeight + 4LL * a + 2 * s);
 }
 
+struct PackPush {
+    VkDeviceAddress u, v, dst;
+    std::uint32_t width, height, pitch_u, pitch_v;
+};
+static_assert(sizeof(PackPush) == 40);
+
 struct TilePush {
     VkDeviceAddress frames, out;
     std::int32_t width, height, d, a, s;
     float h2_inv_norm, wref;
     std::uint32_t frame_floats, ref_offset;
     std::uint32_t slots[5];
-    VkDeviceAddress weight_save, weight_load;
+    struct { VkDeviceAddress save, load; } maps[3];
+    std::uint32_t full_range;  // bit t: full-range U16 chroma in window slot t
 };
-static_assert(sizeof(TilePush) == 88, "matches the push block of shaders/nlm/tile.comp");
+static_assert(sizeof(TilePush) == 128, "matches the push block of shaders/nlm/tile.comp");
 
 struct HsumPush {
     VkDeviceAddress frames, hsum;
@@ -131,7 +139,7 @@ struct TileSlot {
     void settle() noexcept { slot.settle(); }
 };
 
-// d = 1 with room for them: weight maps a frame saved for the frame after it
+// One cache per gap j. Maps saved by n are eligible for n+j only
 // (tile.comp weight_save), shared by the slots so that the frame after it
 // finds them whichever slot it gets (nss_cuda's WeightCache). Guarded by
 // WeightCache::mu.
@@ -158,11 +166,11 @@ struct WeightCache {
 // predecessor has not submitted yet computes in full.
 class WeightLease {
 public:
-    WeightLease(WeightCache& cache, int n, Slot& slot) : cache_(cache) {
+    WeightLease(WeightCache& cache, int n, Slot& slot, int gap) : cache_(cache) {
         if (cache.sets.empty()) return;
         std::lock_guard lock(cache.mu);
         for (auto& w : cache.sets) {
-            if (n > 0 && w->frame == n - 1 && !w->busy && !w->loaded) load_ = w.get();
+            if (n >= gap && w->frame == n - gap && !w->busy && !w->loaded) load_ = w.get();
         }
         // A set that was loaded or holds nothing before the oldest that still waits for its frame.
         const auto rank = [](const WeightSet* w) { return std::pair(w->frame >= 0 && !w->loaded, w->used); };
@@ -195,7 +203,7 @@ public:
     }
     VkDeviceAddress load() const noexcept { return load_ ? load_->maps.address() : 0; }
     VkDeviceAddress save() const noexcept { return save_ ? save_->maps.address() : 0; }
-    // After the slot submitted frame n: the frame after it may load the saved
+    // After the slot submitted frame n: frame n+gap may load the saved
     // set from now on.
     void submitted(int n, const Slot& slot) {
         if (!load_ && !save_) return;
@@ -253,11 +261,13 @@ struct NlmData : nss::NlmParams {
     std::size_t plane_bytes = 0;
     bool tiles = false;
     // Tile path.
-    Pipeline tile;
+    Pipeline tile, pack_uv;
+    bool packed_uv = false;
+    int tile_height = kTileHeight;
     std::unique_ptr<SlotPool<TileSlot>> tile_pool;
     WindowCache window;
     PlaneStore packed_window;
-    WeightCache weights;
+    WeightCache weights[3];
     // Plane path.
     Pipeline hsum, accumulate, reset, finish;
     std::unique_ptr<SlotPool<PlaneSlot>> pool;
@@ -340,7 +350,22 @@ void record_uploads(const NlmData& d, const PlaneStore& store, const PlaneStore&
     VkCommandBuffer commands = slot.commands(Slot::Upload);
     const std::size_t row_bytes = static_cast<std::size_t>(d.width) * sizeof(float);
     for (const PlaneUpload& u : uploads) {
-        if (d.host16) {
+        if (d.packed_uv) {
+            if (u.offset != 0) continue;  // one dispatch consumes both planes
+            const auto a = d.gpu->plane(u.frame, d.first_plane);
+            const auto b = d.gpu->plane(u.frame, d.first_plane + 1);
+            slot.retain(u.frame, vsapi);
+            const auto pitch = [&](const GpuFrames::Plane& p) {
+                if (p.ready) slot.wait_for(Slot::Upload, p.ready, p.ready_value);
+                if (p.pitch % 4 || p.pitch / 4 < (d.width + 1u) / 2 || p.pitch / 4 > UINT32_MAX / d.height)
+                    throw std::invalid_argument("nss_vk.NLM: unsupported packed UV stride");
+                return static_cast<std::uint32_t>(p.pitch / 4);
+            };
+            const PackPush push{a.address, b.address, store.address() + store.region_bytes() * u.region,
+                                static_cast<std::uint32_t>(d.width), static_cast<std::uint32_t>(d.height),
+                                pitch(a), pitch(b)};
+            d.pack_uv.dispatch(commands, &push, (d.width + 63) / 64, (d.height + 3) / 4);
+        } else if (d.host16) {
             record_host16(*d.host16, packed, store, u.source, u.frame, u.plane, u.region, u.offset,
                           d.width, d.height, slot, vsapi);
         } else if (u.gpu) {
@@ -552,17 +577,23 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
     push.s = d.s;
     push.h2_inv_norm = h2_inv_norm(d);
     push.wref = d.wref;
-    push.frame_floats = frame_floats(d);
+    push.frame_floats = static_cast<std::uint32_t>(store.region_bytes() / sizeof(float));
     push.ref_offset = ref_offset(d);
     for (int t = 0; t < 2 * d.d + 1; ++t) {
+        if (d.packed_uv && d.vi.format.sampleType == stInteger) {
+            const auto range = nss::frontend::range16(srcf[t], d.first_plane, d.vi.format, vsapi);
+            if (range.scale == 65535.f) push.full_range |= 1u << t;
+        }
         push.slots[t / 4] |= static_cast<std::uint32_t>(window.slot(t).region) << (8 * (t % 4));
     }
-    WeightLease weights(d.weights, n, slot);
-    push.weight_save = weights.save();
-    push.weight_load = weights.load();
+    WeightLease weights[] = {{d.weights[0], n, slot, 1}, {d.weights[1], n, slot, 2}, {d.weights[2], n, slot, 3}};
+    for (int i = 0; i < 3; ++i) {
+        push.maps[i].save = weights[i].save();
+        push.maps[i].load = weights[i].load();
+    }
     slot.begin_label(Slot::Compute, "nlm.tile");
     d.tile.dispatch(slot.commands(Slot::Compute), &push, static_cast<std::uint32_t>((d.width + kTileWidth - 1) / kTileWidth),
-                    static_cast<std::uint32_t>((d.height + kTileHeight - 1) / kTileHeight));
+                    static_cast<std::uint32_t>((d.height + d.tile_height - 1) / d.tile_height));
     slot.end_label(Slot::Compute);
     // The fused tile has no separate match or aggregate stage.
     timer.filter_end();
@@ -572,7 +603,7 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
     timer.upload_end();
     slot.submit();
     publish_result(d, slot, dst);
-    weights.submitted(n, slot);
+    for (auto& lease_maps : weights) lease_maps.submitted(n, slot);
     if (staged) {
         const auto uploaded = slot.done(d.host16 ? Slot::Compute : Slot::Upload);
         window.mark_queued(uploaded.first, uploaded.second);
@@ -715,34 +746,85 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // are the first thing a limit takes, and without a limit they may use a
     // quarter of the device (nss_cuda).
     const std::size_t span = static_cast<std::size_t>(2 * d->a + 1);
-    std::size_t weight_sets = d->d == 1 ? streams + 1 : 0;
+    const std::size_t offsets = span * span;
+    std::array<std::size_t, 3> maps_per_set{};
+    std::uint32_t partial_gap = 0;
     std::size_t extra_outputs = kExtraOutputs;
-    if (weight_sets * span * span * d->plane_bytes > d->device->caps().device_local_bytes / 4) weight_sets = 0;
+    if (d->d == 1 && (streams + 1) * offsets * d->plane_bytes <= d->device->caps().device_local_bytes / 4)
+        maps_per_set[0] = offsets;
+    auto set_count = [&](std::size_t bank) { return d->d == 1 ? streams + 1 : bank + 2; };
+    const bool rgb = d->channels == nss::ChannelMode::RGB;
+    const bool common_tile = d->device->caps().vendor_id == 0x10de && !d->rclip &&
+                             d->weight == nss::NlmWeight::Welsch && d->a == 2 && d->s == 4 && (uv || rgb || d->nc == 1);
+    const bool reuse = common_tile && d->d >= 2 && d->d <= 4;
+    const bool spatial = common_tile && d->d == 0;
+    const bool half_input = d->gpu && d->vi.format.sampleType == stFloat && d->vi.format.bitsPerSample == 16;
+    // RGB shares the compact tile's vertical sums, but keeps all three
+    // working planes in float. The two-channel upload is UV only.
+    const bool compact = (uv && (reuse || (spatial && half_input))) ||
+                         (rgb && common_tile && d->d >= 1 && d->d <= 4);
+    // Match the two spatial shader heights. The planar variant needs
+    // 3832 shared floats at 26 rows instead of 4516 at 32 rows.
+    if (compact) d->tile_height = 28;
+    else if (spatial) d->tile_height = 26;
+    // U16 uses bit 31 of the frame offset for the per-frame range tag.
+    const bool tag_fits = d->plane_bytes / sizeof(float) * (window + slots + 1) < (1ull << 31);
+    d->packed_uv = compact && uv && d->gpu && d->vi.format.bitsPerSample == 16 &&
+                   (d->vi.format.sampleType == stFloat || tag_fits);
+    const std::size_t cache_bytes = d->packed_uv ? d->plane_bytes : frame_bytes;
     auto tile_bytes = [&] {
-        return frame_bytes * cached * (d->host16 ? 3 : staged ? 2 : 1) +
+        std::size_t maps = 0;
+        for (std::size_t bank = 0; bank < maps_per_set.size(); ++bank)
+            maps += maps_per_set[bank] * set_count(bank);
+        return cache_bytes * cached * (d->host16 ? 3 : staged ? 2 : 1) +
                d->plane_bytes * slots * (d->host16 ? 4 : d->gpu ? 1 : 2) * static_cast<std::size_t>(d->nc) +
                (slots + extra_outputs) * output_bytes +
-               d->plane_bytes * weight_sets * span * span;
+               d->plane_bytes * maps;
     };
     const long long tile_shared =
         static_cast<long long>(std::min<std::size_t>(kTileSharedBytes, d->device->caps().shared_memory));
-    const long long shared_maps = tile_floats(d->a, d->s);
+    const long long shared_maps = tile_floats(d->a, d->s, d->tile_height);
     const long long shared_all = shared_maps + window_floats(d->a, d->s, d->nc);
     d->tiles = 2 * d->d + 1 <= kTileFrames &&
                shared_maps * static_cast<long long>(sizeof(float)) <= tile_shared &&
-               d->device->caps().max_workgroup_invocations >= static_cast<std::uint32_t>(kTileThreads) &&
+               d->device->caps().max_workgroup_invocations >= static_cast<std::uint32_t>(kTileWidth * d->tile_height / 2) &&
                // Float offsets into the cache are 32-bit (the plane path's into
                // its three frames are too: fine up to planes of 2^30 / 3 floats).
-               frame_bytes / sizeof(float) * (window + slots + 1) < (1ull << 32);
+               cache_bytes / sizeof(float) * (window + slots + 1) < (1ull << 32);
     if (d->tiles) {
         cached = window + slots;
+        // Keep one save destination beyond the live frames for each gap.
+        // Under a user limit RGB can reuse a prefix of the last bank's
+        // offsets. Uncached offsets are computed in the original order.
+        if (reuse) {
+            const auto base = tile_bytes();
+            const auto room = std::min<std::size_t>(limit > base ? limit - base : 0,
+                                                     d->device->caps().device_local_bytes / 4);
+            auto remaining = room / d->plane_bytes;
+            for (int bank = 0; bank < std::min(3, d->d); ++bank) {
+                const auto count = set_count(bank);
+                const auto maps = std::min(offsets, remaining / count);
+                if (!maps) break;
+                if (maps < offsets) {
+                    if (!rgb || limit == SIZE_MAX) break;
+                    partial_gap = static_cast<std::uint32_t>(bank + 1);
+                }
+                maps_per_set[bank] = maps;
+                if (partial_gap) break;
+                remaining -= maps * count;
+            }
+        }
         if (tile_bytes() > limit) extra_outputs = 0;
-        if (tile_bytes() > limit) weight_sets = 0;
+        if (tile_bytes() > limit) {
+            maps_per_set.fill(0);
+            partial_gap = 0;
+        }
         while (tile_bytes() > limit && slots > streams) cached = window + --slots;
         while (tile_bytes() > limit && cached > window) --cached;
         d->tiles = tile_bytes() <= limit;
     }
     if (!d->tiles) {
+        d->packed_uv = false;
         // Resident frames need neither upload staging nor a readback mirror.
         // The working output is F32 even when the VS frame is packed.
         const int regions = d->d > 0 ? 3 : 1;
@@ -766,16 +848,27 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         // The windows in shared memory where they fit, from patch radius 4:
         // below it this tile is slower on Vulkan than reading the windows from
         // memory (RTX 5080, 1080p, d 0 to 2, a 1 to 4: 1.17-1.67x at s 0 to 3;
-        // from s 4, 0.83-0.99x, the defaults among them). nss_cuda keeps them
-        // in shared memory at every s (1.10-1.36x there).
-        const bool windows = shared_all * static_cast<long long>(sizeof(float)) <= tile_shared && d->s >= kTileWindowMinS;
+        // from s 4, 0.83-0.99x, the defaults among them). The generic CUDA tile
+        // keeps them in shared memory at every s when they fit.
+        const bool windows = !compact && !spatial && d->s >= kTileWindowMinS &&
+                             shared_all * static_cast<long long>(sizeof(float)) <= tile_shared;
         const int fixed = d->s <= kTileFixedS ? d->s : -1;
-        const std::string id = "nlm_tile_s" + (fixed < 0 ? std::string("x") : std::to_string(fixed)) + "_i" +
+        const bool uint_uv = d->packed_uv && d->vi.format.sampleType == stInteger;
+        const std::string id = spatial ? (compact ? "nlm_spatial_a2_s4_half" : "nlm_spatial_a2_s4") :
+                               partial_gap ? "nlm_rgb28_partial" :
+                               uint_uv ? "nlm_uv28_u16" :
+                               compact ? (d->packed_uv ? "nlm_uv28_h1" : "nlm_uv28_h0") :
+                               "nlm_tile_s" + (fixed < 0 ? std::string("x") : std::to_string(fixed)) + "_i" +
                                (windows ? "1" : "0");
         std::vector<std::uint32_t> spec = constants(*d);
         spec.push_back(static_cast<std::uint32_t>(windows ? shared_all : shared_maps));
+        if (partial_gap) {
+            spec.push_back(partial_gap);
+            spec.push_back(static_cast<std::uint32_t>(maps_per_set[partial_gap - 1]));
+        }
         d->tile = Pipeline(d->device, {id, sizeof(TilePush), 0, spec});
-        d->window.store = PlaneStore(d->device, frame_bytes, static_cast<int>(cached), d->budget,
+        if (d->packed_uv) d->pack_uv = Pipeline(d->device, {"nlm_pack_uv", sizeof(PackPush), 0, {}});
+        d->window.store = PlaneStore(d->device, cache_bytes, static_cast<int>(cached), d->budget,
                                      (d->gpu || d->host16) ? UploadPlane::Mode::device : UploadPlane::Mode::automatic);
         if (d->host16) d->packed_window = PlaneStore(d->device, frame_bytes, static_cast<int>(cached), d->budget,
                                                        UploadPlane::Mode::staging);
@@ -794,13 +887,19 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         d->tile_pool = std::make_unique<SlotPool<TileSlot>>(std::move(leases));
         d->outputs = output_permits(slots + extra_outputs);
         // The maps only save work: a device without room for them runs without.
-        try {
-            for (std::size_t w = 0; w < weight_sets; ++w) {
-                d->weights.sets.push_back(std::make_unique<WeightSet>());
-                d->weights.sets.back()->maps = Buffer(d->device, d->plane_bytes * span * span, Memory::Device, d->budget);
+        for (std::size_t bank = 0; bank < maps_per_set.size() && maps_per_set[bank]; ++bank) {
+            auto& sets = d->weights[bank].sets;
+            const auto count = set_count(bank);
+            try {
+                for (std::size_t w = 0; w < count; ++w) {
+                    auto set = std::make_unique<WeightSet>();
+                    set->maps = Buffer(d->device, d->plane_bytes * maps_per_set[bank], Memory::Device, d->budget);
+                    sets.push_back(std::move(set));
+                }
+            } catch (const std::exception&) {
+                sets.clear();
+                break;
             }
-        } catch (const std::exception&) {
-            d->weights.sets.clear();
         }
     } else {
         const std::vector<std::uint32_t> spec = constants(*d);

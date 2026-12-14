@@ -19,6 +19,7 @@
 #include "cuda/runtime/packed_io.hpp"
 #include "cuda/runtime/frame_memory.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
+#include "cuda/runtime/shared_planes.hpp"
 #include "cuda/runtime/memory.hpp"
 #include "cuda/runtime/nvtx.hpp"
 #include "cuda/runtime/stream_pool.hpp"
@@ -195,6 +196,7 @@ struct PnlmData : nss::PnlmParams {
     std::unique_ptr<SlotPool<Slot>> pool;
     std::unique_ptr<FrameMemory> frame_memory;  // direct DMA (vapoursynth-classic)
     std::shared_ptr<GpuFrames> gpu;
+    SharedPlanes shared;
 };
 
 const VSFrame* take_gpu_frame(PnlmData& d, GpuFrameCache& cache, VSNode* node, int fn, nss::FrameScope& frames,
@@ -208,6 +210,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     const int first = nss::frontend::pnlm_first_frame(n, d->d);
     const int last = nss::frontend::pnlm_last_frame(n, d->d, d->vi.numFrames);
     if (activation == arInitial) {
+        d->shared.request(n, d->node, ctx, vsapi);
         for (int i = first; i <= last; ++i) vsapi->requestFrameFilter(i, d->node, ctx);
         return nullptr;
     }
@@ -216,6 +219,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
     DeviceGuard guard(d->device.index);
     nss::ResourceScope resource_scope(d->budget);
     nss::FrameScope frames(vsapi);
+    const VSFrame* original = d->shared.take(n, d->node, ctx, frames);
     GpuFrameCache cache(vsapi);
     const auto get = [&](int fn) {
         return d->gpu ? take_gpu_frame(*d, cache, d->node, fn, frames, ctx, vsapi) : frames.getFrameFilter(fn, d->node, ctx);
@@ -251,7 +255,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             }
         }
     }
-    VSFrame* dst = d->gpu ? d->gpu->new_frame(frames, &d->vi.format, d->vi.width, d->vi.height, src)
+    VSFrame* dst = d->gpu ? d->shared.output(*d->gpu, frames, d->vi, original, src)
                           : frames.newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
     if (!d->gpu) {
         for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
@@ -272,14 +276,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
         auto slot = d->pool->acquire(n);
         Slot& s = *slot;
         StreamDrain drain{s.stream};
-        if (s.gpu) {
-            s.gpu->begin();
-            for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
-                if (d->sigma[plane] != 0.f) continue;
-                s.gpu->copy_plane(src, dst, plane);
-                s.gpu->publish(dst, &plane, 1);
-            }
-        }
+        if (s.gpu) s.gpu->begin();
         for (int t = 0; t < count; ++t) {
             CachedFrame* f = window.frames()[static_cast<std::size_t>(t)];
             if (!window.uploads(f)) continue;
@@ -388,9 +385,15 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     d.device = gpu_api ? acquire_core_device(d.backend, "PNLM", core, vsapi, gpu_api)
                        : acquire_device(d.backend.device_id, "PNLM", core, vsapi);
     d.budget = nss::current_budget();
-    if (gpu_api) d.gpu = std::make_shared<GpuFrames>(core, gpu_api, vsapi);
+    if (gpu_api) {
+        d.gpu = std::make_shared<GpuFrames>(core, gpu_api, vsapi);
+        for (int p = 0; p < d.vi.format.numPlanes; ++p)
+            if (d.sigma[p] == 0.f) d.shared.add(p);
+    }
     d.packed_host = !d.gpu && d.vi.format.bitsPerSample == 16;
     d.frame_memory = std::make_unique<FrameMemory>(core, vsapi);
+    const bool can_fuse = pnlm_can_fuse(d.a, d.group);
+    const bool prefer_split = can_fuse && d.gpu && d.block == 8 && d.group == 16 && d.a >= 2 && d.d >= 1;
     std::size_t est = 0, keys = 0;
     for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {
         if (d.sigma[plane] == 0.f) continue;
@@ -399,7 +402,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         d.offset[d.count + 1] = d.offset[d.count] + static_cast<std::size_t>(w) * h;
         ++d.count;
         est = std::max(est, pnlm_est_bytes(w, h, d.block));
-        if (!pnlm_fused(d.a, d.group)) keys = std::max(keys, pnlm_keys_bytes(w, h, d.block, d.group));
+        if (!can_fuse || prefer_split) keys = std::max(keys, pnlm_keys_bytes(w, h, d.block, d.group));
     }
     d.frame_floats = d.offset[d.count];
     // The window of a request: at most 2d + 1 frames (fewer near the ends).
@@ -414,7 +417,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     // A stream: the output, the estimates and the keys. A stage: the pinned
     // output and the output frame it holds. A cached frame: device and pinned.
-    const std::size_t stream_bytes = frame_bytes + (d.packed_host ? frame_bytes / 2 : 0) + std::max<std::size_t>(est, 1) + keys;
+    const std::size_t stream_bytes = frame_bytes + (d.packed_host ? frame_bytes / 2 : 0) +
+                                     std::max<std::size_t>(est, 1) + (can_fuse ? 0 : keys);
     const std::size_t stage_bytes = (d.gpu ? 0 : frame_bytes) + output_bytes;
     const std::size_t cached_bytes = (d.gpu ? 1 : 2) * frame_bytes;
     const std::size_t limit = d.budget ? d.budget->snapshot().limit : SIZE_MAX;
@@ -450,8 +454,19 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
             s->out = DeviceBuffer(frame_bytes, d.budget);
             if (d.packed_host) s->packed = DeviceBuffer(frame_bytes / 2, d.budget);
             s->est = DeviceBuffer(std::max<std::size_t>(est, 1), d.budget);
-            if (keys) s->keys = DeviceBuffer(keys, d.budget);
+            if (!can_fuse && keys) s->keys = DeviceBuffer(keys, d.budget);
             slots.push_back(std::move(s));
+        }
+        // Allocate optional lists last. Preserve the fused plan's streams,
+        // window and stages, including under an explicit memory limit.
+        const auto spare = limit - plan_bytes(streams, stages, cached);
+        if (prefer_split && keys && keys <= spare / streams) {
+            try {
+                for (auto& slot : slots) slot->keys = DeviceBuffer(keys, d.budget);
+            } catch (const CudaError& error) {
+                if (error.code() != cudaErrorMemoryAllocation) throw;
+                for (auto& slot : slots) slot->keys.reset();
+            }
         }
         d.pool = std::make_unique<SlotPool<Slot>>(std::move(slots));
         std::vector<std::unique_ptr<Stage>> staged;
