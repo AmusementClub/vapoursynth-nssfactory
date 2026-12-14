@@ -38,7 +38,6 @@ int core_release(VSCore* core, const VSAPI* vsapi) {
 // getExportableFrameFilter, which the CUDA imports need, came with R81; R80's
 // VSVULKANAPI table is the prefix without it, so R80 downloads its GPU clips.
 constexpr int kMinCore = 81;
-constexpr std::size_t kDefaultMemoryImports = 8;
 // copy_rows holds the source's mapping while it maps the target: a cache of
 // one would evict (and unmap) the source before the copy is queued.
 constexpr std::size_t kMinMemoryImports = 2;
@@ -46,9 +45,9 @@ constexpr std::size_t kMaxMemoryImports = 16;
 constexpr std::size_t kMaxSemaphoreImports = 16;
 
 std::size_t memory_import_limit() {
-    // Conversion nodes map a different set of source and destination frames
-    // at once. Evicting one import synchronizes the entire stream.
-    const auto fallback = nss::frontend::building_format16_graph() ? kMaxMemoryImports : kDefaultMemoryImports;
+    // Changing formats can leave more than eight allocations in circulation.
+    // Evicting a live mapping synchronizes the entire stream.
+    constexpr auto fallback = kMaxMemoryImports;
     const char* value = std::getenv("NSS_CUDA_GPU_IMPORT_CACHE");
     if (!value || !*value) return fallback;
     char* end = nullptr;
@@ -521,6 +520,28 @@ static void transfer16(const VSAPI* api, const VSFrame* frame, int plane, std::p
                      width, rows, pack, range.offset, range.scale, stream);
 }
 #endif
+
+void GpuStream::read_half_uv(const VSFrame* frame, void* device, int width, int height) {
+#if NSS_CUDA_GPU_FRAMES
+    const auto* api = impl_->frames->vsapi();
+    const auto* fmt = api->getVideoFrameFormat(frame);
+    if (fmt->colorFamily != cfYUV || fmt->sampleType != stFloat || fmt->bytesPerSample != 2)
+        throw std::invalid_argument("nss_cuda: expected half YUV input");
+    for (int p : {1, 2}) {
+        const auto pitch = api->getStride(frame, p);
+        if (api->getFrameWidth(frame, p) != width || api->getFrameHeight(frame, p) != height ||
+            pitch % 2 || pitch / 2 < width)
+            throw std::invalid_argument("nss_cuda: invalid half chroma plane");
+        impl_->wait_input(frame, p);
+    }
+    // The import cache holds at least two mappings until the launch is queued.
+    const void* u = impl_->map_plane(frame, 1);
+    const void* v = impl_->map_plane(frame, 2);
+    launch_half_uv(u, api->getStride(frame, 1), v, api->getStride(frame, 2), device, width, height, impl_->stream);
+#else
+    (void)frame, (void)device, (void)width, (void)height;
+#endif
+}
 
 void GpuStream::read(const VSFrame* frame, int plane, void* device, std::size_t device_pitch, std::size_t row_bytes,
                      int rows) {

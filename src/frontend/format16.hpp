@@ -12,10 +12,6 @@ struct Range16 {
 };
 Range16 range16(const VSFrame* frame, int plane, const VSVideoFormat& packed, const VSAPI* api);
 
-// Creation-time hint for backends that cache external frame allocations.
-// Covers both direct and adapter paths on the creating thread only.
-bool building_format16_graph() noexcept;
-
 using Converter16 = VSNode* (*)(VSNode*, VSNode*, unsigned, const VSVideoInfo&, VSCore*, const VSAPI*);
 VSNode* convert_host16(VSNode* src, VSNode* bypass, unsigned passthrough, const VSVideoInfo& target,
                        VSCore* core, const VSAPI* api);

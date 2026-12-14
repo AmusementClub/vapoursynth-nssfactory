@@ -31,13 +31,6 @@ Range16 range16(const VSFrame* frame, int plane, const VSVideoFormat& packed, co
 
 namespace {
 
-thread_local bool in_format16 = false;
-
-struct Format16Scope {
-    const bool previous = std::exchange(in_format16, true);
-    ~Format16Scope() { in_format16 = previous; }
-};
-
 // Portable IEEE binary16 conversion, including signed zero and subnormals.
 // The frontend also builds for hosts without a hardware half type.
 float unpack_half(std::uint16_t h) {
@@ -150,8 +143,6 @@ unsigned bypass_mask(Planes16 policy, const VSVideoInfo& vi, const VSMap* in, co
 
 }  // namespace
 
-bool building_format16_graph() noexcept { return in_format16; }
-
 VSNode* convert_host16(VSNode* src, VSNode* bypass, unsigned passthrough, const VSVideoInfo& target,
                        VSCore* core, const VSAPI* api) {
     auto d = std::make_unique<Conversion>();
@@ -183,7 +174,6 @@ void run_format16(VSPublicFunction create, Planes16 policy, Converter16 convert,
                   const NodeRef& src,
                   const NodeRef& guide, const char* guide_key, const VSMap* in, VSMap* out,
                   void* data, VSCore* core, const VSAPI* api) {
-    Format16Scope scope;
     const auto original = *api->getVideoInfo(src);
     // Drivers that accept packed host frames share the resident I/O
     // boundary. Legacy temporal outputs still need F32 numerator/weight slices.

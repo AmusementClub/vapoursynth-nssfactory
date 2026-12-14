@@ -214,6 +214,7 @@ struct NlmData : nss::NlmParams {
     std::shared_ptr<GpuFrames> gpu;
     std::unique_ptr<SlotPool<Slot>> pool;  // plane path
     bool tiles = false;
+    NlmTileMode tile_mode = NlmTileMode::Generic;
     bool packed_host = false;
     std::unique_ptr<SlotPool<TileSlot>> tile_pool;
     std::unique_ptr<SlotPool<TileStage>> tile_stages;
@@ -603,9 +604,13 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
                     upload_staged(staging + d.plane_bytes * region, row_bytes, h, device, row_bytes, s.stream);
                 }
             };
-            for (int c = 0; c < nc; ++c) {
-                upload(d.first_plane + c, c, f->planes.src[c].get());
-                if (d.rclip) upload(d.first_plane + c, nc + c, f->planes.ref[c].get());
+            if (d.tile_mode == NlmTileMode::Half2) {
+                s.gpu->read_half_uv(srcf[upload_time[i]], f->planes.src[0].get(), w, h);
+            } else {
+                for (int c = 0; c < nc; ++c) {
+                    upload(d.first_plane + c, c, f->planes.src[c].get());
+                    if (d.rclip) upload(d.first_plane + c, nc + c, f->planes.ref[c].get());
+                }
             }
             NSS_CUDA_CHECK(cudaEventRecord(f->ready.event, s.stream));
         }
@@ -614,6 +619,7 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
             if (!window.uploads(f)) NSS_CUDA_CHECK(cudaStreamWaitEvent(s.stream, f->ready.event, 0));
         }
         NlmTileArgs args{};
+        args.mode = d.tile_mode;
         for (int t = 0; t < 2 * d.d + 1; ++t) {
             const FramePlanes& planes = window.slot(t).planes;
             args.src[t] = planes_of(planes.src, nc);
@@ -828,8 +834,16 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         weight_sets = d->d == 1 ? streams + 1 : 0;
         if (weight_sets * span * span * d->plane_bytes > d->device.total_memory / kWeightShare) weight_sets = 0;
     };
+    // Only the source window changes layout. U16 keeps the normal per-frame
+    // range conversion. All outputs are still normalized in float.
+    if (uv && !d->rclip && d->a == 2 && d->s == 4 && d->d == 2 && d->weight == nss::NlmWeight::Welsch) {
+        const bool half = d->gpu && d->vi.format.sampleType == stFloat && d->vi.format.bitsPerSample == 16;
+        d->tile_mode = half ? NlmTileMode::Half2 : NlmTileMode::UV;
+    }
+    const int source_planes = d->tile_mode == NlmTileMode::Half2 ? 1 : d->nc;
+    const int cached_planes = source_planes + (d->rclip ? d->nc : 0);
     auto tile_bytes = [&] {
-        return d->plane_bytes * (cached * (d->gpu ? 1 : 2) * regions_per_frame(*d) + streams * d->nc +
+        return d->plane_bytes * (cached * (d->gpu ? 1 : 2) * cached_planes + streams * d->nc +
                                  (d->gpu ? 0 : stages * d->nc) + weight_sets * span * span) +
                stages * output_bytes + (d->packed_host ? streams * d->plane_bytes / 2 : 0);
     };
@@ -862,10 +876,10 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     DeviceGuard guard(d->device.index);
     if (d->tiles) {
-        const std::size_t frame_bytes = d->plane_bytes * regions_per_frame(*d);
+        const std::size_t frame_bytes = d->plane_bytes * cached_planes;
         for (std::size_t i = 0; i < cached; ++i) {
             auto frame = std::make_unique<WindowFrame>();
-            for (int c = 0; c < d->nc; ++c) {
+            for (int c = 0; c < source_planes; ++c) {
                 frame->planes.src[c] = DeviceBuffer(d->plane_bytes, d->budget);
                 if (d->rclip) frame->planes.ref[c] = DeviceBuffer(d->plane_bytes, d->budget);
             }

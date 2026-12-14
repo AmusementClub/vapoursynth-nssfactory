@@ -127,6 +127,34 @@ int correctness(int block, int slices, bool batched) {
     return failures;
 }
 
+// The fused B8 finish takes no scratch and must support in-place fallback
+// on uncovered pixels. Use nonzero padding, signed values and partial tiles.
+int check_fixed8(int width, int height) {
+    using Cell = unsigned long long;
+    const int pitch = width + 3, size = pitch * height;
+    std::vector<Cell> num(size), den(size, 42);
+    std::vector<float> out(size, -2.f), expected = out;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const int i = y * pitch + x;
+            num[i] = static_cast<Cell>(i % 17 - 8) << 32;
+            den[i] = (x + y) % 13 == 0 && x > 0 ? 1ull << 32 : 0;
+            Cell w = 0;
+            for (int k = 0; k < 8 && k <= y; ++k)
+                for (int j = 0; j < 8 && j <= x; ++j) w += den[i - k * pitch - j];
+            if (w) expected[i] = static_cast<float>(i % 17 - 8) / static_cast<float>(w >> 32);
+        }
+    }
+    nss_cuda::DeviceBuffer a(size * sizeof(Cell)), b(size * sizeof(Cell)), dst(size * sizeof(float));
+    NSS_CUDA_CHECK(cudaMemcpy(a.get(), num.data(), a.bytes(), cudaMemcpyHostToDevice));
+    NSS_CUDA_CHECK(cudaMemcpy(b.get(), den.data(), b.bytes(), cudaMemcpyHostToDevice));
+    NSS_CUDA_CHECK(cudaMemcpy(dst.get(), out.data(), dst.bytes(), cudaMemcpyHostToDevice));
+    nss_cuda::fixed_finish({a.as<Cell>(), b.as<Cell>(), pitch}, 8, dst.as<float>(), width, height,
+                           nullptr, dst.as<float>(), nullptr);
+    NSS_CUDA_CHECK(cudaMemcpy(out.data(), dst.get(), dst.bytes(), cudaMemcpyDeviceToHost));
+    return out != expected;
+}
+
 void bench() {
     for (const int slices : {1, 3}) {
         for (const int step : {8, 4}) {
@@ -187,7 +215,7 @@ int main(int argc, char** argv) {
         bench();
         return 0;
     }
-    int failures = 0;
+    int failures = check_fixed8(8, 8) + check_fixed8(67, 35);
     for (const int block : {1, 4, 8, 12, 16, 32}) {
         for (const int slices : {1, 3}) {
             failures += correctness(block, slices, false);

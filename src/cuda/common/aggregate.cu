@@ -308,6 +308,44 @@ __global__ void fixed_rows_kernel(const unsigned long long* corner, int block, i
     rows[static_cast<long long>(y) * pitch + x] = sum;
 }
 
+__device__ __forceinline__ float fixed_result(unsigned long long value, unsigned long long weight,
+                                               const float* src, long long i) {
+    constexpr float kUnit = 1.f / 4294967296.f;  // 1 / kFixedScale
+    const float num = static_cast<float>(static_cast<long long>(value)) * kUnit;
+    const float den = static_cast<float>(static_cast<long long>(weight)) * kUnit;
+    return den > 1e-12f ? num / den : src[i];
+}
+
+// For B8, keep the horizontal sums of a 32x16 tile and its seven preceding
+// rows on chip. Every thread reaches the barrier, including on partial tiles.
+__global__ void fixed_finish8_kernel(FixedTarget target, const float* src, int width, int height, float* out) {
+    __shared__ unsigned long long rows[23][32];
+    const int lane = threadIdx.x;
+    const int x = blockIdx.x * 32 + lane, y0 = blockIdx.y * 16;
+    for (int j = threadIdx.y; j < 23; j += 8) {
+        const int y = y0 + j - 7;
+        unsigned long long sum = 0;
+        if (x < width && y >= 0 && y < height) {
+            const auto* at = target.den + static_cast<long long>(y) * target.pitch + x;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (x >= k) sum += at[-k];
+            }
+        }
+        rows[j][lane] = sum;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = threadIdx.y; j < 16; j += 8) {
+        if (x >= width || y0 + j >= height) continue;
+        const long long i = static_cast<long long>(y0 + j) * target.pitch + x;
+        unsigned long long weight = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) weight += rows[j + k][lane];
+        out[i] = fixed_result(target.num[i], weight, src, i);
+    }
+}
+
 __global__ void fixed_finish_kernel(const unsigned long long* fixed_num, const unsigned long long* rows, int block,
                                     const float* src, int width, int height, int pitch, float* out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -316,10 +354,7 @@ __global__ void fixed_finish_kernel(const unsigned long long* fixed_num, const u
     const long long i = static_cast<long long>(y) * pitch + x;
     unsigned long long weight = 0;
     for (int k = 0; k < block && k <= y; ++k) weight += rows[i - static_cast<long long>(k) * pitch];
-    constexpr float kUnit = 1.f / 4294967296.f;  // 1 / kFixedScale
-    const float num = static_cast<float>(static_cast<long long>(fixed_num[i])) * kUnit;
-    const float den = static_cast<float>(static_cast<long long>(weight)) * kUnit;
-    out[i] = den > 1e-12f ? num / den : src[i];
+    out[i] = fixed_result(fixed_num[i], weight, src, i);
 }
 
 __global__ void finish_kernel(const float* num, const float* den, const float* src, int width, int height, int pitch,
@@ -489,6 +524,12 @@ void fixed_finish(const FixedTarget& target, int block, const float* src, int wi
                   unsigned long long* rows, float* out, cudaStream_t stream) {
     const dim3 threads(32, 8);
     const dim3 blocks((width + 31) / 32, (height + 7) / 8);
+    if (block == 8) {
+        const dim3 tiles(blocks.x, (height + 15) / 16);
+        fixed_finish8_kernel<<<tiles, threads, 0, stream>>>(target, src, width, height, out);
+        NSS_CUDA_CHECK_LAUNCH();
+        return;
+    }
     fixed_rows_kernel<<<blocks, threads, 0, stream>>>(target.den, block, width, height, target.pitch, rows);
     NSS_CUDA_CHECK_LAUNCH();
     fixed_finish_kernel<<<blocks, threads, 0, stream>>>(target.num, rows, block, src, width, height, target.pitch, out);

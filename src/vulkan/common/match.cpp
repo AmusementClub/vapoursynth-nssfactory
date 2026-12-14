@@ -173,13 +173,18 @@ const Pipeline& Matcher::pipeline(const MatchGeometry& g, bool predictive, int p
     return it->second;
 }
 
+bool Matcher::use_pair2(const MatchGeometry& g, int radius, int ps_num) const {
+    // Prepare and dispatch must agree on both shader and workgroup size.
+    return (radius == 1 || (bm3d_pair2_ && radius == 2 && g.group == 8)) && pair2_fast(g, ps_num);
+}
+
 void Matcher::prepare(const MatchGeometry& g, bool predictive, int ps_num, bool seeded, int radius) {
     if (!predictive && window(g)) {
         window_pipeline(g, false);
         return;
     }
     if (predictive && seeded && window_seeds(g, ps_num)) window_pipeline(g, true);
-    pipeline(g, predictive, ps_num, seeded, predictive && radius == 1 && pair2_fast(g, ps_num));
+    pipeline(g, predictive, ps_num, seeded, predictive && use_pair2(g, radius, ps_num));
 }
 
 bool Matcher::window(const MatchGeometry& g) const {
@@ -317,7 +322,7 @@ void Matcher::predictive(VkCommandBuffer commands, const MatchGeometry& g, const
     p.valid_end = window.valid_end;
     p.ps_num = window.ps_num;
     p.ps_range = window.ps_range;
-    dispatch(commands, g, true, window.ps_num, &p, ref_count, seeded, window.radius == 1 && pair2_fast(g, window.ps_num));
+    dispatch(commands, g, true, window.ps_num, &p, ref_count, seeded, use_pair2(g, window.radius, window.ps_num));
 }
 
 }  // namespace nss_vk

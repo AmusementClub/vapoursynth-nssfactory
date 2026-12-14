@@ -81,6 +81,7 @@ public:
     GpuStream& operator=(const GpuStream&) = delete;
 
     void begin();
+    void read_half_uv(const VSFrame* frame, void* device, int width, int height);
     void read(const VSFrame* frame, int plane, void* device, std::size_t device_pitch, std::size_t row_bytes,
               int rows);
     void write(const void* device, std::size_t device_pitch, VSFrame* frame, int plane, std::size_t row_bytes,

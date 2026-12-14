@@ -430,6 +430,8 @@ int main(int argc, char** argv) {
     }
     std::shared_ptr<Device> device = Device::open(index, argc > 1);
     Matcher matcher(device);
+    Matcher bm3d(device);
+    bm3d.enable_bm3d_pair2();
     ColumnMatcher column(device);
     SquareMatcher square(device);
     Stats stats;
@@ -508,6 +510,8 @@ int main(int argc, char** argv) {
         }
         // Temporal searches seeded by the window kernel (default BM3D shape,
         // clip start and end, other blocks, ps_num 1 and the B8/L8 PS2 pair).
+        for (int center : {0, 2, 4})
+            temporal_case(device, bm3d, 97, 83, 8, 8, 8, 9, 2, center, 5, flat, stats);
         temporal_case(device, matcher, 97, 83, 8, 8, 8, 9, 1, 1, 3, flat, stats);
         temporal_case(device, matcher, 97, 83, 8, 16, 6, 9, 2, 0, 9, flat, stats);
         temporal_case(device, matcher, 71, 66, 6, 32, 6, 9, 1, 8, 9, flat, stats);

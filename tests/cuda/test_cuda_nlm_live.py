@@ -86,6 +86,8 @@ def main():
         ("gray rclip", gray, dict(rclip=guide)),
         ("yuv420 Y", yuv420, {}),
         ("yuv420 UV", yuv420, dict(channels="UV")),
+        ("yuv420 UV d2", yuv420, dict(channels="UV", d=2, a=2, s=4, h=8.0)),
+        ("yuv444 UV d2", yuv444, dict(channels="UV", d=2, a=2, s=4, h=8.0, wref=0.5)),
         ("yuv444 YUV", yuv444, dict(channels="YUV")),
         ("rgb default", rgb, {}),
         ("rgb d0 a3", rgb, dict(d=0, a=3)),
@@ -131,7 +133,9 @@ def main():
     # requests in order give.
     long_gray = make_clip(core, vs.GRAYS, 53, 47, 21, length=24)
     long_rgb = make_clip(core, vs.RGBS, 41, 37, 22, length=24)
-    orders = [("d1", long_gray, {}), ("d2 rclip", long_gray, dict(d=2, rclip=make_clip(core, vs.GRAYS, 53, 47, 23, length=24))),
+    long_uv = make_clip(core, vs.YUV420PS, 202, 198, 24, length=12)
+    orders = [("d1", long_gray, {}), ("UV d2", long_uv, dict(channels="UV", d=2, a=2, s=4, h=8.0)),
+              ("d2 rclip", long_gray, dict(d=2, rclip=make_clip(core, vs.GRAYS, 53, 47, 23, length=24))),
               ("rgb d1", long_rgb, {}), ("d3 s30", long_gray, dict(d=3, a=1, s=30)),
               ("d1 wmode2", long_gray, dict(wmode=2, h=20.0))]
     for label, clip, kw in ([orders[0]] if args.quick else orders):

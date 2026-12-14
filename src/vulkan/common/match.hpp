@@ -97,6 +97,7 @@ public:
     void force_emulation(bool on) noexcept { force_emulation_ = on; }
     // Tests and benchmarks: the lane kernels where the window kernel would run.
     void disable_window(bool on) noexcept { disable_window_ = on; }
+    void enable_bm3d_pair2() noexcept { bm3d_pair2_ = true; }
     void enable_wnnm_seed7(int step) noexcept {
         wnnm_seed7_ = true;
         split_pair_ = step == 8;
@@ -106,6 +107,7 @@ public:
     void limit_groups_x(int x) noexcept { max_groups_x_ = x; }
 
 private:
+    bool use_pair2(const MatchGeometry& g, int radius, int ps_num) const;
     const Pipeline& pipeline(const MatchGeometry& g, bool predictive, int ps_num, bool seeded = false,
                              bool pair2 = false);
     void dispatch(VkCommandBuffer commands, const MatchGeometry& g, bool predictive, int ps_num, const void* push,
@@ -119,6 +121,7 @@ private:
 
     std::shared_ptr<Device> device_;
     bool force_emulation_ = false, disable_window_ = false;
+    bool bm3d_pair2_ = false;
     bool wnnm_seed7_ = false, split_pair_ = false;
     // Dispatches wider than this go in rows (common/warp.glsl's w_workgroup,
     // match_block.comp's main): 65535 is the smallest
@@ -140,6 +143,7 @@ public:
                  int ref_begin, int ref_count, VkDeviceAddress matches, VkDeviceAddress counts);
 
 private:
+    bool use_pair2(const MatchGeometry& g, int radius, int ps_num) const;
     const Pipeline& pipeline(int block, int group, int step);
     std::shared_ptr<Device> device_;
     std::mutex mutex_;
@@ -164,6 +168,7 @@ public:
                   VkDeviceAddress counts);
 
 private:
+    bool use_pair2(const MatchGeometry& g, int radius, int ps_num) const;
     const Pipeline& pipeline(int q, int r, int group, bool temporal = false);
     std::shared_ptr<Device> device_;
     std::mutex mutex_;

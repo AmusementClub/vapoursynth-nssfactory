@@ -214,8 +214,7 @@ and the output is a CPU frame.
 - The release packages include it; a source build has it when it is built
   against R81 or newer headers ([Building](../building.md)).
 - `NSS_CUDA_GPU_IMPORT_CACHE=2..16` sets how many VapourSynth frame
-  allocations each stream keeps imported (default 8 for F32 and 16 for
-  filters processing U16 or F16).
+  allocations each stream keeps imported (default 16 for all formats).
 - `Backend()["gpu_frames"]` reports the mode.
 - [`nss_vk`](../vk/README.md#gpu-frames-vapoursynth-r80) takes GPU frames on
   R80 as well.

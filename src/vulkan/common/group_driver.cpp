@@ -2080,6 +2080,7 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
         plan_frames(*d);
     }
     d->matcher = std::make_unique<Matcher>(d->device);
+    if (d->model == nss::Model::BM3D && d->device->caps().vendor_id == 0x10de) d->matcher->enable_bm3d_pair2();
     // All WNNM planes use the same block step.
     if (d->model == nss::Model::WNNM && d->device->caps().vendor_id == 0x10de)
         d->matcher->enable_wnnm_seed7(d->planes[0].step);

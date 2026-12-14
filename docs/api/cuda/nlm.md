@@ -69,8 +69,12 @@ core.nss_cuda.NLM(clip clip[, int d = 1, int a = 2, int s = 4, float h = 1.2,
 - **R81 GPU frames.** On VapourSynth R81 ([GPU frames](README.md#gpu-frames))
   NLM accepts and returns GPU-resident frames. The tile path, its window cache and weight-map reuse all work on
   resident frames; output uses fresh planes with device-to-device copies.
-- **Accuracy.** Above 144 dB against the CPU plugin (it is the same model with
-  exact box sums); identical from run to run.
+- **Chroma tiles.** With `channels="UV"`, `d=2`, `a=2`, `s=4`, `wmode=0` and no
+  guide, each thread processes four pixels. For GPU-resident F16 inputs the
+  window cache stores U and V together in one 32-bit word per chroma pixel.
+  Both values widen to F32 on load. U16 uses the frame's range on conversion.
+- **Accuracy.** The tile kernels keep the CPU model's box-sum order and
+  use F32 for distances, weights and accumulation. Results are repeatable.
 - **Frames are uploaded once**, however many windows they are part of. With
   `d=1` and frames rendered in order, the weights of a frame pair are computed
   once for both frames, whichever streams they run on: one set of maps more
