@@ -129,6 +129,14 @@ def main():
     ])
     if args.quick:
         cases = [cases[0], cases[5], cases[7], cases[9]]
+    # Keep these clipped rows in --quick for compute-sanitizer --tool
+    # initcheck --initcheck-address-space all. Vector reads of padding
+    # can be invisible in the output when only unused sums consume it.
+    clipped = make_clip(core, vs.GRAYS, 104, 98, 74, length=5)
+    cases.extend([
+        ("clipped odd patch radius", clipped, dict(d=2, a=4, s=3, h=5.0)),
+        ("clipped even patch radius", clipped, dict(d=1, a=10, s=8, h=5.0)),
+    ])
     failures, worst, count = [], float("inf"), 0
     for label, clip, kw in cases:
         cpu = core.nss.NLM(clip, **kw)

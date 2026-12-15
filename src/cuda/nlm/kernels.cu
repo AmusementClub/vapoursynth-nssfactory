@@ -437,8 +437,18 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
     const int x0 = blockIdx.x * TW, y0 = blockIdx.y * TH;
     const int x1 = min(x0 + TW, width) - 1, y1 = min(y0 + TH, height) - 1;
     float* const dm = shared;
-    float* const hs = dm + (map_pitch(TW + search) + map_pitch(2 * s)) * (TH + search + 2 * s);
+    const int distance_floats = (map_pitch(TW + search) + map_pitch(2 * s)) * (TH + search + 2 * s);
+    float* const hs = dm + distance_floats;
     float* const wt = hs + map_pitch(TW + search) * (TH + search + 2 * s);
+
+    // Fixed-radius row sums load whole float4s, including padding. The
+    // active width and pitch can change with each clamped displacement.
+    // Initialize the maximum distance map once before the first fill.
+    if constexpr (S >= 0) {
+        for (int i = tid; i < distance_floats / 4; i += NT)
+            reinterpret_cast<float4*>(dm)[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        __syncthreads();
+    }
 
     int x[PIX], y[PIX];
     bool inside[PIX];
@@ -835,6 +845,8 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
         // The previous pair is still needed by other warps until here.
         __syncthreads();
     }
+    // The preceding pair filled both padded maps and both row-sum planes.
+    // Their contiguous range covers the padded spatial distance map.
     float* const spatialHs = dm + (map_pitch(32 + amax) + map_pitch(2 * S)) * (32 + amax + 2 * S);
     float* const wt = spatialHs + map_pitch(32 + amax) * (32 + amax + 2 * S);
     const auto& planes = a.src[radius];
