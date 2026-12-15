@@ -55,12 +55,9 @@ def main():
     core = vs.core
     core.num_threads = 4
     core.std.LoadPlugin(args.cpu)
-    try:
-        core.std.LoadPlugin(args.cuda)
-        if core.nss_cuda.Backend().get("device_count", 0) == 0:
-            raise RuntimeError("no device")
-    except Exception as error:  # noqa: BLE001
-        print(f"cuda pnlm live SKIP: {error}")
+    core.std.LoadPlugin(args.cuda)
+    if core.nss_cuda.Backend()["device_count"] == 0:
+        print("cuda pnlm live SKIP: no CUDA device")
         return 77
 
     clips = [
@@ -84,7 +81,14 @@ def main():
     length = 6
     for i, (fmt, w, h, sigma, sig) in enumerate(clips):
         src = make_clip(core, fmt, w, h, 200 + i, sigma, length)
-        for kw in settings:
+        # Exercise both sides of the 15/31-key transition, including
+        # clamped reference rows and requests enqueued in reverse order.
+        extra = []
+        if fmt == vs.GRAYS and w >= 128:
+            extra = [dict(block_size=b, group_size=g, a=7, d=1)
+                     for b in (4, 6) for g in (16, 17, 24, 32)]
+            extra.append(dict(block_size=6, group_size=32, a=11, d=3))
+        for kw in settings + extra:
             kw = dict(kw, sigma=sig if sig is not None else sigma)
             cpu = core.nss.PNLM(src, **kw)
             one = core.nss_cuda.PNLM(src, num_streams=1, **kw)
@@ -95,7 +99,7 @@ def main():
             for n in range(length):
                 want = bits(cpu.get_frame(n))
                 for got in (bits(one.get_frame(n)), bits(out_of_order[n])):
-                    same = same and all(np.array_equal(a, b) for a, b in zip(want, got))
+                    same = same and len(got) == len(want) and all(np.array_equal(a, b) for a, b in zip(want, got))
             failures += not same
             print(f"{vs.core.get_video_format(fmt).name} {w}x{h} {kw}: "
                   f"{'same bits' if same else 'DIFFERENT BITS  FAIL'}", flush=True)

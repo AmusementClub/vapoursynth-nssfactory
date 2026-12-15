@@ -356,9 +356,10 @@ __global__ void gather_kernel(const float* est, int nx, int ny, int width, int h
 template <int Q, int K, int MODE>
 void launch_match(const PnlmPlane& pl, int nx, int ny, unsigned long long* keys, int* counts, float* est,
                   cudaStream_t stream) {
-    // Measured on an RTX 5080 (1080p gray): three blocks an SM help q = 3;
-    // four the key path of q = 2; q = 4 spills under a bound.
-    constexpr int MINB = Q == 3 ? 3 : (Q == 2 && MODE == 1 ? 4 : 1);
+    // Small lists retain the measured residency targets. The 31-key list
+    // needs more registers: forcing three/four blocks spills its live state.
+    // Q4 and every fused shape keep their existing launch bound.
+    constexpr int MINB = MODE == 1 && K == 31 && Q < 4 ? 1 : (Q == 3 ? 3 : (Q == 2 && MODE == 1 ? 4 : 1));
     const int max_x = pl.width - 2 * Q, max_y = pl.height - 2 * Q;
     const bool clamp_x = max_x % Q != 0, clamp_y = max_y % Q != 0;
     const int lattice_cols = clamp_x ? nx - 1 : nx;
