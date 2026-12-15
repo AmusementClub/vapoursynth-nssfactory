@@ -50,20 +50,18 @@ shared float s_fast[N + 20], s_slow[6 * N];
 void main() {
     const int r = w_workgroup();
     if (r >= pc.batch) return;  // uniform, including the last split-dispatch row
-#if N == 16 && !WARP_EMULATED
-    // Each ballot segment must contain one copy of lanes 0..15.
-    const int tid = int(gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID);
-#else
-    const int tid = int(gl_LocalInvocationID.x);
-#endif
+    // Matrix rows must agree with the indexed shuffles in the eigensolver.
+    const int tid = w_index();
     const int lane = tid % N;
     const int gb = 0;
     const int workgroup = r;
     const int area = pc.block * pc.block;
     const int n = min(Counts(pc.counts).c[r], pc.group);
     const int first = r * pc.group;
+#if !defined(G32_OPTIMIZED) || WARP_EMULATED
     uint64_t col[N];
     [[unroll]] for (int j = 0; j < N; ++j) col[j] = match_base(Matches(pc.matches).m[first + (j < n ? j : 0)]);
+#endif
     // Column `lane` of the group, as col[lane] (a run-time index into col
     // would put it in Function storage).
     const uint64_t own = match_base(Matches(pc.matches).m[first + (lane < n ? lane : 0)]);
@@ -77,14 +75,53 @@ void main() {
     const int cols = N, first_col = 0;
 #endif
     [[unroll]] for (int k = 0; k < cols; ++k) acc[k] = 0.0f;
+#if defined(G32_OPTIMIZED) && !WARP_EMULATED
+    if (!center) {
+        float triangular[17];
+        [[unroll]] for (int d = 0; d < 17; ++d) triangular[d] = 0.0f;
+        for (int p = 0, c = 0, offset = 0; p < area; ++p) {
+            const float mine = lane < n ? Plane(own).v[offset] : 0.0f;
+            subgroupBarrier();
+            triangular[0] = fma(mine, mine, triangular[0]);
+            [[unroll]] for (int d = 1; d < 16; ++d) {
+                const float other = w_shfl_f(mine, (lane + d) & 31);
+                triangular[d] = fma(mine, other, triangular[d]);
+            }
+            const float opposite = w_shfl_f(mine, (lane + 16) & 31);
+            if (lane < 16) triangular[16] = fma(mine, opposite, triangular[16]);
+            if (++c == pc.block) { c = 0; offset += pc.pitch - pc.block; }
+            ++offset;
+        }
+        s_g[lane * 32 + lane] = triangular[0];
+        [[unroll]] for (int d = 1; d < 16; ++d) {
+            const int column = (lane + d) & 31;
+            s_g[lane * 32 + column] = triangular[d];
+            s_g[column * 32 + lane] = triangular[d];
+        }
+        if (lane < 16) {
+            s_g[lane * 32 + lane + 16] = triangular[16];
+            s_g[(lane + 16) * 32 + lane] = triangular[16];
+        }
+    } else {
+#endif
     for (int p = 0, c = 0, offset = 0; p < area; ++p) {
         float row[N];
         float sum = 0.0f;
+#if defined(G32_OPTIMIZED) && !WARP_EMULATED
+        float mine = lane < n ? Plane(own).v[offset] : 0.0f;
+        subgroupBarrier();
+        // A full subgroup participates in every indexed exchange.
+        [[unroll]] for (int j = 0; j < N; ++j) {
+            row[j] = w_shfl_f(mine, j);
+            sum += row[j];
+        }
+#else
         [[unroll]] for (int j = 0; j < N; ++j) {
             row[j] = j < n ? Plane(col[j]).v[offset] : 0.0f;
             sum += row[j];
         }
         float mine = lane < n ? Plane(own).v[offset] : 0.0f;
+#endif
         if (center) {
             const float mu = sum / float(n);
             [[unroll]] for (int j = 0; j < N; ++j) row[j] = j < n ? row[j] - mu : 0.0f;
@@ -106,6 +143,9 @@ void main() {
         ++offset;
     }
     [[unroll]] for (int k = 0; k < cols; ++k) s_g[gb + lane * N + first_col + k] = acc[k];
+#if defined(G32_OPTIMIZED) && !WARP_EMULATED
+    }
+#endif
     barrier();
 #if N == 16
     block_jacobi(gb, 0, tid, true);

@@ -405,8 +405,15 @@ __global__ void mcwnnm_group_kernel(McwnnmGroupArgs a) {
 // matrices, P and Q in the scratch, stored by columns so that the threads'
 // accesses to one column coalesce) and the round-robin parallel Jacobi of
 // block_jacobi.cuh on the Gram matrix in shared memory.
-template <int N>
+template <int N, bool Broadcast = false>
 __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
+    static_assert(!Broadcast || N == 16 || N == 32, "broadcast capacity is 16 or 32");
+    const auto synchronize = [] {
+        if constexpr (Broadcast)
+            __syncwarp();
+        else
+            __syncthreads();
+    };
     constexpr int kGroups = 32 / N;
     __shared__ float g_all[kGroups][N * N], v_all[kGroups][N * N], t_all[kGroups][N * N];
     __shared__ float cs_all[kGroups][N + 2];
@@ -427,12 +434,14 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
     const int area = a.block * a.block;
     const int n = live ? min(a.counts[r], a.group) : 0;
     const DeviceMatch* match = a.matches + static_cast<long long>(r) * a.group;
-    const float* col[N];
+    const float* col[Broadcast ? 1 : N];
 #pragma unroll
-    for (int j = 0; j < N; ++j) {
+    for (int j = 0; !Broadcast && j < N; ++j) {
         const DeviceMatch& mj = match[j < n ? j : 0];
         col[j] = a.src[mj.t] + static_cast<long long>(mj.y) * a.pitch + mj.x;
     }
+    const DeviceMatch& mj = match[lane < n ? lane : 0];
+    const float* base = Broadcast ? a.src[mj.t] + static_cast<long long>(mj.y) * a.pitch + mj.x : nullptr;
     const int square = a.group * a.group;
     float* const state = a.scratch + static_cast<long long>(r) * 10 * square;
     enum { kGram = 0, kP = 1, kQ = 2 };
@@ -463,9 +472,13 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
     const auto load_row = [&](int c, int p, float* row) {
         const long long offset = c * a.channel_step + static_cast<long long>(p / a.block) * a.pitch + p % a.block;
         float sum = 0.f;
+        const float pixel = Broadcast && lane < n ? base[offset] : 0.f;
 #pragma unroll
         for (int j = 0; j < N; ++j) {
-            row[j] = j < n ? col[j][offset] : 0.f;
+            if constexpr (Broadcast)
+                row[j] = __shfl_sync(0xffffffffu, pixel, j, N);
+            else
+                row[j] = j < n ? col[j][offset] : 0.f;
             sum += row[j];
         }
         const float mean = a.residual ? sum * inv_n : 0.f;
@@ -488,7 +501,14 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
             for (int p = 0; p < area; ++p) {
                 float y[N];
                 load_row(channel, p, y);
-                const float own = y[lane];
+                float own;
+                if constexpr (Broadcast) {
+                    own = 0.f;
+#pragma unroll
+                    for (int j = 0; j < N; ++j)
+                        if (lane == j) own = y[j];
+                } else
+                    own = y[lane];
 #pragma unroll
                 for (int k = 0; k < N; ++k) acc[k] = fmaf(own, y[k], acc[k]);
             }
@@ -511,13 +531,13 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
         for (int k = 0; k < N; ++k) {
             if (k <= lane) g[lane * N + k] = next[k];
         }
-        __syncthreads();
+        synchronize();
 #pragma unroll
         for (int k = 0; k < N; ++k) {
             if (k > lane) g[lane * N + k] = g[k * N + lane];
             next[k] = 0.f;
         }
-        __syncthreads();
+        synchronize();
         if (it > 0) {
             // g = V^T g V with the eigenvectors of the step before, which the
             // sweeps then go on from.
@@ -538,10 +558,10 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
                     acc[k] = sum;
                 }
             }
-            __syncthreads();
+            synchronize();
 #pragma unroll
             for (int k = 0; k < N; ++k) u[lane * N + k] = acc[k];
-            __syncthreads();
+            synchronize();
             {
                 float own[N];  // column `lane` of v
 #pragma unroll
@@ -554,19 +574,19 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
                     acc[k] = sum;
                 }
             }
-            __syncthreads();  // u may be g: every thread has read it before one writes
+            synchronize();  // u may be g: every thread has read it before one writes
 #pragma unroll
             for (int k = 0; k < N; ++k) {
                 if (k <= lane) g[lane * N + k] = acc[k];
             }
-            __syncthreads();
+            synchronize();
 #pragma unroll
             for (int k = 0; k < N; ++k) {
                 if (k > lane) g[lane * N + k] = g[k * N + lane];
             }
-            __syncthreads();
+            synchronize();
         }
-        block_jacobi<float, N>(g, v, cs, &flag, it == 0, lane);
+        block_jacobi<float, N, Broadcast, Broadcast>(g, v, cs, &flag, it == 0, lane);
         // g = C with M = V C: gram_shrink_spectrum's codes on the group's N
         // lanes (lane 0 alone, its order array in local memory, was a fifth
         // of the kernel at group 32). Lane i forms row i of C, gain_i
@@ -593,12 +613,12 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
             // The group's lanes: all 32, or one half of the warp at N = 16.
             const unsigned group_lanes = N == 32 ? 0xffffffffu : 0xffffu << (threadIdx.x & 16);
             const int count = __popc(__ballot_sync(0xffffffffu, keep) & group_lanes);
-            __syncthreads();  // every eigenvalue is read before C overwrites g
+            synchronize();  // every eigenvalue is read before C overwrites g
 #pragma unroll
             for (int j = 0; j < N; ++j) g[lane * N + j] = gain * v[j * N + lane];
             if (lane == 0) kept = count;
         }
-        __syncthreads();
+        synchronize();
         const bool last = it + 1 == a.admm_iter;
         const float next_rho = fminf(1e4f, a.mu * rho);
         const float inv_rho = 1.f / rho, inv_next = 1.f / next_rho, half_next = 0.5f * next_rho;
@@ -640,10 +660,10 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
                 }
                 t[lane * N + j] = inside ? fmaf(q_new, inv_next, p_new) : 0.f;
             }
-            __syncthreads();
+            synchronize();
             if (last) {
                 // Output column `lane` of Y Z for every channel of the class.
-                if (mine && (!fused || cell >= 0)) {
+                if (Broadcast || (mine && (!fused || cell >= 0))) {
                     const float patch_weight = a.adaptive && kept > 0 ? 1.f / static_cast<float>(kept) : 1.f;
 #pragma unroll
                     for (int k = 0; k < N; ++k) acc[k] = t[k * N + lane];
@@ -655,6 +675,7 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
                             float sum = 0.f;
 #pragma unroll
                             for (int k = 0; k < N; ++k) sum = fmaf(y[k], acc[k], sum);
+                            if (!mine || (fused && cell < 0)) continue;
                             if (fused) {
                                 fixed_add(a.fused.num + channel * a.fused.channel_step,
                                           cell + (p / a.block) * a.fused.pitch + p % a.block,
@@ -663,10 +684,11 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
                                 out[channel * channel_values + lane * area + p] = sum + mean;
                             }
                         }
-                        if (fused) fixed_add(a.fused.den + channel * a.fused.channel_step, cell, patch_weight);
+                        if (mine && fused && cell >= 0)
+                            fixed_add(a.fused.den + channel * a.fused.channel_step, cell, patch_weight);
                     }
                 }
-                __syncthreads();
+                synchronize();
                 continue;
             }
             // Row `lane` of G_c T (into u), then of T^T (G_c T) (into next).
@@ -680,14 +702,14 @@ __global__ void mcwnnm_block_kernel(McwnnmGroupArgs a) {
             }
 #pragma unroll
             for (int j = 0; j < N; ++j) u[lane * N + j] = acc[j];
-            __syncthreads();
+            synchronize();
 #pragma unroll
             for (int i = 0; i < N; ++i) {
                 const float own = t[i * N + lane];
 #pragma unroll
                 for (int k = 0; k < N; ++k) next[k] = fmaf(own, u[i * N + k], next[k]);
             }
-            __syncthreads();
+            synchronize();
         }
         rho = next_rho;
     }
@@ -723,10 +745,10 @@ void mcwnnm_filter_groups(const McwnnmGroupArgs& given, cudaStream_t stream) {
         NSS_CUDA_CHECK_LAUNCH();
         mcwnnm_apply_kernel<<<(batch + per_block - 1) / per_block, kMcwnnmWarps * 32, 0, stream>>>(args);
     } else if (args.group <= 16) {
-        mcwnnm_block_kernel<16><<<(batch + 1) / 2, 32, args.classes == 1 ? 0 : 2 * 16 * 16 * sizeof(float), stream>>>(args);
+        mcwnnm_block_kernel<16, true>
+            <<<(batch + 1) / 2, 32, args.classes == 1 ? 0 : 2 * 16 * 16 * sizeof(float), stream>>>(args);
     } else {
-        // nss::kWnnmMaxGroup
-        mcwnnm_block_kernel<32><<<batch, 32, args.classes == 1 ? 0 : 32 * 32 * sizeof(float), stream>>>(args);
+        mcwnnm_block_kernel<32, true><<<batch, 32, args.classes == 1 ? 0 : 32 * 32 * sizeof(float), stream>>>(args);
     }
     NSS_CUDA_CHECK_LAUNCH();
 }

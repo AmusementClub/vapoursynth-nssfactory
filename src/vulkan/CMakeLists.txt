@@ -397,6 +397,12 @@ foreach(_nss_emu 0 1)
   foreach(_nss_n 16 32)
     nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_block_n${_nss_n}_${_nss_layer} wnnm/gram_block.comp LIGHT
                       DEFINES N=${_nss_n} WARP_EMULATED=${_nss_emu})
+    if(_nss_n EQUAL 32)
+      nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_block_g32_${_nss_layer} wnnm/gram_block.comp LIGHT
+                        DEFINES N=32 WARP_EMULATED=${_nss_emu} G32_OPTIMIZED=1)
+      nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_apply_g32_${_nss_layer} wnnm/gram_apply_block.comp
+                        DEFINES N=32 WARP_EMULATED=${_nss_emu} G32_OPTIMIZED=1)
+    endif()
   endforeach()
 endforeach()
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_solve wnnm/gram_solve.comp LIGHT)

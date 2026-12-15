@@ -30,6 +30,7 @@ struct WnnmModel {
     static constexpr bool kDivideAndConquer = true;
     static constexpr bool kWarpJacobi16 = true;
     static constexpr bool kSharedDc32 = true;
+    static constexpr bool kBroadcastGram16 = true;
     template <int N>
     __device__ float finish_lane(float* g, const float* v, const DeviceMatch*, int n, int area, int lane) const {
         const float constant = 8.f * sqrtf(2.f * static_cast<float>(n)) * sigma * sigma;

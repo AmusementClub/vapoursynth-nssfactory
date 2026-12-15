@@ -83,7 +83,7 @@ void warp_eigen_move_columns(inout float u0, inout float u1, inout float u2, ino
 }
 
 void warp_eigen(int ab, int k, int vb) {
-    const int lane = int(gl_LocalInvocationID.x) & 31;
+    const int lane = w_index() & 31;
     if (k < 2) {
         if (lane < k) {
             DV(vb) = DM(ab);
@@ -208,7 +208,7 @@ float reflector(int j, int c) { return j < kK - 2 && c > j && s_v[j * kK + j] !=
 // d (s_slow[0 .. k)), e (s_slow[k .. 2k)): the tridiagonal matrix; on return d
 // holds the eigenvalues (no order) and s_g the vectors, one per row.
 void block_eigen_dc() {
-    const int k = kK, lane = int(gl_LocalInvocationID.x), lanes = 32;
+    const int k = kK, lane = w_index(), lanes = 32;
     // s_g's contents are not read: the vectors in the tridiagonal basis, rows.
     // This shader always solves a 32-by-32 matrix, including padded
     // short groups. The split is exactly two 16-by-16 leaves.
@@ -388,6 +388,30 @@ void block_eigen_dc() {
             }
         }
         sync();
+#if defined(G32_OPTIMIZED)
+        // Keep each new eigenvector in its owning invocation until every
+        // invocation has consumed the old rows. Retain the original sum order.
+        const int kept = DVI(kCounts);
+        float merged[32];
+        [[unroll]] for (int q = 0; q < 32; ++q) merged[q] = 0.0f;
+        if (lane < kept) {
+            const float origin = DV(kKd + DVI(kOrg + lane)), x = DV(kTau + lane);
+            float norm = 0.0f;
+            for (int i = 0; i < kept; ++i) {
+                const float w = DV(kZh + i) * (1.0f / ((DV(kKd + i) - origin) - x));
+                norm += w * w;
+                const int from = DVI(kKsrc + i) * 32;
+                [[unroll]] for (int q = 0; q < 32; ++q) merged[q] += w * s_g[from + q];
+            }
+            const float scale = inversesqrt(norm);
+            [[unroll]] for (int q = 0; q < 32; ++q) merged[q] *= scale;
+        } else {
+            const int from = DVI(kDsrc + lane - kept) * 32;
+            [[unroll]] for (int q = 0; q < 32; ++q) merged[q] = s_g[from + q];
+        }
+        sync();
+        [[unroll]] for (int q = 0; q < 32; ++q) s_g[lane * 32 + q] = merged[q];
+#else
         // The secular vectors, scaled to unit length in the product.
         for (int j = lane; j < k; j += lanes) {
             const int t = j - lo, kept = DVI(kCounts + 2 * p);
@@ -437,6 +461,7 @@ void block_eigen_dc() {
         for (int j = 0; j < k; ++j) {  // a row a warp: every row in turn
             for (int c = lane & 31; c < n; c += 32) s_g[j * k + lo + c] = DM(kTmp + lo * k + (j - lo) * n + c);
         }
+#endif
         for (int j = lane; j < k; j += lanes) DV(kLam + j) = DV(kNewlam + j);
         sync();
     }
@@ -505,7 +530,7 @@ void block_eigen_dc() {
 // keep the same bits.
 void block_eigen(uint64_t dc) {
     g_dc = dc;
-    const int k = N, lane = int(gl_LocalInvocationID.x);
+    const int k = N, lane = w_index();
     const int row = lane;  // one invocation a row (32 lanes)
     for (int j = 0; j + 2 < k; ++j) {
         const int x = j * k;  // row j of s_g

@@ -17,6 +17,11 @@
 #if !defined(N) || N != 32
 #error N must be 32
 #endif
+#if defined(G32_OPTIMIZED)
+#define WARP_L 32
+#define WARP_WARPS 4
+#include "common/warp.glsl"
+#endif
 #include "wnnm/common.glsl"
 
 // Specialize away the pixel row sums when no mean is needed.
@@ -26,6 +31,53 @@ layout(local_size_x = 128) in;
 // wnnm/block_eigen.glsl's dc_floats and group_floats.
 const int kDcFloats = 2 * N * N + 20 * N + 8 + 10 * 8, kGroupFloats = kDcFloats + N * N + 1;
 
+#if defined(G32_OPTIMIZED) && !WARP_EMULATED
+void main() {
+    // Full groups share a source row. Invalid tail groups mirror the last
+    // live group until all workgroup-uniform exchanges have completed.
+    const int slot = w_segment(), lane = w_sub();
+    const bool live = slot < pc.batch;
+    const int r = live ? slot : pc.batch - 1;
+    const int n = min(Counts(pc.counts).c[r], pc.group);
+    const int first = r * pc.group;
+    const Match own_match = Matches(pc.matches).m[first + (lane < n ? lane : 0)];
+    const uint64_t own = match_base(own_match);
+    const int64_t cell = fixed_patch_cell(pc.fused, own_match.t, own_match.y, own_match.x);
+    const bool write = live && lane < n && cell >= 0;
+    const uint64_t m_at = pc.scratch + (uint64_t(r) * uint64_t(kGroupFloats) + uint64_t(kDcFloats)) * 4ul;
+    float acc[N];
+    [[unroll]] for (int k = 0; k < N; ++k) acc[k] = Scratch(m_at).v[k * N + lane];
+    const float weight = Scratch(m_at).v[N * N];
+    const bool center = UNCENTERED == 0 && wnnm_center();
+    const int area = pc.block * pc.block;
+    for (int p = 0, c = 0, offset = 0, target = 0; p < area; ++p) {
+        const float pixel = lane < n ? Plane(own).v[offset] : 0.0f;
+        // Rejoin after address/quantization branches before reading source lanes.
+        subgroupBarrier();
+        float row[N], sum = 0.0f;
+        [[unroll]] for (int j = 0; j < N; ++j) {
+            row[j] = w_shfl_f(pixel, j);
+            sum += row[j];
+        }
+        const float mu = center ? sum / float(max(n, 1)) : 0.0f;
+        float out_ = 0.0f;
+        [[unroll]] for (int k = 0; k < N; ++k) out_ = fma(k < n ? row[k] - mu : 0.0f, acc[k], out_);
+        // Keep the exchange loop converged. Inactive lanes add an integer zero
+        // to a valid cell; no source lane exits before the next exchange.
+        const int64_t store_cell = write ? cell + target : int64_t(0);
+        const float stored = write ? weight * (out_ + mu) : 0.0f;
+        fixed_add(pc.fused.num, store_cell, stored);
+        if (++c == pc.block) {
+            c = 0;
+            offset += pc.pitch - pc.block;
+            target += pc.fused.pitch - pc.block;
+        }
+        ++offset;
+        ++target;
+    }
+    if (write) fixed_add(pc.fused.den, cell, weight);
+}
+#else
 void main() {
     const int index = int((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x);
     const int lane = index % N, r = index / N;
@@ -65,3 +117,5 @@ void main() {
     }
     fixed_add(pc.fused.den, cell, weight);
 }
+
+#endif
