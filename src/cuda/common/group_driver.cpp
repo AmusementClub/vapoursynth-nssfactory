@@ -1286,19 +1286,21 @@ const VSFrame* frame_output_gpu(Driver* d, int n, VSFrameContext* ctx, VSCore* c
 // follows from its start alone.
 template <class Visitor>
 void walk_chunk(const Driver& d, int start, int count, bool carry, Visitor&& v) {
-    const int radius = d.radius, last = d.vi.numFrames - 1;
-    const int last_center = std::min(start + count - 1 + radius, last);
-    const int first_center = carry ? std::min(start + radius, last_center + 1) : std::max(0, start - radius);
-    int frame = carry ? std::min(start - 1 + 2 * radius, last) + 1 : std::max(0, first_center - radius);
-    int center = carry ? std::min(start - 1 + 3 * radius, last) + 1 : std::max(0, frame - radius);
+    const int radius = d.radius, frames = d.vi.numFrames;
+    const int last_center = temporal_last(start + count - 1, radius, frames);
+    // A resumed walk starts one past the already processed support. Clamp
+    // before adding the radius, even when the last frame is near INT_MAX.
+    const int first_center = carry ? temporal_last(start - 1, radius, frames) + 1 : std::max(0, start - radius);
+    int frame = carry ? temporal_last(start - 1, 2 * radius, frames) + 1 : std::max(0, first_center - radius);
+    int center = carry ? temporal_last(start - 1, 3 * radius, frames) + 1 : std::max(0, frame - radius);
     int out = start;
     for (int f = first_center; f <= last_center; ++f) {
-        for (; d.two_stage && frame <= std::min(f + radius, last); ++frame) {
-            for (; center <= std::min(frame + radius, last); ++center) v.basic_center(center, frame);
+        for (; d.two_stage && frame <= temporal_last(f, radius, frames); ++frame) {
+            for (; center <= temporal_last(frame, radius, frames); ++center) v.basic_center(center, frame);
             v.basic_frame(frame);
         }
         v.center(f, out);
-        for (; out < start + count && std::min(out + radius, last) <= f; ++out) v.output(out);
+        for (; out < start + count && temporal_last(out, radius, frames) <= f; ++out) v.output(out);
     }
     for (; out < start + count; ++out) v.output(out);
 }
@@ -1314,13 +1316,15 @@ struct RollTurn {
     Slot* slot = nullptr;
     RollState* state = nullptr;
     bool carry = false;
-    int first_center = 0, last_center = -1;
+    int resume_start = 0, resume_count = 0;
     std::vector<int> uploads;  // frames to stage, in upload order
     std::uint64_t ticket = 0, chain = 0;
     bool entered = false, left = false;
 
     // The caller holds d.roll_mu: the planes of a chunk take their tickets in one step.
     RollTurn(Driver& driver, int plane, int start, int count, const std::lock_guard<std::mutex>&) : d(driver) {
+        resume_start = start;
+        resume_count = count;
         const int radius = d.radius, nframes = d.vi.numFrames;
         const int index = d.roll_state[plane];
         const auto backlog = [&](const Slot* s) {
@@ -1334,16 +1338,29 @@ struct RollTurn {
             if (r.plane == plane && r.next_start == start && r.failed_chain != r.chain && !slot) slot = s;
             if (backlog(s) < backlog(idle)) idle = s;
         }
+        // For a forward gap shorter than 2R, the resumed window needs fewer
+        // centers than a cold restart. Its first new center next_start + R
+        // only reads frames from next_start, inside the requested source halo.
+        if (!slot && d.model == nss::Model::WNNM && !d.two_stage && d.iters == 1) {
+            for (Slot* candidate : d.slots) {
+                const RollState& r = candidate->roll[index];
+                if (r.plane == plane && r.failed_chain != r.chain && r.next_start >= 0 && r.next_start < start &&
+                    start - r.next_start < 2 * radius && (!slot || r.next_start > slot->roll[index].next_start))
+                    slot = candidate;
+            }
+        }
         // Carrying on saves more than a second stream adds, unless the slot is far behind.
         carry = slot && (backlog(slot) < kCarryBacklog || backlog(idle) >= backlog(slot));
         if (!carry) slot = idle;
         state = &slot->roll[index];
+        if (carry) {
+            resume_start = state->next_start;
+            resume_count = count + start - resume_start;
+        }
         // Everything that can throw comes before the state changes: a ticket
         // that nobody holds would stop the chunks behind it.
         const int ring = src_ring(d);
         std::vector<int> promised = carry ? state->promised : std::vector<int>(ring, -1);
-        last_center = temporal_last(start + count - 1, radius, nframes);
-        first_center = carry ? std::min(start + radius, last_center + 1) : std::max(0, start - radius);
         uploads.reserve(static_cast<std::size_t>(chunk_window(d)));
         // The source frames come with the centers that read them first: the
         // first stage's with two stages.
@@ -1366,7 +1383,7 @@ struct RollTurn {
             }
             void output(int) {}
         };
-        walk_chunk(d, start, count, carry, Plan{window, d.two_stage});
+        walk_chunk(d, resume_start, resume_count, carry, Plan{window, d.two_stage});
         state->promised.swap(promised);
         if (!carry) ++state->chain;
         ticket = state->issued++;
@@ -1640,6 +1657,13 @@ struct PlaneRun {
         return estimates;
     }
     void output(int frame) {
+        if (frame < start) {
+            // Finalize a skipped cell without writing outside the requested
+            // chunk. The source slot still has to publish its last read.
+            clear_sums(frame % nt);
+            NSS_CUDA_CHECK(cudaEventRecord(r.read[frame % ring].event, s.stream));
+            return;
+        }
         if (d.roll_batch_out && !out_free) {
             // The chunk before on this slot downloads s.out on the download
             // stream while this chunk's first centers run.
@@ -1721,7 +1745,7 @@ void queue_plane(Driver& d, RollTurn& turn, int plane, int start, int count, Chu
             run.clear_sums(cell);
         }
     }
-    walk_chunk(d, start, count, turn.carry, run);
+    walk_chunk(d, turn.resume_start, turn.resume_count, turn.carry, run);
     if (d.roll_batch_out) {
         // The finished frames come down while the next chunk's centers run.
         NSS_CUDA_CHECK(cudaEventRecord(s.computed.event, s.stream));
