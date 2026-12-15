@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# CUDA backend tests (label "cuda"). Every test exits 77 (skip) without a CUDA
-# device, so CUDA-enabled builds on GPU-less machines still pass ctest.
+# CUDA backend tests (label "cuda"). Tests that need a GPU exit 77 (skip)
+# without a CUDA device. Host-side checks run on GPU-less machines too.
+
+# DA3D launch capacity arithmetic is host-only and runs without a device.
+add_executable(test_cuda_da3d_shared_capacity test_da3d_shared_capacity.cpp)
+target_include_directories(test_cuda_da3d_shared_capacity PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_features(test_cuda_da3d_shared_capacity PRIVATE cxx_std_17)
+add_test(NAME test_cuda_da3d_shared_capacity COMMAND test_cuda_da3d_shared_capacity)
+set_tests_properties(test_cuda_da3d_shared_capacity PROPERTIES LABELS cuda)
 
 # Primitive tests compare against the CPU kernels, so they need the CPU tree.
 if(TARGET nss_cpu)
