@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// One B16/G32 Basic group per 256-invocation workgroup. Exactly 32 KiB of
+// shared memory, with no subgroup-size assumption. Column DCT, group Haar,
+// row DCT and their inverses follow the register kernel's arithmetic order.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#if B != 16 || G != 32 || WIENER != 0
+#error The large Basic kernel requires B16/G32 without a Wiener reference
+#endif
+#include "bm3d/common.glsl"
+layout(local_size_x = 256) in;
+shared float cube[8192];
+
+int cube_index(int patch_id, int row, int column) {
+    return (256 * patch_id + 16 * row + column) ^ ((patch_id & 1) * 16 + row);
+}
+
+void haar_after_pairs(precise inout float values[32]) {
+    [[unroll]] for (int half_length = 2; half_length < 32; half_length <<= 1) {
+        [[unroll]] for (int i = 0; i < 32; i += 2 * half_length) {
+            precise float a = values[i], b = values[i + half_length];
+            values[i] = a + b;
+            values[i + half_length] = a - b;
+        }
+    }
+    [[unroll]] for (int i = 0; i < 32; ++i) values[i] *= haar_scale(32, i);
+}
+
+// Save one cube sample per invocation while reusing those same slots for
+// the exact integer-valued reduction. All sums fit exactly in float. This
+// avoids an extra shared array on devices with a 32 KiB workgroup limit.
+float kept_weight(int kept, int thread) {
+    const float saved = cube[thread];
+    barrier();
+    cube[thread] = float(kept);
+    barrier();
+    for (int half_length = 128; half_length > 0; half_length >>= 1) {
+        if (thread < half_length) cube[thread] += cube[thread + half_length];
+        barrier();
+    }
+    const float weight = 1.0f / max(cube[0], 1.0f);
+    barrier();
+    cube[thread] = saved;
+    barrier();
+    return weight;
+}
+
+void main() {
+    const int group = int(gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x);
+    if (group >= pc.batch) return;
+    const int thread = int(gl_LocalInvocationID.x), column = thread % 16, row = thread / 16;
+    const int count = min(Counts(pc.counts).c[group], 32);
+    {
+        const int first_patch = 2 * row;
+        precise float values[2][16];
+        [[unroll]] for (int pair = 0; pair < 2; ++pair) {
+            const int patch_id = first_patch + pair;
+            const Match match = Matches(pc.matches).m[group * 32 + (patch_id < count ? patch_id : 0)];
+            const uint64_t source = plane_base(pc.src, match.t);
+            [[unroll]] for (int y = 0; y < 16; ++y) {
+                values[pair][y] = patch_id < count ? Plane(source).v[(match.y + y) * pc.pitch + match.x + column] : 0.0f;
+            }
+            dct_line16(values[pair], false);
+        }
+        [[unroll]] for (int y = 0; y < 16; ++y) {
+            cube[cube_index(first_patch, y, column)] = values[0][y] + values[1][y];
+            cube[cube_index(first_patch + 1, y, column)] = values[0][y] - values[1][y];
+        }
+    }
+    barrier();
+    {
+        precise float values[32];
+        [[unroll]] for (int patch_id = 0; patch_id < 32; ++patch_id) values[patch_id] = cube[cube_index(patch_id, row, column)];
+        haar_after_pairs(values);
+        [[unroll]] for (int patch_id = 0; patch_id < 32; ++patch_id) cube[cube_index(patch_id, row, column)] = values[patch_id];
+    }
+    barrier();
+    int kept = 0;
+    [[unroll]] for (int patch_id = row; patch_id < 32; patch_id += 16) {
+        precise float values[16];
+        [[unroll]] for (int x = 0; x < 16; ++x) values[x] = cube[cube_index(patch_id, column, x)];
+        dct_line16(values, false);
+        [[unroll]] for (int x = 0; x < 16; ++x) {
+            const bool keep = (patch_id == 0 && column == 0 && x == 0) ||
+                              !(abs(values[x]) < kScale * kHardLambda * pc.sigma);
+            kept += keep ? 1 : 0;
+            values[x] = keep ? values[x] : 0.0f;
+        }
+        dct_line16(values, true);
+        [[unroll]] for (int x = 0; x < 16; ++x) cube[cube_index(patch_id, column, x)] = values[x];
+    }
+    barrier();
+    const float weight = kept_weight(kept, thread);
+    {
+        precise float values[32];
+        [[unroll]] for (int patch_id = 0; patch_id < 32; ++patch_id) values[patch_id] = cube[cube_index(patch_id, row, column)];
+        haar_line32(values, true);
+        [[unroll]] for (int patch_id = 0; patch_id < 32; ++patch_id) cube[cube_index(patch_id, row, column)] = values[patch_id];
+    }
+    barrier();
+    [[unroll]] for (int patch_id = row; patch_id < 32; patch_id += 16) {
+        precise float values[16];
+        [[unroll]] for (int y = 0; y < 16; ++y) values[y] = cube[cube_index(patch_id, y, column)];
+        dct_line16(values, true);
+        if (patch_id >= count) continue;
+        const Match match = Matches(pc.matches).m[group * 32 + patch_id];
+        const int slice = fixed_slice(pc.fused, match.t);
+        if (slice < 0) continue;
+        const int64_t cell = int64_t(slice) * pc.fused.slice_step +
+                             int64_t(match.y) * pc.fused.pitch + match.x + column;
+        [[unroll]] for (int y = 0; y < 16; ++y) {
+            fixed_add(pc.fused.num, cell + int64_t(y) * pc.fused.pitch, weight * (values[y] * kUnscale));
+        }
+        if (column == 0) fixed_add(pc.fused.den, cell, weight);
+    }
+}

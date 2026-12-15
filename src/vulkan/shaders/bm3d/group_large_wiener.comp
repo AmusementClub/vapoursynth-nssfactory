@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// B16/G32 Wiener, one 32 KiB shared cube per workgroup. The existing
+// two-cube device workspace keeps the gains, with its planned size unchanged.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#if B != 16 || G != 32 || WIENER != 1
+#error The large Wiener kernel requires B16/G32 and a reference
+#endif
+#include "bm3d/common.glsl"
+layout(local_size_x = 256) in;
+shared float cube[8192];
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer GainCells { float v[]; };
+
+int cube_index(int patch_id, int row, int column) {
+    return (patch_id * 256 + row * 16 + column) ^ ((patch_id & 1) * 16 + row);
+}
+
+void load_cube(uint64_t planes, int group, int count, int thread) {
+    for (int index = thread; index < 8192; index += 256) {
+        const int patch_id = index / 256, pixel = index % 256;
+        float value = 0.0f;
+        if (patch_id < count) {
+            const Match match = Matches(pc.matches).m[group * 32 + patch_id];
+            value = Plane(plane_base(planes, match.t)).v[(match.y + pixel / 16) * pc.pitch + match.x + pixel % 16];
+        }
+        cube[cube_index(patch_id, pixel / 16, pixel % 16)] = value;
+    }
+    barrier();
+}
+
+// Match group_shape.comp's row, column, Haar sequence and its inverse.
+void transform_cube(bool inverse, int thread) {
+    if (inverse) {
+        precise float values[32];
+        [[unroll]] for (int patch_id = 0; patch_id < 32; ++patch_id) values[patch_id] = cube[cube_index(patch_id, thread / 16, thread % 16)];
+        haar_line32(values, true);
+        [[unroll]] for (int patch_id = 0; patch_id < 32; ++patch_id) cube[cube_index(patch_id, thread / 16, thread % 16)] = values[patch_id];
+        barrier();
+    }
+    for (int line = thread; line < 512; line += 256) {
+        precise float values[16];
+        [[unroll]] for (int x = 0; x < 16; ++x) values[x] = cube[cube_index(line / 16, line % 16, x)];
+        dct_line16(values, inverse);
+        [[unroll]] for (int x = 0; x < 16; ++x) cube[cube_index(line / 16, line % 16, x)] = values[x];
+    }
+    barrier();
+    for (int line = thread; line < 512; line += 256) {
+        precise float values[16];
+        [[unroll]] for (int y = 0; y < 16; ++y) values[y] = cube[cube_index(line / 16, y, line % 16)];
+        dct_line16(values, inverse);
+        [[unroll]] for (int y = 0; y < 16; ++y) cube[cube_index(line / 16, y, line % 16)] = values[y];
+    }
+    barrier();
+    if (!inverse) {
+        precise float values[32];
+        [[unroll]] for (int patch_id = 0; patch_id < 32; ++patch_id) values[patch_id] = cube[cube_index(patch_id, thread / 16, thread % 16)];
+        haar_line32(values, false);
+        [[unroll]] for (int patch_id = 0; patch_id < 32; ++patch_id) cube[cube_index(patch_id, thread / 16, thread % 16)] = values[patch_id];
+        barrier();
+    }
+}
+
+float weight_from_sum(float value, int thread) {
+    // Reference coefficients are dead here. Reuse cube for exactly the
+    // 256-thread reduction tree used by group_shape.comp.
+    cube[thread] = value;
+    barrier();
+    [[unroll]] for (int half_length = 128; half_length > 0; half_length >>= 1) {
+        if (thread < half_length) cube[thread] += cube[thread + half_length];
+        barrier();
+    }
+    const float weight = 1.0f / max(cube[0], 1e-12f);
+    barrier();
+    return weight;
+}
+
+void main() {
+    const int group = int(gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x);
+    if (group >= pc.batch) return;
+    const int thread = int(gl_LocalInvocationID.x);
+    const int count = min(Counts(pc.counts).c[group], 32);
+    const uint64_t gain_address = pc.scratch + uint64_t(group) * 65536ul;
+    load_cube(pc.ref, group, count, thread);
+    transform_cube(false, thread);
+    const float sigma2 = kScale * kScale * pc.sigma * pc.sigma;
+    precise float sum = 0.0f;
+    for (int patch_id = 0; patch_id < 32; ++patch_id) {
+        const int index = patch_id * 256 + thread;
+        precise float reference = cube[cube_index(patch_id, thread / 16, thread % 16)];
+        float gain = 1.0f;
+        if (index != 0) {
+            precise float square = reference * reference;
+            gain = square + sigma2 > 0.0f ? square / (square + sigma2) : 0.0f;
+        }
+        GainCells(gain_address).v[index] = gain;
+        sum = fma(gain, gain, sum);
+    }
+    memoryBarrierBuffer();
+    barrier();
+    const float weight = weight_from_sum(sum, thread);
+    load_cube(pc.src, group, count, thread);
+    transform_cube(false, thread);
+    for (int patch_id = 0; patch_id < 32; ++patch_id) {
+        cube[cube_index(patch_id, thread / 16, thread % 16)] *= GainCells(gain_address).v[patch_id * 256 + thread];
+    }
+    barrier();
+    transform_cube(true, thread);
+    for (int patch_id = 0; patch_id < count; ++patch_id) {
+        const Match match = Matches(pc.matches).m[group * 32 + patch_id];
+        const int slice = fixed_slice(pc.fused, match.t);
+        if (slice < 0) continue;
+        const int64_t cell = int64_t(slice) * pc.fused.slice_step +
+            int64_t(match.y + thread / 16) * pc.fused.pitch + match.x + thread % 16;
+        fixed_add(pc.fused.num, cell, weight * (cube[cube_index(patch_id, thread / 16, thread % 16)] * kUnscale));
+        if (thread == 0) fixed_add(pc.fused.den, cell, weight);
+    }
+}

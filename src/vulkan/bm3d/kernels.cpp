@@ -70,7 +70,14 @@ bool warp_gains_global(int block, int group, bool wiener, std::uint32_t shared) 
     return wiener && block == 16 && group == 16 && warp_shared_bytes(block, group, false) <= shared;
 }
 
+// The dedicated CTA uses exactly its 8192-float cube as shared storage.
+// Preserve the existing warp fallback if a device exposes less capacity.
+bool large_basic_serves(int block, int group, bool wiener, std::uint32_t shared) {
+    return block == 16 && group == 32 && !wiener && shared >= 8192u * sizeof(float);
+}
+
 bool warp_serves(int block, int group, bool wiener, std::uint32_t shared) {
+    if (large_basic_serves(block, group, wiener, shared)) return false;
     return warp_shape(block, group, wiener) &&
            (warp_shared_bytes(block, group, wiener) <= shared || warp_gains_global(block, group, wiener, shared));
 }
@@ -89,6 +96,7 @@ bool Bm3dKernels::warp_kernel(int block, int group, bool wiener, std::uint32_t s
 }
 
 std::size_t bm3d_scratch_floats(int block, int group, bool wiener, std::uint32_t shared) {
+    if (large_basic_serves(block, group, wiener, shared)) return 0;
     if (warp_gains_global(block, group, wiener, shared)) return static_cast<std::size_t>(group) * block * block;
     if (warp_serves(block, group, wiener, shared) || cube_bytes(block, group, wiener) <= kCubeSharedBytes) return 0;
     return static_cast<std::size_t>(group) * block * block * (wiener ? 2 : 1);
@@ -110,8 +118,12 @@ const Pipeline& Bm3dKernels::pipeline(int block, int group, bool wiener, bool& w
     const std::uint32_t width = std::clamp<std::uint32_t>(32, caps.min_subgroup_size, caps.max_subgroup_size);
     const bool native = warp && !force_emulation_ && width <= 32 &&
                         device_->support().native_lanes >= static_cast<std::uint32_t>(block);
-    std::string id = std::string(warp ? "bm3d_warp" : "bm3d_shape") + "_b" + std::to_string(block) + "_g" +
-                     std::to_string(group) + (wiener ? "_w" : "_h");
+    const bool large_basic = large_basic_serves(block, group, wiener, caps.shared_memory);
+    const bool large_wiener = block == 16 && group == 32 && wiener && caps.shared_memory >= 8192u * sizeof(float);
+    std::string id = large_wiener  ? "bm3d_large_b16_g32_w"
+                     : large_basic ? "bm3d_large_b16_g32_h"
+                                   : std::string(warp ? "bm3d_warp" : "bm3d_shape") + "_b" + std::to_string(block) +
+                                         "_g" + std::to_string(group) + (wiener ? "_w" : "_h");
     if (warp) id += native ? "_n" : "_e";
     if (warp && warp_gains_global(block, group, wiener, caps.shared_memory)) id += "_gg";
     std::lock_guard lock(mutex_);

@@ -315,6 +315,11 @@ nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_spatial_b8_g8 bm3d/group_warp.comp L
                   DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 SPATIAL_BM3D=1 TOP7_SIDE=19 NY=4)
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_predict_b8_g8 bm3d/group_warp.comp LIGHT
                   DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 JOINT_BM3D=1)
+# Dedicated B16/G32 Basic CTA, including 32 KiB shared-memory devices.
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_large_b16_g32_h bm3d/group_large_basic.comp LIGHT
+                  DEFINES B=16 G=32 WIENER=0)
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_large_b16_g32_w bm3d/group_large_wiener.comp LIGHT
+                  DEFINES B=16 G=32 WIENER=1)
 set(_nss_bm3d_warp 402 404 408 416 432 802 804 808 816 1602 1604 1608 1616)
 set(_nss_bm3d_warp_hard 464 832 1632)
 foreach(_nss_b 1 2 4 8 12 16 32)
