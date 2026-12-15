@@ -417,7 +417,7 @@ __device__ __forceinline__ void uv_pair_weights(float* dm, const NlmTileArgs& a,
 }
 
 template <int TW, int TH, int PIX, int S, bool IMG, bool KEEP, NlmTileMode Mode = NlmTileMode::Generic,
-          int SpatialChannels = 0, int UvRadius = 2>
+          int SpatialChannels = 0, int UvRadius = 2, bool LumaOnly = false>
 __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
     constexpr bool uv = Mode != NlmTileMode::Generic;
     static_assert(!uv || (TW == kUvSide && TH == kUvSide && PIX == 4 && S == 4 && !IMG && !KEEP));
@@ -425,9 +425,11 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
     static_assert(!spatial || (!uv && !IMG && !KEEP && S == 4 && (SpatialChannels == 1 || SpatialChannels == 3)));
     const int radius = spatial ? 0 : uv ? UvRadius : a.d;
     const int search = spatial || uv ? 2 : a.a;
-    const auto distance = spatial ? (SpatialChannels == 1 ? NlmDistance::Luma : NlmDistance::Rgb) : a.distance;
-    const int channels = spatial ? SpatialChannels : uv ? 2 : a.channels;
-    const NlmWeight weight_mode = spatial || uv ? NlmWeight::Welsch : a.weight_mode;
+    const auto distance = LumaOnly  ? NlmDistance::Luma
+                          : spatial ? (SpatialChannels == 1 ? NlmDistance::Luma : NlmDistance::Rgb)
+                                    : a.distance;
+    const int channels = LumaOnly ? 1 : spatial ? SpatialChannels : uv ? 2 : a.channels;
+    const NlmWeight weight_mode = LumaOnly || spatial || uv ? NlmWeight::Welsch : a.weight_mode;
     constexpr int NT = TW * TH / PIX;
     extern __shared__ __align__(16) float shared[];
     const int tid = threadIdx.x;
@@ -511,17 +513,21 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
                             if (inside[k]) u4[k] = weight_load[maps + y[k] * width + x[k]];
                         }
                     } else {
-                        tile_weights<NT, S, IMG, Mode>(dm, hs, wt, img, bwd_img, center, bwd, a.distance, ox, oy, s,
-                                                 weight_mode, a.h2_inv_norm, width, height, x0, y0, x1, y1, tid,
-                                                 interior, stride, origin, plane);
+                        tile_weights<NT, S, IMG, Mode>(dm, hs, wt, img, bwd_img, center, bwd, distance, ox, oy, s,
+                                                       weight_mode, a.h2_inv_norm, width, height, x0, y0, x1, y1, tid,
+                                                       interior, stride, origin, plane);
                         for (int k = 0; k < PIX; ++k) {
                             if (inside[k]) u4[k] = wt[(y[k] - y0) * (x1 - x0 + 1) + x[k] - x0];
                         }
                     }
-                    tile_weights<NT, S, IMG, Mode>(dm, hs, wt, fwd_img, img, fwd, center, a.distance, ox, oy, s,
-                                             weight_mode, a.h2_inv_norm, width, height, qx0, qy0, qx1, qy1, tid,
-                                             interior, stride, origin, plane,
-                                             weight_save ? weight_save + maps : nullptr);
+                    // Store only when the translated tile intersects the image.
+                    // A fully clamped tile otherwise writes a neighbour's edge.
+                    // The current frame still consumes its local clamped weights.
+                    const bool owns_map = x1 >= ox && y1 >= oy && x0 - ox < width && y0 - oy < height;
+                    tile_weights<NT, S, IMG, Mode>(dm, hs, wt, fwd_img, img, fwd, center, distance, ox, oy, s,
+                                                   weight_mode, a.h2_inv_norm, width, height, qx0, qy0, qx1, qy1, tid,
+                                                   interior, stride, origin, plane,
+                                                   weight_save && owns_map ? weight_save + maps : nullptr);
                     for (int k = 0; k < PIX; ++k) {
                         if (!inside[k]) continue;
                         const int mx = clampi(x[k] - ox, 0, width - 1), my = clampi(y[k] - oy, 0, height - 1);
@@ -608,6 +614,308 @@ constexpr long long kTileSharedBytes = 48 * 1024;
 // Patch radii with a kernel of their own (the box sums unroll).
 constexpr int kTileFixedS = 8;
 
+// The spatial and temporal luma paths use the same FP32 order as tile_weights.
+// Four neighboring outputs reuse a contiguous 4 + 2*S row. Every input
+// pointer is on a four-float boundary. Padded elements are never reduced.
+template <int S>
+__device__ __forceinline__ float4 horizontal_four(const float4* input) {
+    constexpr int quads = (4 + 2 * S + 3) / 4;
+    float vals[4 * quads];
+#pragma unroll
+    for (int j = 0; j < quads; j++) {
+        const float4 b = input[j];
+        vals[4 * j] = b.x;
+        vals[4 * j + 1] = b.y;
+        vals[4 * j + 2] = b.z;
+        vals[4 * j + 3] = b.w;
+    }
+    float sums[4] = {};
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+#pragma unroll
+        for (int j = 0; j < 2 * S + 1; j++) sums[k] += vals[k + j];
+    }
+    return make_float4(sums[0], sums[1], sums[2], sums[3]);
+}
+
+// A uniform strategy across radii. Reserve the smallest four-wide search
+// bucket covering a, but visit only actual offsets. Both directions share
+// the central plane. Clamp p and then p+o separately at the image edge.
+template <int Limit, int S, int TH>
+__global__ void __launch_bounds__(32 * TH / 2, 2) spatial_luma_tile(NlmTileArgs a) {
+    constexpr int tw = 32, pix = 2, nt = tw * TH / pix;
+    constexpr int halo = Limit + S, iw = tw + 2 * halo, ih = TH + 2 * halo;
+    constexpr int rw = tw + Limit, rh = TH + Limit, dw = rw + 2 * S, dh = rh + 2 * S;
+    constexpr int dp = map_pitch(dw);
+    static_assert(rw % 4 == 0 && rh % 4 == 0);
+    extern __shared__ __align__(16) float shared[];
+    float *const image = shared, *const dm = image + iw * ih, *const hs = dm + dp * dh, *const wt = hs + rw * dh;
+    const int tid = threadIdx.x, w = a.width, h = a.height, x0 = int(blockIdx.x) * tw, y0 = int(blockIdx.y) * TH;
+    const bool inside = x0 >= halo && y0 >= halo && x0 + tw + halo <= w && y0 + TH + halo <= h;
+    for (int e = tid; e < iw * ih; e += nt) {
+        int x = clampi(x0 - halo + e % iw, 0, w - 1), y = clampi(y0 - halo + e / iw, 0, h - 1);
+        image[e] = a.src[0].p[0][y * w + x];
+    }
+    if constexpr (dp > dw) {
+        if (tid < dh) dm[tid * dp + dw] = dm[tid * dp + dw + 1] = 0.f;
+    }
+    __syncthreads();
+    float acc[pix] = {}, weight[pix] = {}, highest[pix] = {FLT_EPSILON, FLT_EPSILON};
+    for (int oy = -a.a; oy <= 0; oy++)
+        for (int ox = -a.a; ox <= (oy == 0 ? -1 : a.a); ox++) {
+            const int delta = oy * iw + ox, sx = max(ox, 0);
+            for (int e = tid; e < dw * dh; e += nt) {
+                const int row = e / dw, col = e % dw;
+                int at = Limit * (iw + 1) - sx + row * iw + col;
+                if (!inside) {
+                    const int px = clampi(x0 + col - S - sx, 0, w - 1) - x0;
+                    const int py = clampi(y0 + row - S, 0, h - 1) - y0;
+                    at = (py + halo) * iw + px + halo;
+                }
+                const float v = image[at] - image[at + delta];
+                dm[row * dp + col] = 3.f * v * v;
+            }
+            __syncthreads();
+            for (int e = tid; e < (rw / 4) * dh; e += nt) {
+                const float4* first = reinterpret_cast<const float4*>(dm + (e / (rw / 4)) * dp) + e % (rw / 4);
+                reinterpret_cast<float4*>(hs)[e] = horizontal_four<S>(first);
+            }
+            __syncthreads();
+            for (int e = tid; e < rw * (rh / 4); e += nt) {
+                const int first = (4 * (e / rw)) * rw + e % rw;
+                float val[4 + 2 * S];
+#pragma unroll
+                for (int k = 0; k < 4 + 2 * S; k++) val[k] = hs[first + k * rw];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float sum = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 2 * S + 1; j++) sum += val[k + j];
+                    wt[first + k * rw] = fast_exp(-sum * a.h2_inv_norm);
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int p = 0; p < pix; p++) {
+                const int x = (tid + p * nt) % tw, y = (tid + p * nt) / tw;
+                if (x0 + x >= w || y0 + y >= h) continue;
+                const int mx = inside ? x - ox : clampi(x0 + x - ox, 0, w - 1) - x0;
+                const int my = inside ? y - oy : clampi(y0 + y - oy, 0, h - 1) - y0;
+                const float u = wt[y * rw + x + sx], v = wt[my * rw + mx + sx];
+                weight[p] += u + v;
+                highest[p] = fmaxf(fmaxf(u, v), highest[p]);
+                const int here = (y + halo) * iw + x + halo;
+                acc[p] += __fmaf_rn(u, image[here + delta], __fmul_rn(v, image[here - delta]));
+            }
+            // dm, hs and wt do not alias. The next dm barrier protects wt.
+        }
+#pragma unroll
+    for (int p = 0; p < pix; p++) {
+        const int x = (tid + p * nt) % tw, y = (tid + p * nt) / tw;
+        if (x0 + x >= w || y0 + y >= h) continue;
+        const float mul = a.wref * highest[p];
+        a.out[0][(y + y0) * w + x + x0] = (mul * image[(y + halo) * iw + x + halo] + acc[p]) / (mul + weight[p]);
+    }
+}
+
+template <int Limit, int S>
+bool launch_spatial_luma(const NlmTileArgs& a, cudaStream_t stream) {
+    constexpr auto bytes = [](int th) {
+        return (tile_floats(32, th, Limit, S) + (32 + 2 * (Limit + S)) * (th + 2 * (Limit + S))) * sizeof(float);
+    };
+    constexpr int th = bytes(32) <= kTileSharedBytes ? 32 : bytes(24) <= kTileSharedBytes ? 24 : 16;
+    if constexpr (bytes(th) <= kTileSharedBytes) {
+        const dim3 grid((a.width + 31) / 32, (a.height + th - 1) / th);
+        spatial_luma_tile<Limit, S, th><<<grid, 32 * th / 2, bytes(th), stream>>>(a);
+        NSS_CUDA_CHECK_LAUNCH();
+        return true;
+    }
+    return false;
+}
+
+// The two ordered shifts at an interior pixel use the identical set of center taps.
+// For a = (ox, oy), p - a remains in the image over the entire patch. Rebase
+// D(next(p-a), center(p)) on p, so neither a shifted weight table nor a
+// separate pass for the symmetric displacement is needed.
+template <int S, bool Stage>
+__global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a) {
+    constexpr int PIX = 4;
+    const int reach = a.a + S;
+    // The mirrored patch on the border clamps before applying o. Keep the
+    // original tile there, including the order of the two clamped distances.
+    if (!blockIdx.x || !blockIdx.y || (int(blockIdx.x) + 1) * 32 + reach > a.width ||
+        (int(blockIdx.y) + 1) * 32 + reach > a.height) {
+        tile_body<32, 32, PIX, S, false, false, NlmTileMode::Generic, 0, 2, true>(a);
+        return;
+    }
+    constexpr int nt = 1024 / PIX, side = 32 + 2 * S, dp = map_pitch(side);
+    constexpr int taps = 2 * S + 1, area = dp * side, hsize = 32 * side;
+    constexpr int count = (side * side + nt - 1) / nt;
+    extern __shared__ __align__(16) float shared[];
+    float* const dm = shared;
+    float* const hs = shared + 2 * area;
+    float* const images = hs + 2 * hsize;
+    const int x0 = (int(blockIdx.x)) * 32, y0 = (int(blockIdx.y)) * 32;
+    const int lane = threadIdx.x % 32, tid = threadIdx.x, row = (tid / 32) * PIX;
+    const int amax = a.a, w = a.width, radius = a.d;
+    const int iw = 32 + 2 * reach, len = iw * iw;
+    const int base = (y0 - S) * w + x0 - S, first = (y0 - reach) * w + x0 - reach;
+    const float* const center = a.src[radius].p[0];
+    float cached[count];
+#pragma unroll
+    for (int j = 0; j < count; ++j) {
+        const int e = tid + j * nt;
+        cached[j] = e < side * side ? center[base + (e / side) * w + (e % side)] : 0.f;
+    }
+    float highest[PIX], sum[PIX] = {}, den[PIX] = {};
+#pragma unroll
+    for (int k = 0; k < PIX; k++) highest[k] = FLT_EPSILON;
+    if constexpr (dp > side) {
+        if (tid < 2 * side) dm[tid * dp + side] = dm[tid * dp + side + 1] = 0.f;
+    }
+    for (int i = 0; i < radius; ++i) {
+        const float *prev = a.src[i].p[0], *next = a.src[2 * radius - i].p[0];
+        if constexpr (Stage) {
+            for (int e = tid; e < len; e += nt) {
+                int y = element_row(e, 1.f / float(iw)), at = first + e + y * (w - iw);
+                images[e] = prev[at];
+                images[e + len] = next[at];
+            }
+            __syncthreads();
+        }
+        const float* const bwd = Stage ? images : prev;
+        const float* const fwd = Stage ? images + len : next;
+        const int stride = Stage ? iw : w;
+        const int top = Stage ? (reach - S) * (stride + 1) : base;
+        for (int oy = -amax; oy <= amax; ++oy) {
+            for (int ox = -amax; ox <= amax; ++ox) {
+                const int shift = oy * stride + ox;
+#pragma unroll
+                for (int j = 0; j < count; ++j) {
+                    const int e = tid + j * nt;
+                    if (e < side * side) {
+                        const int y = e / side, x = e % side, idx = top + y * stride + x;
+                        float b = cached[j] - bwd[idx + shift], f = fwd[idx - shift] - cached[j];
+                        dm[y * dp + x] = 3.f * b * b;
+                        dm[area + y * dp + x] = 3.f * f * f;
+                    }
+                }
+                __syncthreads();
+                for (int e = tid; e < 2 * hsize / 4; e += nt) {
+                    const float4* input = reinterpret_cast<const float4*>(dm) + (e / 8) * (dp / 4) + e % 8;
+                    reinterpret_cast<float4*>(hs)[e] = horizontal_four<S>(input);
+                }
+                __syncthreads();
+                float weights[2][PIX];
+#pragma unroll
+                for (int dir = 0; dir < 2; dir++) {
+                    float val[2 * S + PIX];
+#pragma unroll
+                    for (int j = 0; j < 2 * S + PIX; j++) val[j] = hs[dir * hsize + (row + j) * 32 + lane];
+#pragma unroll
+                    for (int k = 0; k < PIX; k++) {
+                        float box = 0.f;
+#pragma unroll
+                        for (int j = 0; j < taps; j++) box += val[k + j];
+                        weights[dir][k] = fast_exp(-box * a.h2_inv_norm);
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < PIX; k++) {
+                    const float u = weights[0][k], v = weights[1][k];
+                    const int here = top + (S + row + k) * stride + S + lane;
+                    highest[k] = fmaxf(fmaxf(u, v), highest[k]);
+                    sum[k] += __fmaf_rn(u, bwd[here + shift], __fmul_rn(v, fwd[here - shift]));
+                    den[k] += u + v;
+                }
+                // dm and hs are disjoint. The next dm -> hs barrier protects
+                // this read of hs before the next horizontal write.
+            }
+        }
+        // The previous pair is still needed by other warps until here.
+        __syncthreads();
+    }
+    float* const spatialHs = dm + (map_pitch(32 + amax) + map_pitch(2 * S)) * (32 + amax + 2 * S);
+    float* const wt = spatialHs + map_pitch(32 + amax) * (32 + amax + 2 * S);
+    const auto& planes = a.src[radius];
+    for (int oy = -amax; oy <= 0; oy++)
+        for (int ox = -amax; ox <= amax; ox++) {
+            if (oy == 0 && ox >= 0) break;
+            const int x = x0 - max(0, ox), rw = 32 + abs(ox);
+            tile_weights<nt, S, false, NlmTileMode::Generic>(
+                dm, spatialHs, wt, nullptr, nullptr, planes, planes, NlmDistance::Luma, ox, oy, S, NlmWeight::Welsch,
+                a.h2_inv_norm, w, a.height, x, y0, x + rw - 1, y0 + 31 - oy, tid, true, w, 0, 0);
+#pragma unroll
+            for (int k = 0; k < PIX; k++) {
+                const int at = (y0 + row + k) * w + x0 + lane, p = (row + k) * rw + lane + x0 - x;
+                const float u = wt[p], v = wt[p - oy * rw - ox];
+                highest[k] = fmaxf(fmaxf(u, v), highest[k]);
+                sum[k] += __fmaf_rn(u, center[at + oy * w + ox], __fmul_rn(v, center[at - oy * w - ox]));
+                den[k] += u + v;
+            }
+        }
+#pragma unroll
+    for (int k = 0; k < PIX; k++) {
+        int at = (y0 + row + k) * w + x0 + lane;
+        float wc = a.wref * highest[k];
+        a.out[0][at] = (wc * center[at] + sum[k]) / (wc + den[k]);
+    }
+}
+
+template <int S>
+bool try_luma_tile_s(const NlmTileArgs& a, cudaStream_t stream) {
+    if (a.d == 0) {
+        if (a.a <= 4) return launch_spatial_luma<4, S>(a, stream);
+        if (a.a <= 8) return launch_spatial_luma<8, S>(a, stream);
+        if (a.a <= 12) return launch_spatial_luma<12, S>(a, stream);
+        if (a.a <= 16) return launch_spatial_luma<16, S>(a, stream);
+        if (a.a <= 20) return launch_spatial_luma<20, S>(a, stream);
+        return false;
+    }
+    if (!nlm_paired_luma(a.width, a.height, a.a, S) || a.weight_load || a.weight_save) return false;
+    constexpr int side = 32 + 2 * S;
+    constexpr int pair = 2 * side * (map_pitch(side) + 32);
+    const int iw = 32 + 2 * (a.a + S);
+    const int stage = pair + 2 * iw * iw;
+    const long long spatial = tile_floats(32, 32, a.a, S);
+    const dim3 grid((a.width + 31) / 32, (a.height + 31) / 32);
+    if (stage * sizeof(float) <= kTileSharedBytes) {
+        temporal_luma_tile<S, true><<<grid, 256, (stage > spatial ? stage : spatial) * sizeof(float), stream>>>(a);
+    } else {
+        temporal_luma_tile<S, false><<<grid, 256, (pair > spatial ? pair : spatial) * sizeof(float), stream>>>(a);
+    }
+    NSS_CUDA_CHECK_LAUNCH();
+    return true;
+}
+bool try_luma_tile(const NlmTileArgs& a, cudaStream_t stream) {
+    if (a.mode != NlmTileMode::Generic || a.channels != 1 || a.distance != NlmDistance::Luma ||
+        a.weight_mode != NlmWeight::Welsch)
+        return false;
+    for (int i = 0; i <= 2 * a.d; i++)
+        if (a.src[i].p[0] != a.ref[i].p[0]) return false;
+    switch (a.s) {
+        case 1:
+            return try_luma_tile_s<1>(a, stream);
+        case 2:
+            return try_luma_tile_s<2>(a, stream);
+        case 3:
+            return try_luma_tile_s<3>(a, stream);
+        case 4:
+            return try_luma_tile_s<4>(a, stream);
+        case 5:
+            return try_luma_tile_s<5>(a, stream);
+        case 6:
+            return try_luma_tile_s<6>(a, stream);
+        case 7:
+            return try_luma_tile_s<7>(a, stream);
+        case 8:
+            return try_luma_tile_s<8>(a, stream);
+
+        default:
+            return false;
+    }
+}
+
 template <int TW, int TH, int PIX, int S>
 void launch_shape_s(const NlmTileArgs& args, cudaStream_t stream) {
     const dim3 grid((args.width + TW - 1) / TW, (args.height + TH - 1) / TH);
@@ -685,7 +993,16 @@ bool nlm_tile_supported(int d, int a, int s) {
            tile_floats(kTileWidth, kTileHeight, a, s) * static_cast<long long>(sizeof(float)) <= kTileSharedBytes;
 }
 
+bool nlm_paired_luma(int width, int height, int a, int s) {
+    // The image needs at least one full interior tile and the generic
+    // border must fit in the standard 48 KiB shared-memory allocation.
+    const int reach = a + s;
+    return s >= 1 && s <= kTileFixedS && reach <= 32 && width >= 64 + reach && height >= 64 + reach &&
+           nlm_tile_supported(1, a, s);
+}
+
 void nlm_tile(const NlmTileArgs& args, cudaStream_t stream) {
+    if (try_luma_tile(args, stream)) return;
     if (args.mode == NlmTileMode::Generic && args.d == 0 && args.a == 2 && args.s == 4 &&
         args.weight_mode == NlmWeight::Welsch &&
         (args.distance == NlmDistance::Luma || args.distance == NlmDistance::Rgb)) {

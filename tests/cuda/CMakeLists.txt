@@ -48,6 +48,12 @@ if(NOT Python3_Interpreter_FOUND)
   return()
 endif()
 
+# Exhaustive interval check for shifted NLM map writes, including wholly
+# out-of-bounds tiles that would otherwise race on a clamped border.
+add_test(NAME test_cuda_nlm_map_ownership
+         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_map_ownership.py")
+set_tests_properties(test_cuda_nlm_map_ownership PROPERTIES LABELS cuda)
+
 set(NSS_CUDA_PLUGIN "$<TARGET_FILE:nss_cuda>")
 set(_format16_args --plugin "${NSS_CUDA_PLUGIN}" --ns nss_cuda)
 if(TARGET nss)
