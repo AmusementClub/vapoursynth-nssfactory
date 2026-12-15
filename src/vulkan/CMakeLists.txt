@@ -223,8 +223,8 @@ foreach(_nss_emu 0 1)
                     match_lane_b8_l8_c1_p_${_nss_layer}_pair2_seed common/match_lane.comp
                     DEFINES B=8 L=8 C=1 PREDICTIVE=1 PS2=1 PAIR2=1 SEEDED=1 MATCH_WARPS=8 WARP_EMULATED=${_nss_emu})
 endforeach()
-# Exact column-reuse matching for one-channel spatial searches. CPT is step + 1,
-# the number of 128-reference segments a thread covers. B12/B16 group 8 uses
+# Non-paired column matchers keep existing shader IDs with suffix step + 1.
+# Each invocation owns step columns including apron work. B12/B16 group 8 uses
 # the paired layout of the eight-lane matcher; B4 step 2, B12 step 3 and B16
 # group 32 stay out (B16 group 8 step 3 also uses square), and get no shaders.
 foreach(_nss_b 4 8 12 16)
@@ -239,8 +239,9 @@ foreach(_nss_b 4 8 12 16)
       if((_nss_b EQUAL 4 AND _nss_cpt EQUAL 3) OR (_nss_b EQUAL 12 AND _nss_cpt EQUAL 4))
         continue()
       endif()
+      math(EXPR _nss_step "${_nss_cpt} - 1")
       nss_vk_add_shader(NSS_VK_SPIRV_SOURCES match_column_b${_nss_b}_k${_nss_k}_c${_nss_cpt} common/match_column.comp
-                        DEFINES B=${_nss_b} K=${_nss_k} CPT=${_nss_cpt})
+                        DEFINES B=${_nss_b} K=${_nss_k} CPT=${_nss_step})
     endforeach()
   endforeach()
 endforeach()

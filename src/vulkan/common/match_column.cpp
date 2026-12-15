@@ -46,7 +46,12 @@ void ColumnMatcher::spatial(VkCommandBuffer commands, VkDeviceAddress plane, con
     if (ref_count <= 0 || !spatial_match_column_takes(g, grid)) return;
     const int row_first = ref_begin / grid.nx;
     const int row_last = (ref_begin + ref_count - 1) / grid.nx;
-    const int segs = (grid.nx + 127) / 128;
+    // Paired columns retain the original 128-reference layout. Otherwise
+    // one workgroup reads exactly step columns per invocation. The remaining
+    // lanes own the right apron, including a clamped final x coordinate.
+    const bool pair = g.group == 8 && (g.block == 12 || g.block == 16);
+    const int outputs = pair ? 128 : 32 - (g.block - 1) / grid.step;
+    const int segs = (grid.nx + outputs - 1) / outputs;
     const int blocks = (row_last - row_first + 1) * segs;
     ColumnPush p{};
     p.source = plane;
