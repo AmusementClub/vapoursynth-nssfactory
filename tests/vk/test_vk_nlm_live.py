@@ -138,6 +138,13 @@ def main():
     ])
     if args.quick:
         cases = [cases[0], cases[5], cases[7], cases[9]]
+    # Three valid columns in the final 32-wide tile. Check both the
+    # spatial and paired paths with the last four-way sum incomplete.
+    clipped = make_clip(core, vs.GRAYS, 99, 83, 74, length=5)
+    cases.extend([
+        ("clipped spatial rows", clipped, dict(d=0, a=5, s=3, h=5.0)),
+        ("clipped paired rows", clipped, dict(d=2, a=4, s=3, h=5.0)),
+    ])
     failures, worst, count = [], float("inf"), 0
     for label, clip, kw in cases:
         cpu = core.nss.NLM(clip, **kw)

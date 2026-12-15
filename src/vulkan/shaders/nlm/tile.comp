@@ -400,6 +400,15 @@ void main() {
     const uint hs = dm + uint((map_pitch(TW + a) + map_pitch(2 * s)) * (TH + a + 2 * s));
     const uint wt = hs + uint(map_pitch(TW + a) * (TH + a + 2 * s));
 
+#if S >= 0
+    // tile_rows evaluates four adjacent sums even on clipped rows. The
+    // active width and row pitch vary with the displacement, so initialize
+    // the entire distance region once before writing the first map.
+    for (uint i = uint(tid); i < hs; i += uint(NT)) smem[i] = 0.0f;
+    memoryBarrierShared();
+    barrier();
+#endif
+
     int x[PIX], y[PIX];
     bool inside[PIX];
     float weight[PIX], max_weight[PIX], sum0[PIX], sum1[PIX], sum2[PIX];
