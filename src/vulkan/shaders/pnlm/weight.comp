@@ -63,6 +63,8 @@ void main() {
     }
     memoryBarrierShared();
     barrier();
-    const int s = tid / WARP_L;
-    weigh(sk[s], s, r0 + s, pr, pc.est, tid % WARP_L);
+    // Match ownership uses the raster tile above. Weighing follows the warp layer.
+    const int owner = w_index();
+    const int s = owner / WARP_L;
+    weigh(sk[s], s, r0 + s, pr, pc.est, owner % WARP_L);
 }
