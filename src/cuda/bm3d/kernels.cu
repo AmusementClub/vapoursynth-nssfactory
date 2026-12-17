@@ -620,16 +620,8 @@ void launch_warp(const Bm3dGroupArgs& args, cudaStream_t stream) {
     }
 }
 
-template <int B, int G>
-void launch_warp_hard(const Bm3dGroupArgs& args, cudaStream_t stream) {
-    launch_warp_stage<B, G, false>(args, stream);
-}
-
-// The shapes the warp kernel serves. Each was admitted on a paired
-// measurement against the block kernel. Up to 128 samples per lane it wins
-// for both stages. At 256 the kernel uses every register and spills a little:
-// the hard-threshold stage still wins, the Wiener stage only for 16 / 16.
-// At 512 samples per lane (8 / 64) it loses, except 16 / 32.
+// Original warp class. Cooperative dispatch also uses this to preserve
+// transform order and the aggregation policy, even when it replaces a warp.
 constexpr bool warp_serves(int block, int group, bool wiener) {
     switch (block * 100 + group) {
     case 402: case 404: case 408: case 416: case 432:
@@ -1087,13 +1079,15 @@ bool launch_warps(const Bm3dGroupArgs& args, cudaStream_t stream) {
     if (!warp_serves(args.block, args.group, args.ref != nullptr)) return false;
     switch (args.block * 100 + args.group) {
 #define NSS_WARP(B, G) case B * 100 + G: launch_warp<B, G>(args, stream); return true;
-#define NSS_WARP_HARD(B, G) case B * 100 + G: launch_warp_hard<B, G>(args, stream); return true;
+    // Above 128 samples per lane the cooperative Basic kernel always
+    // fits. Only Wiener still reaches the warp dispatch for these shapes.
     NSS_WARP(4, 2) NSS_WARP(4, 4) NSS_WARP(4, 8) NSS_WARP(4, 16) NSS_WARP(4, 32)
     NSS_WARP(8, 2) NSS_WARP(8, 4) NSS_WARP(8, 8) NSS_WARP(8, 16)
-    NSS_WARP(16, 2) NSS_WARP(16, 4) NSS_WARP(16, 8) NSS_WARP(16, 16)
-    NSS_WARP_HARD(4, 64) NSS_WARP_HARD(8, 32) NSS_WARP_HARD(16, 32)
+    NSS_WARP(16, 2) NSS_WARP(16, 4) NSS_WARP(16, 8)
+    case 1616:
+        launch_warp_stage<16, 16, true>(args, stream);
+        return true;
 #undef NSS_WARP
-#undef NSS_WARP_HARD
     default: return false;
     }
 }
@@ -1108,9 +1102,8 @@ std::size_t bm3d_scratch_floats(int block, int group, bool wiener) {
 }
 
 bool bm3d_fuses(int block, int group, bool wiener) {
-    // Admitted on paired measurements against ordered aggregation. The block
-    // kernel fuses whenever its cube is staged in shared memory. The warp
-    // kernel fuses except 16 / 32 (512 samples per lane: no registers left).
+    // Preserve master's aggregation order for bitwise compatibility.
+    // B16/G32 intentionally stays unfused even with cooperative filtering.
     if (!warp_serves(block, group, wiener)) return cube_bytes(block, group, wiener) <= kCubeSharedBytes;
     return block * 100 + group != 1632;
 }
