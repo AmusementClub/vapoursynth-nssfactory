@@ -1149,7 +1149,39 @@ void da3d_fill_tables(float* host) {
     }
 }
 
-void da3d_run(const Da3dUnit* units, int count, const Da3dTables& tables, void* work, std::size_t work_bytes,
+Da3dTile da3d_configure_tile(int device, bool joint) {
+    auto configure = [](auto kernel, std::size_t smem) {
+        NSS_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+    };
+    const std::size_t full = 4 * kShared * sizeof(float), compact = 2 * kShared * sizeof(float);
+    // One channel keeps two buffers and 256 threads. Joint RGB uses four
+    // buffers when the actual kernel and device can accommodate them.
+    if (joint) {
+        int optin = 0;
+        NSS_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+        auto fits = [&](auto kernel, std::size_t dynamic) {
+            cudaFuncAttributes attr{};
+            NSS_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+            // The device attribute already excludes reserved capacity. Count
+            // this kernel's static allocation once, including compiler storage.
+            return optin >= 0 && da3d_shared_fits(attr.sharedSizeBytes, dynamic, static_cast<std::size_t>(optin));
+        };
+        if (fits(da3d_tile_kernel<3, 512, 1, false>, full)) {
+            configure(da3d_tile_kernel<3, 512, 1, false>, full);
+            return Da3dTile::JointFull;
+        } else if (fits(da3d_tile_kernel<3, 512, 1, true>, compact)) {
+            configure(da3d_tile_kernel<3, 512, 1, true>, compact);
+            return Da3dTile::JointCompact;
+        } else {
+            throw std::runtime_error("nss_cuda: DA3D joint RGB exceeds this device's opt-in shared-memory capacity");
+        }
+    } else {
+        configure(da3d_tile_kernel<1, 256, 2, true>, compact);
+        return Da3dTile::Single;
+    }
+}
+
+void da3d_run(Da3dTile tile, const Da3dUnit* units, int count, const Da3dTables& tables, void* work, std::size_t work_bytes,
               unsigned long long* stats_device, cudaStream_t stream) {
     if (count < 1 || count > 3 || (count > 1 && units[0].channels != 1))
         throw std::invalid_argument("nss_cuda: DA3D takes one joint unit or up to three planes");
@@ -1205,33 +1237,11 @@ void da3d_run(const Da3dUnit* units, int count, const Da3dTables& tables, void* 
     if (work_bytes < offset) throw std::invalid_argument("nss_cuda: DA3D work buffer too small");
     NSS_CUDA_CHECK(cudaMemsetAsync(stats_device, 0, 2 * sizeof(unsigned long long), stream));
     const unsigned blocks = static_cast<unsigned>(set.first[count]);
-    auto launch = [&](auto kernel, int threads, std::size_t smem) {
-        NSS_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-        kernel<<<blocks, threads, smem, stream>>>(set);
-    };
-    const std::size_t full = 4 * kShared * sizeof(float), compact = 2 * kShared * sizeof(float);
-    // One channel keeps two buffers and 256 threads. Joint RGB uses four
-    // buffers when the actual kernel and device can accommodate them.
-    if (C == 3) {
-        int device = 0, optin = 0;
-        NSS_CUDA_CHECK(cudaGetDevice(&device));
-        NSS_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-        auto fits = [&](auto kernel, std::size_t dynamic) {
-            cudaFuncAttributes attr{};
-            NSS_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
-            // The device attribute already excludes reserved capacity. Count
-            // this kernel's static allocation once, including compiler storage.
-            return optin >= 0 && da3d_shared_fits(attr.sharedSizeBytes, dynamic, static_cast<std::size_t>(optin));
-        };
-        if (fits(da3d_tile_kernel<3, 512, 1, false>, full)) {
-            launch(da3d_tile_kernel<3, 512, 1, false>, 512, full);
-        } else if (fits(da3d_tile_kernel<3, 512, 1, true>, compact)) {
-            launch(da3d_tile_kernel<3, 512, 1, true>, 512, compact);
-        } else {
-            throw std::runtime_error("nss_cuda: DA3D joint RGB exceeds this device's opt-in shared-memory capacity");
-        }
-    } else {
-        launch(da3d_tile_kernel<1, 256, 2, true>, 256, compact);
+    constexpr std::size_t compact = 2 * kShared * sizeof(float);
+    switch (tile) {
+    case Da3dTile::JointFull: da3d_tile_kernel<3, 512, 1, false><<<blocks, 512, 2 * compact, stream>>>(set); break;
+    case Da3dTile::JointCompact: da3d_tile_kernel<3, 512, 1, true><<<blocks, 512, compact, stream>>>(set); break;
+    case Da3dTile::Single: da3d_tile_kernel<1, 256, 2, true><<<blocks, 256, compact, stream>>>(set); break;
     }
     NSS_CUDA_CHECK_LAUNCH();
     for (int k = 0; k < count; ++k) {
