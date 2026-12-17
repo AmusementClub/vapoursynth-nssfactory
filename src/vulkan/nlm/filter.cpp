@@ -838,7 +838,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         if (limit / static_cast<std::size_t>(d->backend.num_streams) < need) {
             throw std::invalid_argument("nss_vk.NLM: memory_limit_mb is too small for this clip: each of the " +
                                         std::to_string(d->backend.num_streams) + " stream(s) needs at least " +
-                                        std::to_string((need >> 20) + 1) + " MiB");
+                                        std::to_string(1 + ((need - 1) >> 20)) + " MiB");
         }
         if (limit - streams_need < kExtraOutputs * output_bytes) extra_outputs = 0;
     }
