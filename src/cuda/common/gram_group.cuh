@@ -162,9 +162,9 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
         g[lane * N + lane] = triangle[0];
 #pragma unroll
         for (int d = 1; d < N / 2; ++d) {
-            const int col = (lane + d) & (N - 1);
-            g[lane * N + col] = triangle[d];
-            g[col * N + lane] = triangle[d];
+            const int column = (lane + d) & (N - 1);
+            g[lane * N + column] = triangle[d];
+            g[column * N + lane] = triangle[d];
         }
         if (lane < N / 2) {
             g[lane * N + lane + N / 2] = triangle[N / 2];

@@ -351,13 +351,13 @@ __device__ __forceinline__ int predictive_lanes(MatchGeometry g, TemporalWindow 
                     local = scan_pair8<Crop>(plane, g, centers, nc, sub, ref, first_pair);
                 } else if (tw.ps_num <= 2) {
                     unsigned long long runner_up = kLaneEmpty;
-                    const unsigned first = __shfl_sync(kAllLanes, centers, 0, L);
+                    const unsigned first_center = __shfl_sync(kAllLanes, centers, 0, L);
                     for (int i = 0; i < tw.ps_num; ++i) {
                         const unsigned c = __shfl_sync(kAllLanes, centers, i, L);
                         lane_scan<B, L, C, false, true>(
                             plane, g, static_cast<int>(c & 0xffffu), static_cast<int>(c >> 16), tw.ps_range,
-                            tw.ps_range, i < nc, ~0u, lane, ref, local, &runner_up, i ? int(first & 0xffffu) : -65536,
-                            i ? int(first >> 16) : -65536);
+                            tw.ps_range, i < nc, ~0u, lane, ref, local, &runner_up, i ? int(first_center & 0xffffu) : -65536,
+                            i ? int(first_center >> 16) : -65536);
                     }
                     // Every member of a part sees identical SSD bits after the
                     // original XOR tree. Reduce the pair only once per frame.
