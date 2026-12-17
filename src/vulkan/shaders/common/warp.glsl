@@ -89,6 +89,10 @@ uint w_ballot(bool p) {
 #else
 
 int w_lane() { return int(gl_SubgroupInvocationID); }
+// Native ownership follows the full subgroup's logical ordering, not the
+// implementation-dependent mapping of local invocation IDs to subgroup lanes.
+// Pipeline's required-size/full-subgroup contract makes this a dense index.
+int w_index() { return int(gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID); }
 int w_segment() {
     return (w_workgroup() * int(gl_NumSubgroups) + int(gl_SubgroupID)) * (int(gl_SubgroupSize) / WARP_L) +
            w_lane() / WARP_L;

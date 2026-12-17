@@ -95,10 +95,11 @@ __device__ __forceinline__ void lane_reference(const float* plane, const MatchGe
 // With Dedupe a key already held is dropped: a position scanned twice (from
 // two overlapping windows) has the same key both times, and when its first
 // was not kept the second is not either.
-template <int B, int L, int C, bool Dedupe>
+template <int B, int L, int C, bool Dedupe, bool Two = false>
 __device__ __forceinline__ void lane_scan(const float* plane, const MatchGeometry& g, int mx, int my, int lo, int hi,
                                           bool enabled, unsigned skip, int lane, const float* ref,
-                                          unsigned long long& held) {
+                                          unsigned long long& held, unsigned long long* runner_up = nullptr,
+                                          int prior_x = -65536, int prior_y = -65536) {
     const int sub = lane % L;
     constexpr int kCols = kLaneCols<B, L>, kParts = kLaneParts<B, L>, kWidth = kLaneWidth<B, L>;
     // Columns of this lane inside the block, clamped for the reads; `has`
@@ -111,10 +112,18 @@ __device__ __forceinline__ void lane_scan(const float* plane, const MatchGeometr
         column[c] = min(lane_column<B, L>(sub, c), B - 1);
     }
     const int max_x = g.width - B, max_y = g.height - B, last_row = g.height - 1;
-    const int bottom = my + hi;
-    for (int x0 = mx - lo; x0 <= mx + hi; x0 += kParts) {
-        const int x = x0 + sub / kWidth;  // this part's column
-        const bool col_ok = enabled && x >= 0 && x <= max_x && x <= mx + hi;
+    constexpr bool crop = Two && L == 32;
+    // The second window's columns outside the first are visited first. In
+    // a batch wholly within the preceding x interval, visit only the new
+    // rows. A partial batch may repeat entries; the two minima are distinct.
+    for (int j = 0; j <= lo + hi; j += kParts) {
+        const int p = j + sub / kWidth;
+        const int x = crop && mx > prior_x ? mx + hi - p : mx - lo + p;
+        const bool col_ok = enabled && x >= 0 && x <= max_x && p <= lo + hi;
+        const bool covered = crop && j >= abs(mx - prior_x);
+        const int top = covered && my > prior_y ? max(my - lo, prior_y + hi + 1) : my - lo;
+        const int bottom = covered && my <= prior_y ? min(my + hi, prior_y - lo - 1) : my + hi;
+        if (crop && top > bottom) continue;
         const float* col = plane + min(max(x, 0), max_x);
         // v[(ch * kCols + c) * B + slot]: the rows of the current block, as a
         // ring. Before phase i, row y + k is in slot (i + 1 + k) % B for
@@ -122,7 +131,7 @@ __device__ __forceinline__ void lane_scan(const float* plane, const MatchGeometr
         float v[C * kCols * B];
 #pragma unroll
         for (int k = 0; k < B - 1; ++k) {
-            const float* row = col + static_cast<long long>(min(max(my - lo + k, 0), last_row)) * g.pitch;
+            const float* row = col + static_cast<long long>(min(max(top + k, 0), last_row)) * g.pitch;
 #pragma unroll
             for (int ch = 0; ch < C; ++ch) {
                 const float* plane_row = row + (C == 1 ? 0 : ch * g.channel_step);
@@ -130,7 +139,7 @@ __device__ __forceinline__ void lane_scan(const float* plane, const MatchGeometr
                 for (int c = 0; c < kCols; ++c) v[(ch * kCols + c) * B + k + 1] = plane_row[column[c]];
             }
         }
-        int y = my - lo;
+        int y = top;
         while (y <= bottom) {
 #pragma unroll
             for (int i = 0; i < B; ++i) {
@@ -163,19 +172,27 @@ __device__ __forceinline__ void lane_scan(const float* plane, const MatchGeometr
                 const unsigned long long mine =
                     ok ? static_cast<unsigned long long>(min(__float_as_uint(sum), kLaneInfinity)) << 32 | at
                        : kLaneEmpty;
+                if constexpr (Two) {
+                    // Distinct local minima in each part. Repeated windows can
+                    // produce the very same key, but cannot occupy two slots.
+                    *runner_up = mine == held ? *runner_up : min(*runner_up, max(held, mine));
+                    held = min(held, mine);
+                } else {
 #pragma unroll
-                for (int part = 0; part < kParts; ++part) {
-                    const unsigned long long key = kParts == 1 ? mine : __shfl_sync(kAllLanes, mine, part * kWidth, L);
-                    bool enters = key < held;
-                    if constexpr (Dedupe) {
-                        // Every lane takes part in the ballot: not behind `enters`.
-                        const int same = lanes_set<L>(__ballot_sync(kAllLanes, held == key), lane);
-                        enters = enters && same == 0;
-                    }
-                    // Most candidates enter no list: the shift is skipped then.
-                    if (__any_sync(kAllLanes, enters)) {
-                        const unsigned long long pre = __shfl_up_sync(kAllLanes, held, 1, L);
-                        if (enters) held = (sub == 0 || !(key < pre)) ? key : pre;
+                    for (int part = 0; part < kParts; ++part) {
+                        const unsigned long long key =
+                            kParts == 1 ? mine : __shfl_sync(kAllLanes, mine, part * kWidth, L);
+                        bool enters = key < held;
+                        if constexpr (Dedupe) {
+                            // Every lane takes part in the ballot: not behind `enters`.
+                            const int same = lanes_set<L>(__ballot_sync(kAllLanes, held == key), lane);
+                            enters = enters && same == 0;
+                        }
+                        // Most candidates enter no list: the shift is skipped then.
+                        if (__any_sync(kAllLanes, enters)) {
+                            const unsigned long long pre = __shfl_up_sync(kAllLanes, held, 1, L);
+                            if (enters) held = (sub == 0 || !(key < pre)) ? key : pre;
+                        }
                     }
                 }
                 ++y;
@@ -298,9 +315,12 @@ __device__ __forceinline__ int predictive_lanes(MatchGeometry g, TemporalWindow 
     if (seeded) {
         // Lane j takes match j (entry 1 + j, after the reference); only this
         // reference's lanes read or write its entries.
-        const DeviceMatch* centre = out + static_cast<long long>(rr) * g.group;
-        if (sub < counts[rr] - 1 && sub < wanted) {
-            const DeviceMatch m = centre[1 + sub];
+        // A tail group may mirror the source pixels, never another group's
+        // in-place seed. Read the count only on its eventual writer lane.
+        const int own_count = live && sub == 0 ? counts[r] : 0;
+        const int seeds_here = __shfl_sync(kAllLanes, own_count, 0, L);
+        if (live && sub < seeds_here - 1 && sub < wanted) {
+            const DeviceMatch m = out[static_cast<long long>(r) * g.group + 1 + sub];
             held = static_cast<unsigned long long>(__float_as_uint(m.dist)) << 32 | lane_position(m.x, m.y);
         }
     } else {
@@ -329,10 +349,27 @@ __device__ __forceinline__ int predictive_lanes(MatchGeometry g, TemporalWindow 
                 if constexpr (Pair8) {
                     const auto* first_pair = pairs && dt == 1 ? pairs + 2LL * (rr + (sign > 0 ? ref_count : 0)) : nullptr;
                     local = scan_pair8<Crop>(plane, g, centers, nc, sub, ref, first_pair);
-                } else if (tw.ps_num == 1) {
-                    const unsigned c = __shfl_sync(kAllLanes, centers, 0, L);
-                    lane_scan<B, L, C, false>(plane, g, static_cast<int>(c & 0xffffu), static_cast<int>(c >> 16), tw.ps_range,
-                                           tw.ps_range, nc > 0, ~0u, lane, ref, local);
+                } else if (tw.ps_num <= 2) {
+                    unsigned long long runner_up = kLaneEmpty;
+                    const unsigned first_center = __shfl_sync(kAllLanes, centers, 0, L);
+                    for (int i = 0; i < tw.ps_num; ++i) {
+                        const unsigned c = __shfl_sync(kAllLanes, centers, i, L);
+                        lane_scan<B, L, C, false, true>(
+                            plane, g, static_cast<int>(c & 0xffffu), static_cast<int>(c >> 16), tw.ps_range,
+                            tw.ps_range, i < nc, ~0u, lane, ref, local, &runner_up, i ? int(first_center & 0xffffu) : -65536,
+                            i ? int(first_center >> 16) : -65536);
+                    }
+                    // Every member of a part sees identical SSD bits after the
+                    // original XOR tree. Reduce the pair only once per frame.
+#pragma unroll
+                    for (int mask = kLaneWidth<B, L>; mask < L; mask *= 2) {
+                        const auto left = __shfl_xor_sync(kAllLanes, local, mask, L);
+                        const auto right = __shfl_xor_sync(kAllLanes, runner_up, mask, L);
+                        const auto next = min(runner_up, right);
+                        runner_up = local == left ? next : min(next, max(local, left));
+                        local = min(local, left);
+                    }
+                    local = sub == 0 ? local : sub == 1 ? runner_up : kLaneEmpty;
                 } else {
                     for (int i = 0; i < tw.ps_num; ++i) {
                         const unsigned c = __shfl_sync(kAllLanes, centers, i, L);

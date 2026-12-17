@@ -338,8 +338,13 @@ void main() {
     const uint64_t center_plane = Table(MATCH_SOURCE).p[t0];
     lane_reference(center_plane, cx, cy, sub);
 #if SEEDED
-    if (sub < wanted && sub < Counts(pc.counts).c[rr] - 1) {
-        held = key_of(Matches(pc.matches).m[rr * MATCH_GROUP + 1 + sub]);
+    // Read the count only on its writer lane. All lanes participate in
+    // the exchange, but an idle group must not touch the last live seed.
+    int own_count = 0;
+    if (live && sub == 0) own_count = Counts(pc.counts).c[r];
+    const int seeds_here = int(w_shfl(uint(own_count), 0));
+    if (live && sub < wanted && sub < seeds_here - 1) {
+        held = key_of(Matches(pc.matches).m[r * MATCH_GROUP + 1 + sub]);
     }
 #else
     lane_scan(center_plane, cx, cy, pc.lo, pc.hi, true, lane_position(cx, cy), false, held);

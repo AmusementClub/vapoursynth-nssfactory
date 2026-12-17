@@ -110,19 +110,23 @@ constexpr int kStagedGroup = 16;
 // per block: the frame t, the sample y * width + x and the accumulator cell
 // t * slice_step + y * width + x of patch j (beyond the group's n columns,
 // those of its last).
-struct StagedPatches {
-    int t[kStagedGroup];
-    long long at[kStagedGroup];
-    long long cell[kStagedGroup];
+template <int Capacity>
+struct StagedPatchStorage {
+    int t[Capacity];
+    long long at[Capacity];
+    long long cell[Capacity];
     // Lane filter: patch j's first sample in the channel at hand (data and
     // Basic reference planes; stage_channel).
-    const float* data[kStagedGroup];
-    const float* reference[kStagedGroup];
+    const float* data[Capacity];
+    const float* reference[Capacity];
 };
 
+using StagedPatches = StagedPatchStorage<kStagedGroup>;
+
+template <int Capacity>
 __device__ __forceinline__ void stage_patches(const NlhGroupArgs& a, const DeviceMatch* match, int n,
-                                              StagedPatches& p) {
-    for (int j = threadIdx.x; j < kStagedGroup; j += blockDim.x) {
+                                              StagedPatchStorage<Capacity>& p) {
+    for (int j = threadIdx.x; j < Capacity; j += blockDim.x) {
         const DeviceMatch mj = match[min(j, n - 1)];
         const long long at = static_cast<long long>(mj.y) * a.width + mj.x;
         p.t[j] = mj.t;
@@ -133,8 +137,10 @@ __device__ __forceinline__ void stage_patches(const NlhGroupArgs& a, const Devic
 
 // The sample pointers of channel c (the threads of stage_patches' patches,
 // so it needs no barrier after it).
-__device__ __forceinline__ void stage_channel(const NlhGroupArgs& a, int c, bool wiener, StagedPatches& p) {
-    for (int j = threadIdx.x; j < kStagedGroup; j += blockDim.x) {
+template <int Capacity>
+__device__ __forceinline__ void stage_channel(const NlhGroupArgs& a, int c, bool wiener,
+                                              StagedPatchStorage<Capacity>& p) {
+    for (int j = threadIdx.x; j < Capacity; j += blockDim.x) {
         const int plane = p.t[j] * a.nch + c;
         p.data[j] = a.data[plane] + p.at[j];
         if (wiener) p.reference[j] = a.reference[plane] + p.at[j];
@@ -255,7 +261,16 @@ __device__ void haar(float* data, int stride, int n, bool inverse) {
 }
 
 // The same transform with compile-time sizes (kept in registers).
-template <int N>
+// A G32 lane row crosses register-only Haar stages. Keep the rounding
+// after each normalization multiply, as in the original row-matrix path.
+// Existing G16 and fallback kernels retain their current expressions.
+template <bool Rounded>
+__device__ __forceinline__ float haar_product(float value) {
+    if constexpr (Rounded) return __fmul_rn(value, kInvSqrt2);
+    return value * kInvSqrt2;
+}
+
+template <int N, bool Rounded = false>
 __device__ __forceinline__ void haar_fixed(float* data, int stride, bool inverse) {
     float a[N], b[N];
 #pragma unroll
@@ -266,8 +281,8 @@ __device__ __forceinline__ void haar_fixed(float* data, int stride, bool inverse
             const int h = len / 2;
 #pragma unroll
             for (int i = 0; i < h; ++i) {
-                b[i] = (a[2 * i] + a[2 * i + 1]) * kInvSqrt2;
-                b[h + i] = (a[2 * i] - a[2 * i + 1]) * kInvSqrt2;
+                b[i] = haar_product<Rounded>(a[2 * i] + a[2 * i + 1]);
+                b[h + i] = haar_product<Rounded>(a[2 * i] - a[2 * i + 1]);
             }
 #pragma unroll
             for (int i = 0; i < len; ++i) a[i] = b[i];
@@ -278,8 +293,8 @@ __device__ __forceinline__ void haar_fixed(float* data, int stride, bool inverse
             const int h = len / 2;
 #pragma unroll
             for (int i = 0; i < h; ++i) {
-                b[2 * i] = (a[i] + a[h + i]) * kInvSqrt2;
-                b[2 * i + 1] = (a[i] - a[h + i]) * kInvSqrt2;
+                b[2 * i] = haar_product<Rounded>(a[i] + a[h + i]);
+                b[2 * i + 1] = haar_product<Rounded>(a[i] - a[h + i]);
             }
 #pragma unroll
             for (int i = 0; i < len; ++i) a[i] = b[i];
@@ -514,37 +529,49 @@ __global__ void __launch_bounds__(256, 3) filter_fused_kernel(NlhGroupArgs a, in
 // one element each and exchange by shuffles. The forward transform leaves
 // the coefficients permuted over the lanes (lane_index); the inverse takes
 // them from there. Same pairs and operand order as haar_fixed<Q>.
-template <int Q>
+template <int Q, bool Rounded = false>
 __device__ __forceinline__ float lane_forward(float x, int k) {
     const float p = __shfl_xor_sync(0xffffffffu, x, 1);
-    x = ((k & 1) ? p - x : x + p) * kInvSqrt2;
+    x = haar_product<Rounded>((k & 1) ? p - x : x + p);
     if constexpr (Q == 4) {
         const float p2 = __shfl_xor_sync(0xffffffffu, x, 2);
-        if (!(k & 1)) x = ((k & 2) ? p2 - x : x + p2) * kInvSqrt2;
+        if (!(k & 1)) x = haar_product<Rounded>((k & 2) ? p2 - x : x + p2);
     }
     return x;
 }
-template <int Q>
+template <int Q, bool Rounded = false>
 __device__ __forceinline__ float lane_inverse(float x, int k) {
     if constexpr (Q == 4) {
         const float p2 = __shfl_xor_sync(0xffffffffu, x, 2);
-        if (!(k & 1)) x = ((k & 2) ? p2 - x : x + p2) * kInvSqrt2;
+        if (!(k & 1)) x = haar_product<Rounded>((k & 2) ? p2 - x : x + p2);
     }
     const float p = __shfl_xor_sync(0xffffffffu, x, 1);
-    return ((k & 1) ? p - x : x + p) * kInvSqrt2;
+    return haar_product<Rounded>((k & 1) ? p - x : x + p);
 }
 // Coefficient index (along q) that lane k holds after lane_forward.
 template <int Q>
 __device__ __forceinline__ int lane_index(int k) {
     return Q == 4 ? (k == 1 ? 2 : k == 2 ? 1 : k) : k;
 }
-// Row transform (length n) of the 16 values a lane holds.
+// Row transform of up to Capacity values held by one lane.
+template <int Capacity>
 __device__ __forceinline__ void haar_columns(float* v, int n, bool inverse) {
     switch (n) {
-        case 16: haar_fixed<16>(v, 1, inverse); break;
-        case 8: haar_fixed<8>(v, 1, inverse); break;
-        case 4: haar_fixed<4>(v, 1, inverse); break;
-        case 2: haar_fixed<2>(v, 1, inverse); break;
+        case 32:
+            if constexpr (Capacity >= 32) haar_fixed<32, Capacity == 32>(v, 1, inverse);
+            break;
+        case 16:
+            haar_fixed<16, Capacity == 32>(v, 1, inverse);
+            break;
+        case 8:
+            haar_fixed<8, Capacity == 32>(v, 1, inverse);
+            break;
+        case 4:
+            haar_fixed<4, Capacity == 32>(v, 1, inverse);
+            break;
+        case 2:
+            haar_fixed<2, Capacity == 32>(v, 1, inverse);
+            break;
         default: break;
     }
 }
@@ -552,29 +579,29 @@ __device__ __forceinline__ void haar_columns(float* v, int n, bool inverse) {
 // The 16 filtered values of row slot k (sample `offset` of every patch) of
 // channel c: lane k's part of the row's q x n matrix after Haar, shrink and
 // inverse Haar. The q lanes of the row must call it together.
-template <bool Wiener, int Q>
-__device__ __forceinline__ void lane_values(const NlhGroupArgs& a, const StagedPatches& patches, int n, int offset,
-                                            int k, int c, float* v) {
+template <bool Wiener, int Q, int Capacity>
+__device__ __forceinline__ void lane_values(const NlhGroupArgs& a, const StagedPatchStorage<Capacity>& patches, int n,
+                                            int offset, int k, int c, float* v) {
     const int kk = lane_index<Q>(k);
-    float r[16];
+    float r[Capacity];
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
+    for (int j = 0; j < Capacity; ++j) {
         v[j] = j < n ? __ldg(patches.data[j] + offset) : 0.f;
         if (Wiener) r[j] = j < n && !a.identity[c] ? __ldg(patches.reference[j] + offset) : 0.f;
     }
     if (!a.identity[c]) {
 #pragma unroll
-        for (int j = 0; j < 16; ++j) v[j] = lane_forward<Q>(v[j], k);
-        haar_columns(v, n, false);
+        for (int j = 0; j < Capacity; ++j) v[j] = lane_forward < Q, Capacity == 32 > (v[j], k);
+        haar_columns<Capacity>(v, n, false);
         if (Wiener) {
 #pragma unroll
-            for (int j = 0; j < 16; ++j) r[j] = lane_forward<Q>(r[j], k);
-            haar_columns(r, n, false);
+            for (int j = 0; j < Capacity; ++j) r[j] = lane_forward < Q, Capacity == 32 > (r[j], k);
+            haar_columns<Capacity>(r, n, false);
             const double noise = a.noise[c];
             const FloatPair noise_pair{a.noise_hi[c], a.noise_lo[c]};
             const bool pairs = noise_pair.hi > 1e-20f && noise_pair.hi < 1e30f;
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
+            for (int j = 0; j < Capacity; ++j) {
                 if (pairs && fabsf(r[j]) < 1e15f) {
                     v[j] = pair_wiener(v[j], r[j], noise_pair, a.wiener_iterations);
                 } else {
@@ -590,13 +617,13 @@ __device__ __forceinline__ void lane_values(const NlhGroupArgs& a, const StagedP
             const float threshold = a.threshold[c];
             const bool structural = kk >= max(0, Q - 2);
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
+            for (int j = 0; j < Capacity; ++j) {
                 if (fabsf(v[j]) < threshold || (j > 0 && structural)) v[j] = 0.f;
             }
         }
-        haar_columns(v, n, true);
+        haar_columns<Capacity>(v, n, true);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) v[j] = lane_inverse<Q>(v[j], k);
+        for (int j = 0; j < Capacity; ++j) v[j] = lane_inverse < Q, Capacity == 32 > (v[j], k);
     }
 }
 
@@ -656,8 +683,72 @@ __global__ void __launch_bounds__(1024, 1) filter_lane_kernel(NlhGroupArgs a, fl
     }
 }
 
+// G32/B8/Q4 keeps each slot's 32 coefficients in registers. Coefficients are
+// stored by patch so the gather pass reads neighboring pixels contiguously.
+// This workspace has the same size as the existing row-major coef buffer.
+template <bool Wiener>
+__global__ void __launch_bounds__(256) filter_columns32_kernel(NlhGroupArgs a) {
+    __shared__ StagedPatchStorage<32> patches;
+    const int group = blockIdx.x, slot = threadIdx.x % 4;
+    const int n = group_columns(a.counts[group], 32, a.pow2);
+    if (n == 16) return;
+    stage_patches(a, a.matches + static_cast<long long>(group) * 32, n, patches);
+    const int pixel = a.indices[static_cast<long long>(group) * 256 + threadIdx.x];
+    const int offset = (pixel / 8) * a.width + pixel % 8;
+    for (int channel = 0; channel < a.nch; ++channel) {
+        stage_channel(a, channel, Wiener, patches);
+        __syncthreads();
+        float values[32];
+        lane_values<Wiener, 4>(a, patches, n, offset, slot, channel, values);
+        float* coef = a.coef + (static_cast<long long>(group) * a.nch + channel) * 8192 + threadIdx.x;
+#pragma unroll
+        for (int patch = 0; patch < 32; ++patch) {
+            if (patch < n) coef[patch * 256] = values[patch];
+        }
+        __syncthreads();
+    }
+}
+
+// Preserve the existing row/slot accumulation order before fixed conversion.
+__global__ void gather_columns32_kernel(NlhGroupArgs a) {
+    extern __shared__ unsigned cursor[];
+    auto* list = reinterpret_cast<unsigned short*>(cursor + 64);
+    const int group = blockIdx.x, pixel = threadIdx.x;
+    const int n = group_columns(a.counts[group], 32, a.pow2);
+    if (n == 16) return;
+    const DeviceMatch* match = a.matches + static_cast<long long>(group) * 32;
+    int begin, count;
+    invert_selection(a.indices + static_cast<long long>(group) * 256 + pixel * 4, 64, 4, list, cursor, begin, count);
+    for (int channel = 0; channel < a.nch; ++channel) {
+        float sum[32] = {};
+        if (!a.identity[channel]) {
+            for (int i = 0; i < count; ++i) {
+                const int entry = list[begin + i];
+                const float* coef = a.coef + (static_cast<long long>(group) * a.nch + channel) * 8192 +
+                                    (entry >> 8) * 4 + (entry & 255);
+#pragma unroll
+                for (int patch = 0; patch < 32; ++patch) {
+                    if (patch < n) sum[patch] += coef[patch * 256];
+                }
+            }
+        }
+        const int offset = (pixel / 8) * a.width + pixel % 8;
+#pragma unroll
+        for (int patch = 0; patch < 32; ++patch) {
+            if (patch >= n) break;
+            const DeviceMatch m = match[patch];
+            const long long at = static_cast<long long>(m.y) * a.width + m.x + offset;
+            const long long cell = m.t * static_cast<long long>(a.slice_step) + at;
+            fixed_add(a.num[channel], cell,
+                      a.identity[channel] ? static_cast<float>(count) * a.data[m.t * a.nch + channel][at] : sum[patch]);
+            if (channel == 0) atomicAdd(a.den + cell, static_cast<unsigned>(count));
+        }
+    }
+}
+
 // Global-memory variant: one thread per (group, channel, row) shrinks into
 // coef, then one per (group, channel, pixel) gathers.
+template <bool Count16Only = false>
 __global__ void shrink_kernel(NlhGroupArgs a, bool local) {
     const int m = a.block * a.block;
     const long long id = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -667,6 +758,8 @@ __global__ void shrink_kernel(NlhGroupArgs a, bool local) {
     const int g = static_cast<int>(id / m / a.nch);
     if (a.identity[c]) return;
     const int n = group_columns(a.counts[g], a.group, a.pow2);
+    if constexpr (Count16Only)
+        if (n != 16) return;
     const int q = a.q;
     const DeviceMatch* match = a.matches + static_cast<long long>(g) * a.group;
     const int* idx = a.indices + (static_cast<long long>(g) * m + row) * q;
@@ -682,6 +775,7 @@ __global__ void shrink_kernel(NlhGroupArgs a, bool local) {
 
 // Gather of the global-memory variant: one block per group, one thread per
 // pixel, the selections inverted in shared memory.
+template <bool Count16Only = false>
 __global__ void gather_lists_kernel(NlhGroupArgs a) {
     extern __shared__ unsigned cursor[];
     const int m = a.block * a.block;
@@ -690,6 +784,8 @@ __global__ void gather_lists_kernel(NlhGroupArgs a) {
     auto* list = reinterpret_cast<unsigned short*>(cursor + m);
     const int g = blockIdx.x, pixel = threadIdx.x;
     const int n = group_columns(a.counts[g], a.group, a.pow2);
+    if constexpr (Count16Only)
+        if (n != 16) return;
     const DeviceMatch* match = a.matches + static_cast<long long>(g) * a.group;
     int begin, count;
     invert_selection(a.indices + (static_cast<long long>(g) * m + pixel) * q, m, q, list, cursor, begin, count);
@@ -882,6 +978,23 @@ void nlh_prepare_groups(const NlhGroupArgs& args, cudaStream_t stream) {
 
 void nlh_filter_groups(const NlhGroupArgs& args, cudaStream_t stream) {
     if (args.batch <= 0) return;
+    if (args.block == 8 && args.group == 32 && args.q == 4 && args.pow2) {
+        if (args.wiener)
+            filter_columns32_kernel<true><<<args.batch, 256, 0, stream>>>(args);
+        else
+            filter_columns32_kernel<false><<<args.batch, 256, 0, stream>>>(args);
+        NSS_CUDA_CHECK_LAUNCH();
+        // A short group with 16 actual columns uses haar2d_fixed<4,16> in
+        // the original row path. Its rounding boundaries are retained here.
+        const long long partial_items = static_cast<long long>(args.batch) * args.nch * 64;
+        shrink_kernel<true><<<blocks_for(partial_items, kThreads), kThreads, 0, stream>>>(args, false);
+        NSS_CUDA_CHECK_LAUNCH();
+        gather_columns32_kernel<<<args.batch, 64, nlh_lists_bytes(8, 4), stream>>>(args);
+        NSS_CUDA_CHECK_LAUNCH();
+        gather_lists_kernel<true><<<args.batch, 64, nlh_lists_bytes(8, 4), stream>>>(args);
+        NSS_CUDA_CHECK_LAUNCH();
+        return;
+    }
     const int m = args.block * args.block;
     if (nlh_filter_lanes(args.block, args.group, args.q)) {
         const std::size_t bytes = static_cast<std::size_t>(m) * 16 * sizeof(int);
@@ -915,9 +1028,9 @@ void nlh_filter_groups(const NlhGroupArgs& args, cudaStream_t stream) {
         return;
     }
     const long long items = static_cast<long long>(args.batch) * args.nch * m;
-    shrink_kernel<<<blocks_for(items, kThreads), kThreads, 0, stream>>>(args, nlh_local_matrix(args.group, args.q));
+    shrink_kernel<><<<blocks_for(items, kThreads), kThreads, 0, stream>>>(args, nlh_local_matrix(args.group, args.q));
     NSS_CUDA_CHECK_LAUNCH();
-    gather_lists_kernel<<<args.batch, m, nlh_lists_bytes(args.block, args.q), stream>>>(args);
+    gather_lists_kernel<><<<args.batch, m, nlh_lists_bytes(args.block, args.q), stream>>>(args);
     NSS_CUDA_CHECK_LAUNCH();
 }
 

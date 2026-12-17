@@ -333,13 +333,18 @@ std::size_t cube_bytes(int block, int group, bool wiener) {
     return static_cast<std::size_t>(group) * block * block * sizeof(float) * (wiener ? 2 : 1);
 }
 
+// The cooperative Wiener reduction must reproduce these virtual threads.
+__host__ __device__ constexpr int group_shape_threads(int block, int group) {
+    const int lines = group * block > block * block ? group * block : block * block;
+    return lines >= 256 ? 256 : (lines + 31) / 32 * 32;
+}
+
 template <int B, int G>
 void launch_shape(const Bm3dGroupArgs& args, cudaStream_t stream) {
     const std::size_t bytes = cube_bytes(B, G, args.ref != nullptr);
     const bool in_shared = bytes <= kCubeSharedBytes;
     if (args.fused.num && !in_shared) throw std::logic_error("nss_cuda: BM3D shape cannot aggregate in the kernel");
-    const int lines = G * B > B * B ? G * B : B * B;
-    const int threads = lines >= 256 ? 256 : (lines + 31) / 32 * 32;
+    constexpr int threads = group_shape_threads(B, G);
     group_shape_kernel<B, G><<<args.batch, threads, in_shared ? bytes : 0, stream>>>(args, in_shared);
 }
 
@@ -615,16 +620,8 @@ void launch_warp(const Bm3dGroupArgs& args, cudaStream_t stream) {
     }
 }
 
-template <int B, int G>
-void launch_warp_hard(const Bm3dGroupArgs& args, cudaStream_t stream) {
-    launch_warp_stage<B, G, false>(args, stream);
-}
-
-// The shapes the warp kernel serves. Each was admitted on a paired
-// measurement against the block kernel. Up to 128 samples per lane it wins
-// for both stages. At 256 the kernel uses every register and spills a little:
-// the hard-threshold stage still wins, the Wiener stage only for 16 / 16.
-// At 512 samples per lane (8 / 64) it loses, except 16 / 32.
+// Original warp class. Cooperative dispatch also uses this to preserve
+// transform order and the aggregation policy, even when it replaces a warp.
 constexpr bool warp_serves(int block, int group, bool wiener) {
     switch (block * 100 + group) {
     case 402: case 404: case 408: case 416: case 432:
@@ -638,17 +635,459 @@ constexpr bool warp_serves(int block, int group, bool wiener) {
     }
 }
 
+// Cooperative filtering for register-heavy groups. Geometry and storage are
+// template constants; all group layouts retain the original transform order.
+constexpr int coop_min(int a, int b) { return a < b ? a : b; }
+constexpr int coop_max(int a, int b) { return a > b ? a : b; }
+constexpr int coop_floor_power2(int n) {
+    int result = 1;
+    while (result * 2 <= n) result *= 2;
+    return result;
+}
+constexpr int coop_ceil_power2(int n) {
+    int result = 1;
+    while (result < n) result *= 2;
+    return result;
+}
+
+template <int B, int G, bool Wiener, bool WarpOrder>
+struct CooperativeLayout {
+    static constexpr int kPitch = B <= 4 ? 4 : B <= 8 ? 8 : B <= 16 ? 16 : 32;
+    static constexpr int kArea = B * B;
+    static constexpr int kCube = G * kArea;
+    static constexpr int kPhysical = G * B * kPitch;
+    // Use only the workspace already provided by the original planner.
+    static constexpr bool kSharedGains = Wiener && (WarpOrder || 2 * kCube * sizeof(float) <= kCubeSharedBytes);
+    static constexpr int kStorage = kPhysical + (kSharedGains ? kCube : 0);
+    static constexpr int kCapacity = 8192 / kStorage;
+    static constexpr int kDesiredGroups = coop_max(1, (128 + kArea - 1) / kArea);
+    static constexpr int kGroups = coop_max(1, coop_floor_power2(coop_min(8, coop_min(kCapacity, kDesiredGroups))) / 2);
+    static constexpr int kThreads = coop_min(256, coop_max(128, coop_ceil_power2(kGroups * coop_min(kArea, B * G))));
+};
+
+template <int B, class Layout>
+__device__ __forceinline__ int cooperative_index(int slot, int patch, int row, int column) {
+    // The patch bits supply the bank bits missing from a short row. The
+    // physical pitch also covers B12's unused columns, so this is bijective
+    // over every logical sample without requiring B itself to be a power of two.
+    const int index = patch * B * Layout::kPitch + row * Layout::kPitch + column;
+    const int swizzle = (patch & (32 / Layout::kPitch - 1)) * Layout::kPitch + row;
+    return slot * Layout::kStorage + (index ^ swizzle);
+}
+
+template <int G>
+__device__ __forceinline__ void cooperative_haar_after_pairs(float* values) {
+#pragma unroll
+    for (int half = 2; half < G; half <<= 1) {
+#pragma unroll
+        for (int i = 0; i < G; i += 2 * half) {
+            const float a = values[i], b = values[i + half];
+            values[i] = a + b;
+            values[i + half] = a - b;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < G; ++i) values[i] *= haar_scale(G, i);
+}
+
+// Avoid keeping a second private N-element array live across the Haar
+// stages. Pairing, normalization factors and operation order are unchanged.
+template <int N, bool Inverse>
+__device__ __forceinline__ void cooperative_haar_inplace(float* values) {
+    if constexpr (Inverse) {
+#pragma unroll
+        for (int i = 0; i < N; ++i) values[i] *= haar_scale(N, i);
+#pragma unroll
+        for (int half = N / 2; half >= 1; half >>= 1) {
+#pragma unroll
+            for (int i = 0; i < N; i += 2 * half) {
+                const float a = values[i], b = values[i + half];
+                values[i] = a + b;
+                values[i + half] = a - b;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int half = 1; half < N; half <<= 1) {
+#pragma unroll
+            for (int i = 0; i < N; i += 2 * half) {
+                const float a = values[i], b = values[i + half];
+                values[i] = a + b;
+                values[i + half] = a - b;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < N; ++i) values[i] *= haar_scale(N, i);
+    }
+}
+
+// Axis 0 is x, 1 is y, 2 is the group axis. Each phase redistributes its
+// lines over the whole CTA, including all packed groups.
+template <int B, int G, class Layout, int Axis, bool Inverse, bool FirstPairDone = false>
+__device__ __forceinline__ void cooperative_axis(float* tile) {
+    constexpr int kLines = Axis == 2 ? B * B : G * B;
+    constexpr int kLength = Axis == 2 ? G : B;
+    for (int work = threadIdx.x; work < Layout::kGroups * kLines; work += Layout::kThreads) {
+        const int slot = work / kLines, line = work % kLines;
+        float values[kLength];
+#pragma unroll
+        for (int i = 0; i < kLength; ++i) {
+            const int patch = Axis == 2 ? i : line / B;
+            const int row = Axis == 0 ? line % B : Axis == 1 ? i : line / B;
+            const int column = Axis == 0 ? i : line % B;
+            values[i] = tile[cooperative_index<B, Layout>(slot, patch, row, column)];
+        }
+        if constexpr (Axis == 2) {
+            if constexpr (FirstPairDone && !Inverse)
+                cooperative_haar_after_pairs<G>(values);
+            else
+                cooperative_haar_inplace<G, Inverse>(values);
+        } else {
+            dct_line_fixed<B>(values, 1, Inverse);
+        }
+#pragma unroll
+        for (int i = 0; i < kLength; ++i) {
+            const int patch = Axis == 2 ? i : line / B;
+            const int row = Axis == 0 ? line % B : Axis == 1 ? i : line / B;
+            const int column = Axis == 0 ? i : line % B;
+            tile[cooperative_index<B, Layout>(slot, patch, row, column)] = values[i];
+        }
+    }
+    __syncthreads();
+}
+
+template <int B, int G, class Layout, bool Reference, bool WarpOrder>
+__device__ __forceinline__ void cooperative_load(float* tile, Bm3dGroupArgs args) {
+    constexpr int kPairs = WarpOrder ? 2 : 1;
+    constexpr int kLines = G / kPairs * B;
+    const float* const* planes = Reference ? args.ref : args.src;
+    for (int work = threadIdx.x; work < Layout::kGroups * kLines; work += Layout::kThreads) {
+        const int slot = work / kLines, line = work % kLines;
+        const int group = blockIdx.x * Layout::kGroups + slot;
+        const int count = group < args.batch ? min(args.counts[group], G) : 0;
+        const int first_patch = line / B * kPairs, coordinate = line % B;
+        float values[kPairs][B];
+#pragma unroll
+        for (int pair = 0; pair < kPairs; ++pair) {
+            const int patch = first_patch + pair;
+            const float* source = nullptr;
+            if (patch < count) {
+                const DeviceMatch match = args.matches[static_cast<long long>(group) * G + patch];
+                source = planes[match.t] + args.plane_offset + static_cast<long long>(match.y) * args.pitch + match.x;
+            }
+#pragma unroll
+            for (int i = 0; i < B; ++i) {
+                const int offset = WarpOrder ? i * args.pitch + coordinate : coordinate * args.pitch + i;
+                values[pair][i] = patch < count ? source[offset] : 0.f;
+            }
+            dct_line_fixed<B>(values[pair], 1, false);
+        }
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            if constexpr (WarpOrder) {
+                tile[cooperative_index<B, Layout>(slot, first_patch, i, coordinate)] = values[0][i] + values[1][i];
+                tile[cooperative_index<B, Layout>(slot, first_patch + 1, i, coordinate)] = values[0][i] - values[1][i];
+            } else {
+                tile[cooperative_index<B, Layout>(slot, first_patch, coordinate, i)] = values[0][i];
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template <class Layout>
+__device__ __forceinline__ int cooperative_gain_index(int slot, int index) {
+    if constexpr (Layout::kPhysical == Layout::kCube) {
+        const int patch = index / Layout::kArea;
+        // With no padding the pitch equals the logical block width.
+        constexpr int b = Layout::kPitch;
+        const int row = index / b % b;
+        return index ^ ((patch & (32 / b - 1)) * b + row) ^ ((slot * b) & 31);
+    }
+    return index;
+}
+
+template <class Layout>
+__device__ __forceinline__ void cooperative_store_gain(float* tile, Bm3dGroupArgs args, int slot, int index,
+                                                       float value) {
+    if constexpr (Layout::kSharedGains)
+        tile[slot * Layout::kStorage + Layout::kPhysical + cooperative_gain_index<Layout>(slot, index)] = value;
+    else {
+        const int group = blockIdx.x * Layout::kGroups + slot;
+        if (group < args.batch) args.ref_cube[static_cast<long long>(group) * Layout::kCube + index] = value;
+    }
+}
+
+template <class Layout>
+__device__ __forceinline__ float cooperative_gain(const float* tile, Bm3dGroupArgs args, int slot, int index) {
+    if constexpr (Layout::kSharedGains)
+        return tile[slot * Layout::kStorage + Layout::kPhysical + cooperative_gain_index<Layout>(slot, index)];
+    else {
+        const int group = blockIdx.x * Layout::kGroups + slot;
+        return group < args.batch ? args.ref_cube[static_cast<long long>(group) * Layout::kCube + index] : 0.f;
+    }
+}
+
+template <int B, class Layout>
+__device__ __forceinline__ void cooperative_reference(float* tile, Bm3dGroupArgs args) {
+    constexpr float kScale = kLineScale<B> * kLineScale<B>;
+    // Preserve the baseline rounded sigma squared before adding reference energy.
+    const float sigma2 = __fmul_rn(kScale * kScale * args.sigma, args.sigma);
+#pragma unroll
+    for (int slot = 0; slot < Layout::kGroups; ++slot) {
+        for (int index = threadIdx.x; index < Layout::kCube; index += Layout::kThreads) {
+            const int patch = index / (B * B), pixel = index % (B * B);
+            const float reference = tile[cooperative_index<B, Layout>(slot, patch, pixel / B, pixel % B)];
+            const float square = reference * reference;
+            const float gain = index == 0 ? 1.f : square + sigma2 > 0.f ? square / (square + sigma2) : 0.f;
+            cooperative_store_gain<Layout>(tile, args, slot, index, gain);
+        }
+    }
+    __syncthreads();
+}
+
+template <int B, int G, class Layout>
+__device__ __forceinline__ void cooperative_wiener_weights(float* tile, Bm3dGroupArgs args, float* weights) {
+    const int thread = threadIdx.x;
+    // Virtual original threads retain each FMA chain and warp-reduction
+    // tree even when this CTA uses a different number of physical threads.
+    constexpr int kOriginal = group_shape_threads(B, G);
+    for (int work = thread; work < Layout::kGroups * kOriginal; work += Layout::kThreads) {
+        const int slot = work / kOriginal, original = work % kOriginal;
+        float sum = 0.f;
+        for (int index = original; index < Layout::kCube; index += kOriginal) {
+            const float gain = cooperative_gain<Layout>(tile, args, slot, index);
+            sum = fmaf(gain, gain, sum);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        if ((original & 31) == 0) tile[slot * Layout::kStorage + original / 32] = sum;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int slot = 0; slot < Layout::kGroups; ++slot) {
+        float sum = 0.f;
+#pragma unroll
+        for (int warp = 0; warp < kOriginal / 32; ++warp) sum += tile[slot * Layout::kStorage + warp];
+        weights[slot] = 1.f / fmaxf(sum, 1e-12f);
+    }
+    __syncthreads();
+}
+
+template <int B, int G, class Layout>
+__device__ __forceinline__ void cooperative_basic_weights(float* tile, const int* kept, float* weights) {
+    // Reuse the first few cube cells for warp totals, restoring their values
+    // before inverse transforms. No extra shared allocation crosses 32 KiB.
+    constexpr int kWarps = Layout::kThreads / 32;
+    const int thread = threadIdx.x;
+    float saved[Layout::kGroups];
+#pragma unroll
+    for (int slot = 0; slot < Layout::kGroups; ++slot) {
+        if (thread < kWarps) saved[slot] = tile[cooperative_index<B, Layout>(slot, 0, thread / B, thread % B)];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int slot = 0; slot < Layout::kGroups; ++slot) {
+        int sum = kept[slot];
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        const int warp = thread / 32;
+        if ((thread & 31) == 0)
+            tile[cooperative_index<B, Layout>(slot, 0, warp / B, warp % B)] = static_cast<float>(sum);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int slot = 0; slot < Layout::kGroups; ++slot) {
+        int sum = 0;
+#pragma unroll
+        for (int warp = 0; warp < kWarps; ++warp)
+            sum += static_cast<int>(tile[cooperative_index<B, Layout>(slot, 0, warp / B, warp % B)]);
+        weights[slot] = 1.f / static_cast<float>(max(sum, 1));
+    }
+    __syncthreads();
+#pragma unroll
+    for (int slot = 0; slot < Layout::kGroups; ++slot) {
+        if (thread < kWarps) tile[cooperative_index<B, Layout>(slot, 0, thread / B, thread % B)] = saved[slot];
+    }
+    __syncthreads();
+}
+
+template <int B, int G, bool Wiener, bool Fused, bool WarpOrder>
+__global__ void __launch_bounds__(CooperativeLayout<B, G, Wiener, WarpOrder>::kThreads)
+    cooperative_groups_kernel(Bm3dGroupArgs args) {
+    static_assert(!Wiener || !WarpOrder, "warp Wiener keeps its original contraction boundaries");
+    using Layout = CooperativeLayout<B, G, Wiener, WarpOrder>;
+    __shared__ float tile[Layout::kGroups * Layout::kStorage];
+    float weights[Layout::kGroups];
+    cooperative_load<B, G, Layout, Wiener, WarpOrder>(tile, args);
+    if constexpr (WarpOrder)
+        cooperative_axis<B, G, Layout, 2, false, true>(tile);
+    else
+        cooperative_axis<B, G, Layout, 1, false>(tile);
+    if constexpr (Wiener) {
+        cooperative_axis<B, G, Layout, 2, false>(tile);
+        cooperative_reference<B, Layout>(tile, args);
+        cooperative_wiener_weights<B, G, Layout>(tile, args, weights);
+        cooperative_load<B, G, Layout, false, false>(tile, args);
+        cooperative_axis<B, G, Layout, 1, false>(tile);
+        cooperative_axis<B, G, Layout, 2, false>(tile);
+    }
+    if constexpr (WarpOrder) {
+        // The original register kernel keeps the last forward row, shrink,
+        // and first inverse row in registers as one sequence.
+        int kept[Layout::kGroups] = {};
+        constexpr float kScale = kLineScale<B> * kLineScale<B>;
+        const float threshold = kScale * kHardLambda * args.sigma;
+#pragma unroll
+        for (int slot = 0; slot < Layout::kGroups; ++slot) {
+            for (int line = threadIdx.x; line < G * B; line += Layout::kThreads) {
+                const int patch = line / B, row = line % B;
+                float values[B];
+#pragma unroll
+                for (int x = 0; x < B; ++x) values[x] = tile[cooperative_index<B, Layout>(slot, patch, row, x)];
+                dct_line_fixed<B>(values, 1, false);
+#pragma unroll
+                for (int x = 0; x < B; ++x) {
+                    const bool keep = (patch == 0 && row == 0 && x == 0) || !(fabsf(values[x]) < threshold);
+                    kept[slot] += keep;
+                    values[x] = keep ? values[x] : 0.f;
+                }
+                dct_line_fixed<B>(values, 1, true);
+#pragma unroll
+                for (int x = 0; x < B; ++x) tile[cooperative_index<B, Layout>(slot, patch, row, x)] = values[x];
+            }
+        }
+        __syncthreads();
+        cooperative_basic_weights<B, G, Layout>(tile, kept, weights);
+        cooperative_axis<B, G, Layout, 2, true>(tile);
+        cooperative_axis<B, G, Layout, 1, true>(tile);
+    } else {
+        if constexpr (!Wiener) cooperative_axis<B, G, Layout, 2, false>(tile);
+        int kept[Layout::kGroups] = {};
+        constexpr float kScale = kLineScale<B> * kLineScale<B>;
+        const float threshold = kScale * kHardLambda * args.sigma;
+#pragma unroll
+        for (int slot = 0; slot < Layout::kGroups; ++slot) {
+            for (int index = threadIdx.x; index < Layout::kCube; index += Layout::kThreads) {
+                const int at = cooperative_index<B, Layout>(slot, index / (B * B), index / B % B, index % B);
+                if constexpr (Wiener)
+                    tile[at] *= cooperative_gain<Layout>(tile, args, slot, index);
+                else {
+                    const bool keep = index == 0 || !(fabsf(tile[at]) < threshold);
+                    kept[slot] += keep;
+                    tile[at] = keep ? tile[at] : 0.f;
+                }
+            }
+        }
+        __syncthreads();
+        if constexpr (!Wiener) cooperative_basic_weights<B, G, Layout>(tile, kept, weights);
+        cooperative_axis<B, G, Layout, 2, true>(tile);
+        cooperative_axis<B, G, Layout, 0, true>(tile);
+        cooperative_axis<B, G, Layout, 1, true>(tile);
+    }
+    constexpr float kUnscale = 1.f / (kLineScale<B> * kLineScale<B> * kLineScale<B> * kLineScale<B>);
+#pragma unroll
+    for (int slot = 0; slot < Layout::kGroups; ++slot) {
+        const int group = blockIdx.x * Layout::kGroups + slot;
+        if (group >= args.batch) continue;
+        const int count = min(args.counts[group], G);
+        const DeviceMatch* matches = args.matches + static_cast<long long>(group) * G;
+        for (int index = threadIdx.x; index < Layout::kCube; index += Layout::kThreads) {
+            const int patch = index / (B * B), pixel = index % (B * B);
+            const float value = tile[cooperative_index<B, Layout>(slot, patch, pixel / B, pixel % B)] * kUnscale;
+            if constexpr (Fused) {
+                if (patch >= count) continue;
+                const DeviceMatch match = matches[patch];
+                const int slice = fixed_slice(args.fused, match.t);
+                if (slice < 0) continue;
+                const long long cell = slice * static_cast<long long>(args.fused.slice_step) +
+                                       static_cast<long long>(match.y + pixel / B) * args.fused.pitch + match.x +
+                                       pixel % B;
+                fixed_add(args.fused.num, cell, weights[slot] * value);
+                if (pixel == 0) fixed_add(args.fused.den, cell, weights[slot]);
+            } else
+                args.values[static_cast<long long>(group) * Layout::kCube + index] = value;
+        }
+        if constexpr (!Fused) {
+            for (int patch = threadIdx.x; patch < G; patch += Layout::kThreads) {
+                args.patches[static_cast<long long>(group) * G + patch] =
+                    patch < count ? AggregatePatch{matches[patch].x, matches[patch].y, matches[patch].t, weights[slot]}
+                                  : AggregatePatch{0, 0, -1, 0.f};
+            }
+        }
+    }
+}
+
+template <int B, int G, bool Wiener>
+bool launch_cooperative_stage(Bm3dGroupArgs args, cudaStream_t stream) {
+    constexpr bool kWarp = warp_serves(B, G, Wiener);
+    using Layout = CooperativeLayout<B, G, Wiener, kWarp>;
+    // Keep the original warp Wiener class: its contraction boundaries depend
+    // on compiler register allocation. Shape-order Wiener uses explicit RN.
+    // Keep the existing path for small groups and cubes that exceed shared capacity.
+    if constexpr (!(Wiener && kWarp) && B >= 4 && B * G >= 128 && Layout::kCapacity >= 1 &&
+                  Layout::kCube >= Layout::kThreads) {
+        const int blocks = (args.batch + Layout::kGroups - 1) / Layout::kGroups;
+        if (args.fused.num)
+            cooperative_groups_kernel<B, G, Wiener, true, kWarp><<<blocks, Layout::kThreads, 0, stream>>>(args);
+        else
+            cooperative_groups_kernel<B, G, Wiener, false, kWarp><<<blocks, Layout::kThreads, 0, stream>>>(args);
+        NSS_CUDA_CHECK_LAUNCH();
+        return true;
+    }
+    return false;
+}
+
+template <int B>
+bool launch_cooperative_group(Bm3dGroupArgs args, cudaStream_t stream) {
+    switch (args.group) {
+#define NSS_COOPERATIVE_GROUP(G)                                             \
+    case G:                                                                  \
+        return args.ref ? launch_cooperative_stage<B, G, true>(args, stream) \
+                        : launch_cooperative_stage<B, G, false>(args, stream)
+        NSS_COOPERATIVE_GROUP(1);
+        NSS_COOPERATIVE_GROUP(2);
+        NSS_COOPERATIVE_GROUP(4);
+        NSS_COOPERATIVE_GROUP(8);
+        NSS_COOPERATIVE_GROUP(16);
+        NSS_COOPERATIVE_GROUP(32);
+        NSS_COOPERATIVE_GROUP(64);
+#undef NSS_COOPERATIVE_GROUP
+        default:
+            return false;
+    }
+}
+
+bool launch_cooperative(Bm3dGroupArgs args, cudaStream_t stream) {
+    switch (args.block) {
+        case 4:
+            return launch_cooperative_group<4>(args, stream);
+        case 8:
+            return launch_cooperative_group<8>(args, stream);
+        case 12:
+            return launch_cooperative_group<12>(args, stream);
+        case 16:
+            return launch_cooperative_group<16>(args, stream);
+        case 32:
+            return launch_cooperative_group<32>(args, stream);
+        default:
+            return false;
+    }
+}
+
 bool launch_warps(const Bm3dGroupArgs& args, cudaStream_t stream) {
     if (!warp_serves(args.block, args.group, args.ref != nullptr)) return false;
     switch (args.block * 100 + args.group) {
 #define NSS_WARP(B, G) case B * 100 + G: launch_warp<B, G>(args, stream); return true;
-#define NSS_WARP_HARD(B, G) case B * 100 + G: launch_warp_hard<B, G>(args, stream); return true;
+    // Above 128 samples per lane the cooperative Basic kernel always
+    // fits. Only Wiener still reaches the warp dispatch for these shapes.
     NSS_WARP(4, 2) NSS_WARP(4, 4) NSS_WARP(4, 8) NSS_WARP(4, 16) NSS_WARP(4, 32)
     NSS_WARP(8, 2) NSS_WARP(8, 4) NSS_WARP(8, 8) NSS_WARP(8, 16)
-    NSS_WARP(16, 2) NSS_WARP(16, 4) NSS_WARP(16, 8) NSS_WARP(16, 16)
-    NSS_WARP_HARD(4, 64) NSS_WARP_HARD(8, 32) NSS_WARP_HARD(16, 32)
+    NSS_WARP(16, 2) NSS_WARP(16, 4) NSS_WARP(16, 8)
+    case 1616:
+        launch_warp_stage<16, 16, true>(args, stream);
+        return true;
 #undef NSS_WARP
-#undef NSS_WARP_HARD
     default: return false;
     }
 }
@@ -663,9 +1102,8 @@ std::size_t bm3d_scratch_floats(int block, int group, bool wiener) {
 }
 
 bool bm3d_fuses(int block, int group, bool wiener) {
-    // Admitted on paired measurements against ordered aggregation. The block
-    // kernel fuses whenever its cube is staged in shared memory. The warp
-    // kernel fuses except 16 / 32 (512 samples per lane: no registers left).
+    // Preserve master's aggregation order for bitwise compatibility.
+    // B16/G32 intentionally stays unfused even with cooperative filtering.
     if (!warp_serves(block, group, wiener)) return cube_bytes(block, group, wiener) <= kCubeSharedBytes;
     return block * 100 + group != 1632;
 }
@@ -685,8 +1123,13 @@ void bm3d_predict_groups(const Bm3dGroupArgs& a, TemporalWindow window, RasterGr
     NSS_CUDA_CHECK_LAUNCH();
 }
 
-void bm3d_filter_groups(const Bm3dGroupArgs& args, cudaStream_t stream) {
+void bm3d_filter_groups(const Bm3dGroupArgs& args, int step, cudaStream_t stream) {
     if (args.batch <= 0) return;
+    // At 128 samples per warp lane, dense Basic grids still favor the
+    // warp kernel. Wider steps and larger groups benefit from cooperation.
+    const bool dense_basic = !args.ref && args.block * args.group == 128 && step <= 4 &&
+                             warp_serves(args.block, args.group, false);
+    if (!dense_basic && launch_cooperative(args, stream)) return;
     if (!launch_warps(args, stream) && !launch_shapes(args, stream)) {
         throw std::logic_error("nss_cuda: unsupported BM3D block or group size");
     }

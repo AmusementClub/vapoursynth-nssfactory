@@ -67,6 +67,10 @@ int main() {
     expect(gram_subgroup_size(wave64, 8, false) == 64, "wave64-only Gram rows use native segments");
     expect(gram_subgroup_size(wave64, 16, false) == 0 && gram_subgroup_size(wave64, 32, false) == 0,
            "32-thread Gram solvers cannot request wave64");
+    expect(gram_subgroup_size(wave64, 32, false, 128) == 64, "four-group apply uses wave64 segments");
+    expect(gram_subgroup_size(wave64, 32, true, 128) == 0, "four-group apply can force emulation");
+    expect(gram_subgroup_size(device(32, 64, 32), 32, false, 128) == 32, "four-group apply prefers wave32");
+    expect(gram_subgroup_size(device(8, 16, 48), 32, false, 128) == 0, "four-group apply keeps narrow fallback");
     expect(gram_subgroup_size(wave64, 8, true) == 0, "explicit Gram emulation");
     expect(gram_subgroup_size(wave64, 0, false) == 0, "no subgroup for scalar Gram stages");
     for (int lanes : {8, 16, 32}) {

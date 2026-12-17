@@ -89,6 +89,11 @@ def main():
         (vs.YUV444PS, 96, 80, 15, None),
         (vs.RGBS, 140, 130, 10, None),      # joint
         (vs.RGBS, 140, 130, 10, [10, 10, 9]),  # plane by plane
+        # Joint RGB selects two transform buffers on 64 KiB opt-in devices.
+        # Cover several tiles, an odd tail, and a partial tile on that path.
+        (vs.RGBS, 640, 360, 10, None),
+        (vs.RGBS, 321, 197, 3, None),
+        (vs.RGBS, 99, 83, 20, None),
     ]
     failures = 0
     for i, (fmt, w, h, sigma, sig) in enumerate(cases):

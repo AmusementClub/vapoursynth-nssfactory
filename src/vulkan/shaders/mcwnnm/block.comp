@@ -54,7 +54,8 @@ shared int s_kept[kGroups];
 const int kGram = 0, kP = 1, kQ = 2;
 
 void main() {
-    const int tid = int(gl_LocalInvocationID.x);
+    // With N == 16 the two matrices must coincide with the two ballot segments.
+    const int tid = w_index();
     const int slot = tid / N, lane = tid % N;
     const int gb = slot * N * N, cb = slot * (N + 2);
     const int workgroup = w_workgroup();

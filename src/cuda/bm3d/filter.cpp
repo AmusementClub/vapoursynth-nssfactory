@@ -120,7 +120,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
             if (l.prediction) {
                 bm3d_predict_groups(args, *l.prediction, l.plane->grid, l.ref_begin, l.plane->height, l.stream);
             } else {
-                bm3d_filter_groups(args, l.stream);
+                bm3d_filter_groups(args, l.plane->step, l.stream);
             }
         }
     };

@@ -42,14 +42,16 @@ __host__ __device__ constexpr int block_eigen_dc_reals(int k) { return 3 * k * k
 // the reflectors take them to the eigenvectors. d becomes the eigenvalues, in
 // no order. The block has at least k threads, a multiple of 32; scratch:
 // block_eigen_dc_reals(k) reals of any memory.
-template <class Real, bool Gram32 = false>
+template <class Real, bool Gram32 = false, bool RegisterMerge = false>
 __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, const Real* e, Real* scratch) {
+    static_assert(!RegisterMerge || Gram32, "register merge is a single 32-column Gram matrix");
     const int lane = threadIdx.x, lanes = blockDim.x, warp = lane >> 5, warps = lanes >> 5;
     const Real eps = sizeof(Real) == 8 ? Real(2.2e-16) : Real(1.2e-7);
     Real* z = a;  // the vectors (in the block's shared memory)
-    Real* u = scratch + k * k;  // the secular vectors of a merge (K x K); first the leaves' matrices
-    Real* tmp = u + k * k;    // a merge's new rows (n x n)
-    Real* lam = tmp + k * k;  // eigenvalues of the rows of z
+    Real* u = RegisterMerge ? scratch
+                            : scratch + k * k;  // the secular vectors of a merge (K x K); first the leaves' matrices
+    Real* tmp = RegisterMerge ? u : u + k * k;    // a merge's new rows (n x n)
+    Real* lam = RegisterMerge ? scratch + 512 : tmp + k * k;  // eigenvalues of the rows of z
     Real* ds = lam + k;       // sorted values, weights and rows of a merge
     Real* zs = ds + k;
     Real* kd = zs + k;  // kept: values, weights, rows
@@ -92,7 +94,7 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
             g[i] = r == c ? d[lo + r] : c == r + 1 ? e[lo + r] : r == c + 1 ? e[lo + c] : Real(0);
         }
         __syncwarp();
-        warp_eigen(g, n, lam + lo);
+        warp_eigen<Real, RegisterMerge>(g, n, lam + lo);
         for (int i = l; i < n * n; i += 32) z[(lo + i / n) * k + lo + i % n] = g[i];
     }
     __syncthreads();
@@ -234,37 +236,64 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
             }
         }
         __syncthreads();
-        // The secular vectors, scaled to unit length in the product.
-        for (int j = lane; j < k; j += lanes) {
-            const int p = node_of(j), lo = bound(p * 2 * width);
-            const int t = j - lo, kept = counts[2 * p];
-            if (t >= kept) continue;
-            const Real* kd_ = kd + lo;
-            Real* row = u + lo * k + t * kept;
-            const Real origin = kd_[org[j]], x = tau[j];
-            Real norm = 0;
-            for (int i = 0; i < kept; ++i) {
-                const Real v = zh[lo + i] * block_eigen_rcp((kd_[i] - origin) - x);
-                row[i] = v;
-                norm += v * v;
+        if constexpr (RegisterMerge) {
+            // One lane per output eigenvector. Form the secular weight and
+            // immediately consume it. All z reads precede the replacement.
+            const int kept = counts[0];
+            Real acc[32] = {};
+            if (lane < kept) {
+                const Real origin = kd[org[lane]], x = tau[lane];
+                Real norm = 0;
+                for (int i = 0; i < kept; ++i) {
+                    const Real w = zh[i] * block_eigen_rcp((kd[i] - origin) - x);
+                    norm += w * w;
+                    const Real* from = z + ksrc[i] * 32;
+#pragma unroll
+                    for (int q = 0; q < 32; ++q) acc[q] += w * from[q];
+                }
+                const Real scale = rsqrt(norm);
+#pragma unroll
+                for (int q = 0; q < 32; ++q) acc[q] *= scale;
+            } else {
+                const Real* from = z + dsrc[lane - kept] * 32;
+#pragma unroll
+                for (int q = 0; q < 32; ++q) acc[q] = from[q];
             }
-            inv[j] = rsqrt(norm);
-        }
-        __syncthreads();
+            __syncwarp();
+#pragma unroll
+            for (int q = 0; q < 32; ++q) z[lane * 32 + q] = acc[q];
+        } else {
+        // The secular vectors, scaled to unit length in the product.
+            for (int j = lane; j < k; j += lanes) {
+                const int p = node_of(j), lo = bound(p * 2 * width);
+                const int t = j - lo, kept = counts[2 * p];
+                if (t >= kept) continue;
+                const Real* kd_ = kd + lo;
+                Real* row = u + lo * k + t * kept;
+                const Real origin = kd_[org[j]], x = tau[j];
+                Real norm = 0;
+                for (int i = 0; i < kept; ++i) {
+                    const Real v = zh[lo + i] * block_eigen_rcp((kd_[i] - origin) - x);
+                    row[i] = v;
+                    norm += v * v;
+                }
+                inv[j] = rsqrt(norm);
+            }
+            __syncthreads();
         // New rows: the kept vectors times the secular vectors, then the
         // deflated ones; four columns an item.
-        const int width_quads = (bound(2 * width) + 3) / 4 + 1;
-        for (int item = lane; item < k * width_quads; item += lanes) {
-            const int j = item / width_quads, c0 = (item % width_quads) * 4;
-            const int p = node_of(j), lo = bound(p * 2 * width), n = bound((p + 1) * 2 * width) - lo;
-            const int t = j - lo, kept = counts[2 * p];
-            if (c0 >= n) continue;
-            Real acc[4] = {0, 0, 0, 0};
-            if (t < kept) {
-                const Real* row = u + lo * k + t * kept;
-                for (int i = 0; i < kept; ++i) {
-                    const Real w = row[i];
-                    const Real* from = z + ksrc[lo + i] * k + lo + c0;
+            const int width_quads = (bound(2 * width) + 3) / 4 + 1;
+            for (int item = lane; item < k * width_quads; item += lanes) {
+                const int j = item / width_quads, c0 = (item % width_quads) * 4;
+                const int p = node_of(j), lo = bound(p * 2 * width), n = bound((p + 1) * 2 * width) - lo;
+                const int t = j - lo, kept = counts[2 * p];
+                if (c0 >= n) continue;
+                Real acc[4] = {0, 0, 0, 0};
+                if (t < kept) {
+                    const Real* row = u + lo * k + t * kept;
+                    for (int i = 0; i < kept; ++i) {
+                        const Real w = row[i];
+                        const Real* from = z + ksrc[lo + i] * k + lo + c0;
 #pragma unroll
                     for (int q = 0; q < 4; ++q)
                         if (c0 + q < n) acc[q] += w * from[q];
@@ -287,6 +316,7 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
         for (int j = warp; j < k; j += warps) {
             const int p = node_of(j), lo = bound(p * 2 * width), n = bound((p + 1) * 2 * width) - lo;
             for (int c = lane & 31; c < n; c += 32) z[j * k + lo + c] = tmp[lo * k + (j - lo) * n + c];
+        }
         }
         for (int j = lane; j < k; j += lanes) lam[j] = newlam[j];
         __syncthreads();
@@ -538,7 +568,7 @@ __device__ void block_eigen_ql(Real* d, Real* e, int k, Real floor, int& l, int&
 // its row's offset when k is even, so that the threads of a warp read
 // different banks (a column of a row-major matrix is one bank when k is a
 // multiple of 32).
-template <class Real, bool kDc = false, bool Gram32 = false>
+template <class Real, bool kDc = false, bool Gram32 = false, bool RegisterMerge = false>
 __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* slow, Real* dc = nullptr) {
     const bool divide = kDc && dc != nullptr;
     // The G32 Gram kernel launches exactly one warp, one row per lane.
@@ -690,7 +720,7 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
 
     if constexpr (kDc) {
         if (divide) {
-            block_eigen_dc<Real, Gram32>(a, reflectors, k, d, e, dc);
+            block_eigen_dc<Real, Gram32, RegisterMerge>(a, reflectors, k, d, e, dc);
             return;
         }
     }

@@ -76,7 +76,10 @@
                             u4[k] = inside[k] ? smem[wt + uint((y[k] - y0) * (x1 - x0 + 1) + x[k] - x0)] : 0.0f;
                         }
                     }
-                    const uint64_t save = cached && save_map(i) != 0ul ? save_map(i) + map : 0ul;
+                    // A completely clamped tile has no image point of its own
+                    // in this map. Keep the local values, but suppress the store.
+                    const bool owns_map = x1 >= ox && y1 >= oy && x0 - ox < width && y0 - oy < height;
+                    const uint64_t save = cached && owns_map && save_map(i) != 0ul ? save_map(i) + map : 0ul;
 #if DIRECT_UV
                     if (interior) {
                         forward_weights(dm, hs, fwd, center, ox, oy, qx0, qy0, tid, save, u4_mq);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Exact column-reuse matcher for one-channel spatial searches.
-// Defines: B = 4/8/12/16, K = group - 1, CPT = step + 1.
+// Defines: B = 4/8/12/16, K = group - 1, CPT = step.
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
@@ -10,8 +10,9 @@
 #define B 8
 #endif
 
-layout(local_size_x = 128) in;
-shared float colsum[2][128 * CPT + B];
+#define STRIPE 32
+layout(local_size_x = STRIPE) in;
+shared float colsum[2][STRIPE * CPT];
 
 struct Match {
     int x;
@@ -62,27 +63,25 @@ precise float column_total(int r, int buf) {
 void main() {
     const int tid = int(gl_LocalInvocationIndex);
     const int block = int(gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x);
-    const int col_first = (block % pc.segs) * 128;
+    const int outputs = STRIPE - (B - 1) / CPT;
+    const int col_first = (block % pc.segs) * outputs;
     const int row = pc.row_first + block / pc.segs;
     const int lo_col = max(col_first, pc.ref_begin - row * pc.nx);
-    const int hi_col = min(min(col_first + 128, pc.nx), pc.ref_begin + pc.ref_count - row * pc.nx) - 1;
+    const int hi_col = min(min(col_first + outputs, pc.nx), pc.ref_begin + pc.ref_count - row * pc.nx) - 1;
     if (row >= pc.ny || lo_col > hi_col) return;
 
     const int base = row * pc.nx;
     const int col = col_first + tid;
     const bool live = col >= lo_col && col <= hi_col;
     const int x0 = min(lo_col * pc.step, pc.max_x);
-    const int span = min(hi_col * pc.step, pc.max_x) - x0 + B;
     const int yr = min(row * pc.step, pc.max_y);
     const int cx = live ? min(col * pc.step, pc.max_x) : x0;
     const int max_x = pc.width - B, max_y = pc.height - B;
     const int last_row = pc.height - 1, last_col = pc.width - 1;
 
     float reference[CPT][B];
-    bool own[CPT];
     [[unroll]] for (int c = 0; c < CPT; ++c) {
-        const int j = tid + c * 128;
-        own[c] = j < span;
+        const int j = tid + c * STRIPE;
         const int x = min(x0 + j, last_col);
         [[unroll]] for (int k = 0; k < B; ++k) reference[c][k] = Plane(pc.source).v[(yr + k) * pc.pitch + x];
     }
@@ -93,7 +92,7 @@ void main() {
     for (int dx = -pc.lo; dx <= pc.hi; ++dx) {
         int xs[CPT];
         float values[CPT][B];
-        [[unroll]] for (int c = 0; c < CPT; ++c) xs[c] = clamp(x0 + tid + c * 128 + dx, 0, last_col);
+        [[unroll]] for (int c = 0; c < CPT; ++c) xs[c] = clamp(x0 + tid + c * STRIPE + dx, 0, last_col);
         [[unroll]] for (int k = 0; k < B - 1; ++k) {
             const int at = clamp(yr - pc.lo + k, 0, last_row) * pc.pitch;
             [[unroll]] for (int c = 0; c < CPT; ++c) values[c][k + 1] = Plane(pc.source).v[at + xs[c]];
@@ -108,14 +107,12 @@ void main() {
                 const int at = clamp(ytop + B - 1, 0, last_row) * pc.pitch;
                 [[unroll]] for (int c = 0; c < CPT; ++c) {
                     values[c][s] = Plane(pc.source).v[at + xs[c]];
-                    if (own[c]) {
-                        precise float sum = 0.0;
-                        [[unroll]] for (int k = 0; k < B; ++k) {
-                            precise float d = reference[c][k] - values[c][(s + 1 + k) % B];
-                            sum = fma(d, d, sum);
-                        }
-                        colsum[buf][tid + c * 128] = sum;
+                    precise float sum = 0.0;
+                    [[unroll]] for (int k = 0; k < B; ++k) {
+                        precise float d = reference[c][k] - values[c][(s + 1 + k) % B];
+                        sum = fma(d, d, sum);
                     }
+                    colsum[buf][tid + c * STRIPE] = sum;
                 }
                 memoryBarrierShared();
                 barrier();

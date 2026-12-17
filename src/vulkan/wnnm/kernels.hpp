@@ -58,7 +58,8 @@ public:
 private:
     // A kernel by name; `lanes`: the warp layer's segment (0: no warp
     // operations, the driver's subgroup size).
-    const Pipeline& pipeline(const std::string& name, int lanes, bool uncentered = false);
+    const Pipeline& pipeline(const std::string& name, int lanes, bool uncentered = false,
+                             std::uint32_t invocations = 0);
     void dispatch(VkCommandBuffer commands, const Pipeline& p, const void* push, std::uint32_t groups) const;
 
     std::shared_ptr<Device> device_;

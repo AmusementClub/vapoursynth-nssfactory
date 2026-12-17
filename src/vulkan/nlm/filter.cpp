@@ -838,7 +838,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         if (limit / static_cast<std::size_t>(d->backend.num_streams) < need) {
             throw std::invalid_argument("nss_vk.NLM: memory_limit_mb is too small for this clip: each of the " +
                                         std::to_string(d->backend.num_streams) + " stream(s) needs at least " +
-                                        std::to_string((need >> 20) + 1) + " MiB");
+                                        std::to_string(1 + ((need - 1) >> 20)) + " MiB");
         }
         if (limit - streams_need < kExtraOutputs * output_bytes) extra_outputs = 0;
     }
@@ -850,18 +850,31 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         // memory (RTX 5080, 1080p, d 0 to 2, a 1 to 4: 1.17-1.67x at s 0 to 3;
         // from s 4, 0.83-0.99x, the defaults among them). The generic CUDA tile
         // keeps them in shared memory at every s when they fit.
+        // Select only after the original tile/plane and memory plan are final.
+        // Reuse its cache allocation and preserve every plane-path fallback.
+        const long long pair_maps = 2LL * (map_pitch(kTileWidth + 2 * d->s) + kTileWidth) * (d->tile_height + 2 * d->s);
+        const long long pair_images = 2LL * (kTileWidth + 2LL * (d->a + d->s)) * (d->tile_height + 2LL * (d->a + d->s));
+        const bool paired = !d->rclip && d->nc == 1 && d->channels == nss::ChannelMode::Y &&
+                            d->weight == nss::NlmWeight::Welsch && d->d >= 2 && d->s >= 2 && d->s <= 4 &&
+                            d->tile_height == kTileHeight &&
+                            std::max(shared_maps, pair_maps) * static_cast<long long>(sizeof(float)) <= tile_shared;
+        const bool pair_stage =
+            paired &&
+            std::max(shared_maps, pair_maps + pair_images) * static_cast<long long>(sizeof(float)) <= tile_shared;
+        const long long paired_shared = std::max(shared_maps, pair_maps + (pair_stage ? pair_images : 0));
         const bool windows = !compact && !spatial && d->s >= kTileWindowMinS &&
                              shared_all * static_cast<long long>(sizeof(float)) <= tile_shared;
         const int fixed = d->s <= kTileFixedS ? d->s : -1;
         const bool uint_uv = d->packed_uv && d->vi.format.sampleType == stInteger;
-        const std::string id = spatial ? (compact ? "nlm_spatial_a2_s4_half" : "nlm_spatial_a2_s4") :
-                               partial_gap ? "nlm_rgb28_partial" :
-                               uint_uv ? "nlm_uv28_u16" :
-                               compact ? (d->packed_uv ? "nlm_uv28_h1" : "nlm_uv28_h0") :
-                               "nlm_tile_s" + (fixed < 0 ? std::string("x") : std::to_string(fixed)) + "_i" +
-                               (windows ? "1" : "0");
+        const std::string id = paired    ? "nlm_pairs_s" + std::to_string(d->s) + "_stage" + (pair_stage ? "1" : "0")
+                               : spatial ? (compact ? "nlm_spatial_a2_s4_half" : "nlm_spatial_a2_s4")
+                               : partial_gap ? "nlm_rgb28_partial"
+                               : uint_uv     ? "nlm_uv28_u16"
+                               : compact     ? (d->packed_uv ? "nlm_uv28_h1" : "nlm_uv28_h0")
+                                             : "nlm_tile_s" + (fixed < 0 ? std::string("x") : std::to_string(fixed)) +
+                                               "_i" + (windows ? "1" : "0");
         std::vector<std::uint32_t> spec = constants(*d);
-        spec.push_back(static_cast<std::uint32_t>(windows ? shared_all : shared_maps));
+        spec.push_back(static_cast<std::uint32_t>(paired ? paired_shared : windows ? shared_all : shared_maps));
         if (partial_gap) {
             spec.push_back(partial_gap);
             spec.push_back(static_cast<std::uint32_t>(maps_per_set[partial_gap - 1]));

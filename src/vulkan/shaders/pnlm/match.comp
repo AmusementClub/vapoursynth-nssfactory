@@ -190,9 +190,11 @@ void main() {
     // invocation in every round (uniform for the warp layer).
     const int per_round = 256 / WARP_L;
     const int rounds = (SLOTS + per_round - 1) / per_round;
-    const int ll = tid % WARP_L;
+    // Match ownership uses the raster tile above. Weighing follows the warp layer.
+    const int owner = w_index();
+    const int ll = owner % WARP_L;
     for (int round = 0; round < rounds; ++round) {
-        const int s = round * per_round + tid / WARP_L;
+        const int s = round * per_round + owner / WARP_L;
         const int slot = min(s, SLOTS - 1);
         const int k = s < SLOTS ? sk[slot] : 0;
         weigh(k, slot, k > 0 ? sref[slot] : 0, pr, pc.est, ll);

@@ -44,6 +44,7 @@ struct Da3dData : nss::Da3dParams {
     BackendArgs backend;
     DeviceInfo device;
     bool joint = false;
+    Da3dTile tile = Da3dTile::Single;
     std::size_t plane_floats = 0;  // largest plane
     std::size_t frame_floats = 0;  // the planes filtered (joint: three), side by side
     int unit_channels = 1;
@@ -158,7 +159,7 @@ const VSFrame* getFrame(int n, int activation, void* instance, void**, VSFrameCo
             }
         }
         if (count) {
-            da3d_run(units, count, tables, s.work.get(), s.work.bytes(), s.stats.as<unsigned long long>(), s.stream);
+            da3d_run(d->tile, units, count, tables, s.work.get(), s.work.bytes(), s.stats.as<unsigned long long>(), s.stream);
             const int outputs = d->joint ? 3 : count;
             bool direct_out[3]{};
             for (int c = 0; c < outputs; ++c) {
@@ -276,6 +277,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     {
         DeviceGuard guard(d.device.index);
+        d.tile = da3d_configure_tile(d.device.index, d.joint);
         std::vector<float> host(da3d_table_floats());
         da3d_fill_tables(host.data());
         d.tables = DeviceBuffer(host.size() * sizeof(float), d.budget);

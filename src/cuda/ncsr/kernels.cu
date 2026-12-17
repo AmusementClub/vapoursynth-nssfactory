@@ -50,6 +50,7 @@ struct NcsrModel {
     static constexpr bool kDivideAndConquer = true;
     static constexpr bool kWarpJacobi16 = true;
     static constexpr bool kSharedDc32 = true;
+    static constexpr bool kBroadcastGram16 = true;
     __device__ bool center() const { return true; }
 
     // Column weights exp(-distance / h) (nss::ncsr_group_weights); returns

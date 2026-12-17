@@ -9,6 +9,7 @@
 // CPU's bit for bit but is the same on every run (the trees' order is fixed).
 // The tiles' sums are added in tile order by a second kernel.
 #include "cuda/da3d/kernels.hpp"
+#include "cuda/da3d/shared_capacity.hpp"
 #include "cuda/runtime/error.hpp"
 #include "nss/params/da3d.hpp"
 
@@ -415,13 +416,13 @@ struct TileSet {
 };
 
 // T threads a block, B blocks an SM; Compact: only the first two transform
-// buffers (gray).
+// buffers (gray or the joint RGB capacity fallback).
 template <int C, int T, int B, bool Compact>
 __global__ void __launch_bounds__(T, B) da3d_tile_kernel(const __grid_constant__ TileSet set) {
     constexpr int kThreads = T;
     constexpr int kPer = kArea / T;
     constexpr int kRowStep = T / 64;
-    static_assert(T % 64 == 0 && kPer * T == kArea && (!Compact || C == 1), "element ownership");
+    static_assert(T % 64 == 0 && kPer * T == kArea, "element ownership");
     const int unit = static_cast<int>(blockIdx.x) >= set.first[1] ? (static_cast<int>(blockIdx.x) >= set.first[2] ? 2 : 1) : 0;
     const TileParams& p = set.plane[unit];
     extern __shared__ float shared[];
@@ -851,7 +852,53 @@ __global__ void __launch_bounds__(T, B) da3d_tile_kernel(const __grid_constant__
                     result[c][k] = fmaf(pl, kv[k], v);
                 }
             };
-            if (C == 1) {
+            if constexpr (C == 3 && Compact) {
+                // Reuse the two transform buffers. Preserve channel 0's
+                // shrunken spectrum in its retired input registers, then
+                // combine channels 0 and 1 exactly as in the four-buffer path.
+                prep(0, are, aim);
+                __syncthreads();
+                forward2(are, aim, tw, kThreads);
+                shrink(are, aim, threadIdx.x, kThreads);
+                __syncthreads();
+#pragma unroll
+                for (int k = 0; k < kPer; ++k) {
+                    const int off = (my_row + kRowStep * k) * kPitch + my_col;
+                    y[0][k] = are[off];
+                    g[0][k] = aim[off];
+                }
+                __syncthreads();
+                prep(1, are, aim);
+                __syncthreads();
+                forward2(are, aim, tw, kThreads);
+                shrink(are, aim, threadIdx.x, kThreads);
+                __syncthreads();
+#pragma unroll
+                for (int k = 0; k < kPer; ++k) {
+                    const int off = (my_row + kRowStep * k) * kPitch + my_col;
+                    const float re = y[0][k] - aim[off];
+                    const float im = g[0][k] + are[off];
+                    are[off] = re;
+                    aim[off] = im;
+                }
+                __syncthreads();
+                PH(3);
+                for (int step = 0; step < kInverseSteps; ++step) {
+                    transform_step(true, step, are, aim, tw, threadIdx.x, kThreads);
+                    __syncthreads();
+                }
+                take(0, are);
+                take(1, aim);
+                __syncthreads();
+                prep(2, are, aim);
+                __syncthreads();
+                forward2(are, aim, tw, kThreads);
+                shrink(are, aim, threadIdx.x, kThreads);
+                __syncthreads();
+                inverse2_real<kThreads>(are, aim, tw);
+                take_real(2, are, aim);
+                PH(4);
+            } else if (C == 1) {
                 prep(0, are, aim);
                 __syncthreads();
                 forward2(are, aim, tw, kThreads);
@@ -1102,7 +1149,39 @@ void da3d_fill_tables(float* host) {
     }
 }
 
-void da3d_run(const Da3dUnit* units, int count, const Da3dTables& tables, void* work, std::size_t work_bytes,
+Da3dTile da3d_configure_tile(int device, bool joint) {
+    auto configure = [](auto kernel, std::size_t smem) {
+        NSS_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+    };
+    const std::size_t full = 4 * kShared * sizeof(float), compact = 2 * kShared * sizeof(float);
+    // One channel keeps two buffers and 256 threads. Joint RGB uses four
+    // buffers when the actual kernel and device can accommodate them.
+    if (joint) {
+        int optin = 0;
+        NSS_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+        auto fits = [&](auto kernel, std::size_t dynamic) {
+            cudaFuncAttributes attr{};
+            NSS_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+            // The device attribute already excludes reserved capacity. Count
+            // this kernel's static allocation once, including compiler storage.
+            return optin >= 0 && da3d_shared_fits(attr.sharedSizeBytes, dynamic, static_cast<std::size_t>(optin));
+        };
+        if (fits(da3d_tile_kernel<3, 512, 1, false>, full)) {
+            configure(da3d_tile_kernel<3, 512, 1, false>, full);
+            return Da3dTile::JointFull;
+        } else if (fits(da3d_tile_kernel<3, 512, 1, true>, compact)) {
+            configure(da3d_tile_kernel<3, 512, 1, true>, compact);
+            return Da3dTile::JointCompact;
+        } else {
+            throw std::runtime_error("nss_cuda: DA3D joint RGB exceeds this device's opt-in shared-memory capacity");
+        }
+    } else {
+        configure(da3d_tile_kernel<1, 256, 2, true>, compact);
+        return Da3dTile::Single;
+    }
+}
+
+void da3d_run(Da3dTile tile, const Da3dUnit* units, int count, const Da3dTables& tables, void* work, std::size_t work_bytes,
               unsigned long long* stats_device, cudaStream_t stream) {
     if (count < 1 || count > 3 || (count > 1 && units[0].channels != 1))
         throw std::invalid_argument("nss_cuda: DA3D takes one joint unit or up to three planes");
@@ -1158,16 +1237,12 @@ void da3d_run(const Da3dUnit* units, int count, const Da3dTables& tables, void* 
     if (work_bytes < offset) throw std::invalid_argument("nss_cuda: DA3D work buffer too small");
     NSS_CUDA_CHECK(cudaMemsetAsync(stats_device, 0, 2 * sizeof(unsigned long long), stream));
     const unsigned blocks = static_cast<unsigned>(set.first[count]);
-    auto launch = [&](auto kernel, int threads, std::size_t smem) {
-        NSS_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-        kernel<<<blocks, threads, smem, stream>>>(set);
-    };
-    const std::size_t full = 4 * kShared * sizeof(float), compact = 2 * kShared * sizeof(float);
-    // One channel: 256 threads and two buffers (about 40 KiB), so two tiles
-    // share an SM and fill each other's barrier waits (512 threads in 64
-    // registers spilled). Joint RGB keeps its four buffers and 512 threads.
-    if (C == 3) launch(da3d_tile_kernel<3, 512, 1, false>, 512, full);
-    else launch(da3d_tile_kernel<1, 256, 2, true>, 256, compact);
+    constexpr std::size_t compact = 2 * kShared * sizeof(float);
+    switch (tile) {
+    case Da3dTile::JointFull: da3d_tile_kernel<3, 512, 1, false><<<blocks, 512, 2 * compact, stream>>>(set); break;
+    case Da3dTile::JointCompact: da3d_tile_kernel<3, 512, 1, true><<<blocks, 512, compact, stream>>>(set); break;
+    case Da3dTile::Single: da3d_tile_kernel<1, 256, 2, true><<<blocks, 256, compact, stream>>>(set); break;
+    }
     NSS_CUDA_CHECK_LAUNCH();
     for (int k = 0; k < count; ++k) {
         const Da3dUnit& u = units[k];

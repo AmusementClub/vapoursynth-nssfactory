@@ -107,6 +107,10 @@ def main():
         ("rgb plane off", rgb, dict(sigma=[5, 0, 3], **small)),
         ("rgb blind rclip", rgb, dict(rclip=rgb_guide, **small)),
     ]
+    # A 32-column capacity can produce a short group. At 16 actual
+    # columns the fixed Haar schedule of the original path still applies.
+    large = dict(sigma=8, block_size=[8, 8], block_step=[6, 8], group_size=[32, 32], q=[4, 4])
+    cases.extend((f"gray g32 range {r}", gray, dict(large, bm_range=r)) for r in (1, 2, 6))
     temporal = [
         ("gray r1", gray, dict(sigma=5, radius=1, **small)),
         ("rgb r1 blind", rgb, dict(radius=1, **small)),

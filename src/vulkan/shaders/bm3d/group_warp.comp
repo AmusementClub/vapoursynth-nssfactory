@@ -123,7 +123,7 @@ float group_total_f(float value) {
 }
 
 void main() {
-    const int lane = int(gl_LocalInvocationIndex), sub = lane % B;
+    const int lane = w_index(), sub = lane % B;
     const int r = w_workgroup() * PER_WARP + lane / B;
     const bool live = r < pc.batch;
 #if SPATIAL_BM3D

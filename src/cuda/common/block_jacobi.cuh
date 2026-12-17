@@ -45,9 +45,11 @@ __device__ __forceinline__ void jacobi_schedule(int round, int pair, int K, int&
 // round and takes every second row, so the walk is unrolled with the size a
 // constant and the pair's rotation read once a round: 1.17-1.30x over the
 // run-time-sized loop at 16 and 32 with the same bits.
-template <class Real, int KN, bool SingleWarp = false>
+template <class Real, int KN, bool SingleWarp = false, bool UniformRotations = false>
 __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identity, int lane) {
-    static_assert(!SingleWarp || KN == 16, "one warp holds two 16-column matrices");
+    static_assert(!SingleWarp || KN == 16 || KN == 32, "a warp holds one or two matrices");
+    static_assert(!UniformRotations || (SingleWarp && (KN == 16 || KN == 32)),
+                  "uniform rotations require one full warp");
     static_assert(KN >= 2 && KN % 2 == 0, "an even matrix size");
     constexpr int k = KN, half = KN / 2;
     for (int e = lane; identity && e < k * k; e += k) v[e] = (e / k == e % k) ? Real(1) : Real(0);
@@ -101,7 +103,7 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
 #pragma unroll
             for (int i = 0; i < half; ++i) {
                 const int row = row_first + 2 * i;
-                if (sn != Real(0)) {
+                if (UniformRotations || sn != Real(0)) {
                     const Real vip = v[row * k + p], viq = v[row * k + q];
                     v[row * k + p] = c * vip - sn * viq;
                     v[row * k + q] = sn * vip + c * viq;
@@ -109,17 +111,17 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
                 if (row < half) {
                     // Rows (pr, qr) of the pair `row`, columns (p, q).
                     const Real cr = cs[2 * row], sr = cs[2 * row + 1];
-                    if (sn != Real(0) || sr != Real(0)) {
+                    if (UniformRotations || sn != Real(0) || sr != Real(0)) {
                         int pr, qr;
                         jacobi_schedule(round, row, k, pr, qr);
                         Real a = g[pr * k + p], b = g[pr * k + q];
                         Real d = g[qr * k + p], e = g[qr * k + q];
-                        if (sn != Real(0)) {
+                        if (UniformRotations || sn != Real(0)) {
                             const Real ap = c * a - sn * b, aq = sn * a + c * b;
                             const Real dp = c * d - sn * e, dq = sn * d + c * e;
                             a = ap, b = aq, d = dp, e = dq;
                         }
-                        if (sr != Real(0)) {
+                        if (UniformRotations || sr != Real(0)) {
                             const Real ap = cr * a - sr * d, dp = sr * a + cr * d;
                             const Real bp = cr * b - sr * e, ep = sr * b + cr * e;
                             a = ap, d = dp, b = bp, e = ep;
@@ -176,7 +178,7 @@ __device__ __forceinline__ void warp_eigen_move_columns(Real* u, int jb, int dow
     u[2] = even1;
 }
 
-template <class Real>
+template <class Real, bool FixedDiagonal = false>
 __device__ void warp_eigen(Real* a, int k, Real* values) {
     const unsigned all = 0xffffffffu;
     const int lane = threadIdx.x & 31;
@@ -218,7 +220,10 @@ __device__ void warp_eigen(Real* a, int k, Real* values) {
                 // The rotation that clears apq: t = tan, from x = aqq - app and y = 2 apq
                 // (t = sign(x) y / (|x| + hypot(x, y))); c by a reciprocal square root
                 // with one Newton step, so that c^2 + s^2 = 1 to rounding.
-                const Real app = x[0][slot], apq = x[0][slot + 1], aqq = x[1][slot + 1];
+                // Constant array indices keep these selections in registers.
+                const Real app = FixedDiagonal ? (slot ? x[0][2] : x[0][0]) : x[0][slot];
+                const Real apq = FixedDiagonal ? (slot ? x[0][3] : x[0][1]) : x[0][slot + 1];
+                const Real aqq = FixedDiagonal ? (slot ? x[1][3] : x[1][1]) : x[1][slot + 1];
                 if (apq * apq > tolerance * tolerance * fabs(app * aqq) && fabs(apq) > floor) {
                     const Real dx = aqq - app, dy = Real(2) * apq;
                     const Real square = fma(dx, dx, dy * dy);
@@ -273,8 +278,8 @@ __device__ void warp_eigen(Real* a, int k, Real* values) {
         if (!__any_sync(all, large)) break;
     }
     if (diagonal) {
-        if (r0 < k) values[r0] = x[0][slot];
-        if (r0 + 1 < k) values[r0 + 1] = x[1][slot + 1];
+        if (r0 < k) values[r0] = FixedDiagonal ? (slot ? x[0][2] : x[0][0]) : x[0][slot];
+        if (r0 + 1 < k) values[r0 + 1] = FixedDiagonal ? (slot ? x[1][3] : x[1][1]) : x[1][slot + 1];
     }
 #pragma unroll
     for (int dr = 0; dr < 2; ++dr) {

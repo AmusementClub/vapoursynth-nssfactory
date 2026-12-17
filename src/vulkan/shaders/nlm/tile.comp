@@ -41,7 +41,17 @@
 #endif
 #define PACKED_UV (HALF_UV || UINT_UV)
 #define DIRECT_UV (TH == 28 && S == 4 && !IMG)
+#ifndef PAIRED_LUMA
+#define PAIRED_LUMA 0
+#endif
+#ifndef PAIR_STAGE
+#define PAIR_STAGE 0
+#endif
+#if PAIRED_LUMA
+#define PIX 4
+#else
 #define PIX 2
+#endif
 #define NT (TW * TH / PIX)
 #define FLT_EPSILON 1.1920928955078125e-07
 
@@ -376,6 +386,10 @@ void tile_weights(uint dm, uint hs, uint wt, uint center, uint neighbor, int ox,
 uint64_t load_map(int i) { return i == -1 ? pc.load1 : i == -2 ? pc.load2 : i == -3 ? pc.load3 : 0ul; }
 uint64_t save_map(int i) { return i == -1 ? pc.save1 : i == -2 ? pc.save2 : i == -3 ? pc.save3 : 0ul; }
 
+#if PAIRED_LUMA
+#include "nlm/paired.glsl"
+#endif
+
 void main() {
     const int tid = int(gl_LocalInvocationID.x);
     const int width = pc.width, height = pc.height, a = SPATIAL_A2 != 0 ? 2 : pc.a;
@@ -386,11 +400,20 @@ void main() {
     const uint hs = dm + uint((map_pitch(TW + a) + map_pitch(2 * s)) * (TH + a + 2 * s));
     const uint wt = hs + uint(map_pitch(TW + a) * (TH + a + 2 * s));
 
+#if S >= 0
+    // tile_rows evaluates four adjacent sums even on clipped rows. The
+    // active width and row pitch vary with the displacement, so initialize
+    // the entire distance region once before writing the first map.
+    for (uint i = uint(tid); i < hs; i += uint(NT)) smem[i] = 0.0f;
+    memoryBarrierShared();
+    barrier();
+#endif
+
     int x[PIX], y[PIX];
     bool inside[PIX];
     float weight[PIX], max_weight[PIX], sum0[PIX], sum1[PIX], sum2[PIX];
     [[unroll]] for (int k = 0; k < PIX; ++k) {
-#if DIRECT_UV
+#if DIRECT_UV || PAIRED_LUMA
         const int local = tid % TW + (tid / TW * PIX + k) * TW;
 #else
         const int local = tid + k * NT;
@@ -437,11 +460,14 @@ void main() {
         }
     }
 #endif
+#if PAIRED_LUMA
+    if (interior) paired_temporal(tid, x0, y0, sum0, weight, max_weight);
+#endif
     // F16 benefits from compiling the spatial offsets separately. Keep the
     // U16 and planar variants in one loop to limit shader size.
 #if !SPATIAL_A2
 #define SPATIAL_ONLY 0
-    for (int i = -pc.d; i <= (HALF_UV != 0 ? -1 : 0); ++i) {
+    for (int i = PAIRED_LUMA != 0 && interior ? 0 : -pc.d; i <= (HALF_UV != 0 ? -1 : 0); ++i) {
         const bool spatial = HALF_UV == 0 && i == 0;
 #include "nlm/layer.glsl"
     }

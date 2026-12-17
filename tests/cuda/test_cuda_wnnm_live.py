@@ -131,6 +131,27 @@ def main():
         # The default rolling mode.
         check(label + " rolling", clip, core.nss.VAggregate(core.nss.WNNM(clip, **kw), clip, radius=r),
               core.nss_cuda.WNNM(clip, **kw), core.nss_cuda.WNNM(clip, **kw))
+    if not args.quick:
+        # Compare a one-slot forward gap against a fresh walk in center
+        # order. Include the exact 2R cutoff, reverse seeks and the last
+        # short chunk. Disable the VS output cache to force each walk.
+        src = make_clip(core, vs.GRAYS, 83, 71, 131, length=23)
+        for chunk in (1, 3):
+            opts = dict(sigma=5, group_size=17, block_step=4, radius=3, rolling_chunk=chunk,
+                        rolling_cache_chunks=1, num_streams=1, bm_range=4)
+            sequential = core.nss_cuda.WNNM(src, **opts)
+            expected = []
+            for n in range(src.num_frames):
+                with sequential.get_frame(n) as frame:
+                    expected.append(np.asarray(frame[0]).tobytes())
+            seek = core.nss_cuda.WNNM(src, **opts)
+            core.std.SetVideoCache(seek, mode=0)
+            for n in (0, 2 * chunk, 3 * chunk + 6, 22, 21, 1, 6, 8, 15, 0):
+                with seek.get_frame(n) as frame:
+                    if np.asarray(frame[0]).tobytes() != expected[n]:
+                        failures.append(f"gap carry chunk {chunk} at {n}: different from sequential")
+                count += 1
+
     # Repeated create/free must not leak device memory or fail.
     for _ in range(2 if args.quick else 20):
         core.nss_cuda.WNNM(gray, sigma=5).get_frame(0)

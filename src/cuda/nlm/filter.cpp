@@ -824,7 +824,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     // charged (rows at most 64-byte aligned), whatever the channels filtered.
     std::size_t output_bytes = 0;
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
-        const std::size_t row = (static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * sizeof(float) + 63) & ~std::size_t{63};
+        const std::size_t bytes =
+            static_cast<std::size_t>(nss::plane_width(d->vi, plane)) * d->vi.format.bytesPerSample;
+        const std::size_t row = (bytes + 63) & ~std::size_t{63};
         output_bytes += row * static_cast<std::size_t>(nss::plane_height(d->vi, plane));
     }
     // Tile path: the cache holds a window at least; by default every frame in
@@ -844,7 +846,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     const bool common_uv = uv && !d->rclip && d->a == 2 && d->s == 4 && d->weight == nss::NlmWeight::Welsch;
     const bool resident_uv = d->gpu && common_uv && d->d <= 1;
     // Paired UV computes both directions together without frame-sized maps.
-    const bool reuse_weights = d->d == 1 && !resident_uv;
+    const bool paired_luma = d->distance == NlmDistance::Luma && !d->rclip && d->weight == nss::NlmWeight::Welsch &&
+                             nlm_paired_luma(d->width, d->height, d->a, d->s);
+    const bool reuse_weights = d->d == 1 && !resident_uv && !paired_luma;
     const auto plan_tiles = [&](std::size_t n) {
         streams = n;
         stages = streams + kTileExtraStages;
@@ -890,7 +894,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         if (limit / static_cast<std::size_t>(d->backend.num_streams) < need) {
             throw std::invalid_argument("nss_cuda.NLM: memory_limit_mb is too small for this clip: each of the " +
                                         std::to_string(d->backend.num_streams) + " stream(s) needs at least " +
-                                        std::to_string((need >> 20) + 1) + " MiB");
+                                        std::to_string(1 + ((need - 1) >> 20)) + " MiB");
         }
     }
     DeviceGuard guard(d->device.index);
@@ -937,9 +941,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         d->pool = std::make_unique<SlotPool<Slot>>(std::move(slots));
     }
     if (d->gpu && d->budget) {
-        std::size_t reserved = d->budget->snapshot().bytes[static_cast<std::size_t>(nss::ResourceKind::Workspace)];
-        if (!d->tiles) reserved += slot_device_bytes(*d) * static_cast<std::size_t>(d->backend.num_streams);
-        d->gpu->reserve(reserved);
+        // DeviceBuffer already charged each plane slot to Workspace. Replace
+        // the pre-allocation reservation with the actual allocation, once.
+        d->gpu->reserve(d->budget->snapshot().bytes[static_cast<std::size_t>(nss::ResourceKind::Workspace)]);
     }
 
     const auto pattern = d->d == 0 ? rpStrictSpatial : rpGeneral;

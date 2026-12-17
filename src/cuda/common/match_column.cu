@@ -8,6 +8,14 @@ namespace {
 
 constexpr int kThreads = 128;
 constexpr int kQueue = 8;
+constexpr int kWarp = 32;
+static_assert(kThreads % kWarp == 0);
+
+// For N references in a warp, (N-1)*step + block columns are needed.
+// The rightmost reference can move left, but never right, at the image edge.
+// Spreading the apron across the warp costs ceil(block/step)-1 output slots
+// and drops one whole live column per thread from both pixel arrays.
+__host__ __device__ constexpr int column_references(int block, int step) { return kWarp - (block - 1) / step; }
 constexpr unsigned kInf = 0x7f800000u;
 constexpr unsigned long long kEmpty = ~0ull;
 constexpr unsigned kAll = 0xffffffffu;
@@ -67,11 +75,11 @@ struct RowBlock {
 };
 
 __device__ __forceinline__ RowBlock row_block(const RasterGrid& grid, int row, int col_first, int ref_begin,
-                                              int ref_count) {
+                                              int ref_count, int capacity = kThreads) {
     RowBlock block;
     block.row = row;
     block.lo_col = max(col_first, ref_begin - row * grid.nx);
-    block.hi_col = min(min(col_first + kThreads, grid.nx), ref_begin + ref_count - row * grid.nx) - 1;
+    block.hi_col = min(min(col_first + capacity, grid.nx), ref_begin + ref_count - row * grid.nx) - 1;
     block.any = row < grid.ny && block.lo_col <= block.hi_col;
     return block;
 }
@@ -95,21 +103,24 @@ __device__ __forceinline__ void write_out(const unsigned long long (&table)[K], 
     counts[ref] = 1 + filled;
 }
 
-template <int B, int K, int CPT>
-__global__ void __launch_bounds__(kThreads) column_match_kernel(const float* plane, MatchGeometry g, RasterGrid grid,
-                                                               int ref_begin, int ref_count, int row_first, int segs,
-                                                               DeviceMatch* out, int* counts) {
-    __shared__ float colsum[2][kThreads * CPT + B];
+template <int B, int K, int Step>
+__global__ void __launch_bounds__(kThreads)
+    column_match_kernel(const float* plane, MatchGeometry g, RasterGrid grid, int ref_begin, int ref_count,
+                        int row_first, int segs, DeviceMatch* out, int* counts) {
+    __shared__ float colsum[2][kThreads * Step];
     __shared__ unsigned long long queue[kQueue][kThreads];
-    const int tid = threadIdx.x;
-    const int col_first = (blockIdx.x % segs) * kThreads;
-    const RowBlock block = row_block(grid, row_first + blockIdx.x / segs, col_first, ref_begin, ref_count);
+    constexpr int outputs = column_references(B, Step);
+    constexpr int warps = kThreads / kWarp;
+    const int tid = threadIdx.x % kWarp;
+    const int warp = threadIdx.x / kWarp;
+    const int offset = warp * kWarp * Step;
+    const int col_first = ((blockIdx.x % segs) * warps + warp) * outputs;
+    const RowBlock block = row_block(grid, row_first + blockIdx.x / segs, col_first, ref_begin, ref_count, outputs);
     if (!block.any) return;
     const int base = block.row * grid.nx;
     const int col = col_first + tid;
     const bool live = col >= block.lo_col && col <= block.hi_col;
     const int x0 = grid.x(base + block.lo_col);
-    const int span = grid.x(base + block.hi_col) - x0 + B;
     const int yr = grid.y(base + block.lo_col);
     const int cx = live ? grid.x(base + col) : x0;
     const int lo = g.lo(), hi = g.hi();
@@ -117,12 +128,10 @@ __global__ void __launch_bounds__(kThreads) column_match_kernel(const float* pla
     const int last_row = g.height - 1, last_col = g.width - 1;
     const long long pitch = g.pitch;
 
-    float ref[CPT][B];
-    bool own[CPT];
+    float ref[Step][B];
 #pragma unroll
-    for (int c = 0; c < CPT; ++c) {
-        const int j = tid + c * kThreads;
-        own[c] = j < span;
+    for (int c = 0; c < Step; ++c) {
+        const int j = tid + c * kWarp;
         const int x = min(x0 + j, last_col);
 #pragma unroll
         for (int k = 0; k < B; ++k) ref[c][k] = plane[(yr + k) * pitch + x];
@@ -134,15 +143,15 @@ __global__ void __launch_bounds__(kThreads) column_match_kernel(const float* pla
     int buf = 0;
 
     for (int dx = -lo; dx <= hi; ++dx) {
-        int xs[CPT];
-        float values[CPT][B];
+        int xs[Step];
+        float values[Step][B];
 #pragma unroll
-        for (int c = 0; c < CPT; ++c) xs[c] = min(max(x0 + tid + c * kThreads + dx, 0), last_col);
+        for (int c = 0; c < Step; ++c) xs[c] = min(max(x0 + tid + c * kWarp + dx, 0), last_col);
 #pragma unroll
         for (int k = 0; k < B - 1; ++k) {
             const long long row = min(max(yr - lo + k, 0), last_row) * pitch;
 #pragma unroll
-            for (int c = 0; c < CPT; ++c) values[c][k + 1] = plane[row + xs[c]];
+            for (int c = 0; c < Step; ++c) values[c][k + 1] = plane[row + xs[c]];
         }
         const int xc = cx + dx;
         const bool col_ok = live && xc >= 0 && xc <= max_x;
@@ -154,25 +163,25 @@ __global__ void __launch_bounds__(kThreads) column_match_kernel(const float* pla
                 const int ytop = yr + dy;
                 const long long row = min(max(ytop + B - 1, 0), last_row) * pitch;
 #pragma unroll
-                for (int c = 0; c < CPT; ++c) {
+                for (int c = 0; c < Step; ++c) {
                     values[c][s] = plane[row + xs[c]];
-                    if (own[c]) {
-                        float sum = 0.f;
+                    float sum = 0.f;
 #pragma unroll
-                        for (int k = 0; k < B; ++k) {
-                            const float d = ref[c][k] - values[c][(s + 1 + k) % B];
-                            sum = fmaf(d, d, sum);
-                        }
-                        colsum[buf][tid + c * kThreads] = sum;
+                    for (int k = 0; k < B; ++k) {
+                        const float d = ref[c][k] - values[c][(s + 1 + k) % B];
+                        sum = fmaf(d, d, sum);
                     }
+                    colsum[buf][offset + tid + c * kWarp] = sum;
                 }
-                __syncthreads();
+                // Each warp has disjoint buffers and exits uniformly. Alternating
+                // buffers also orders reads before reuse two iterations later.
+                __syncwarp(kAll);
                 if (col_ok && ytop >= 0 && ytop <= max_y && (dx | dy) != 0) {
-                    const float sum = column_total<B>(colsum[buf] + (cx - x0));
-                    const unsigned long long key =
-                        static_cast<unsigned long long>(min(__float_as_uint(sum), kInf)) << 32 |
-                        static_cast<unsigned>(ytop) << 16 | static_cast<unsigned>(xc);
-                    if (key < table[K - 1]) queue[queued++][tid] = key;
+                    const float sum = column_total<B>(colsum[buf] + offset + (cx - x0));
+                    const unsigned long long key = static_cast<unsigned long long>(min(__float_as_uint(sum), kInf))
+                                                       << 32 |
+                                                   static_cast<unsigned>(ytop) << 16 | static_cast<unsigned>(xc);
+                    if (key < table[K - 1]) queue[queued++][threadIdx.x] = key;
                 }
                 if (__any_sync(kAll, queued == kQueue)) flush<K>(table, queue, queued);
                 buf ^= 1;
@@ -332,18 +341,18 @@ bool launch_column(const float* plane, const MatchGeometry& g, const RasterGrid&
                    DeviceMatch* out, int* counts, cudaStream_t stream) {
     const int row_first = ref_begin / grid.nx;
     const int row_last = (ref_begin + ref_count - 1) / grid.nx;
-    const int segs = (grid.nx + kThreads - 1) / kThreads;
+    const int columns = (kThreads / kWarp) * column_references(B, grid.step);
+    const int segs = (grid.nx + columns - 1) / columns;
     const int blocks = (row_last - row_first + 1) * segs;
     switch (grid.step) {
-#define NSS_COLUMN_STEP(S)                                                                                       \
-    case S:                                                                                                      \
-        if constexpr ((B == 4 && S == 2) || (B == 16 && K == 31)) {                                             \
-            return false;                                                                                        \
-        } else {                                                                                                 \
-            column_match_kernel<B, K, S + 1><<<blocks, kThreads, 0, stream>>>(plane, g, grid, ref_begin,         \
-                                                                              ref_count, row_first, segs, out,   \
-                                                                              counts);                           \
-        }                                                                                                        \
+#define NSS_COLUMN_STEP(S)                                                                                             \
+    case S:                                                                                                            \
+        if constexpr ((B == 4 && S == 2) || (B == 16 && K == 31)) {                                                    \
+            return false;                                                                                              \
+        } else {                                                                                                       \
+            column_match_kernel<B, K, S>                                                                               \
+                <<<blocks, kThreads, 0, stream>>>(plane, g, grid, ref_begin, ref_count, row_first, segs, out, counts); \
+        }                                                                                                              \
         break;
         NSS_COLUMN_STEP(1)
         NSS_COLUMN_STEP(2)

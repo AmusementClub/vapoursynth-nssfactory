@@ -88,6 +88,8 @@ struct NlmTileArgs {
 };
 // Whether the window (2d + 1 frames) and the tile's shared memory fit.
 bool nlm_tile_supported(int d, int a, int s);
+// Both temporal directions evaluated together. No saved weight maps.
+bool nlm_paired_luma(int width, int height, int a, int s);
 void nlm_tile(const NlmTileArgs& args, cudaStream_t stream);
 
 }  // namespace nss_cuda

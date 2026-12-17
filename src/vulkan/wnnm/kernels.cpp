@@ -39,8 +39,8 @@ std::size_t wnnm_scratch_floats(int group) {
     return group > 16 ? kBlockFloats : 0;
 }
 
-const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes, bool uncentered) {
-    const auto width = gram_subgroup_size(device_->caps(), lanes, force_emulation_);
+const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes, bool uncentered, std::uint32_t invocations) {
+    const auto width = gram_subgroup_size(device_->caps(), lanes, force_emulation_, invocations);
     std::string id = name;
     if (lanes > 0) id += width ? "_n" : "_e";
     const std::string key = uncentered ? id + "_uncentered" : id;
@@ -61,8 +61,8 @@ void WnnmKernels::prepare(int group, bool residual) {
         pipeline("wnnm_gram_solve", 0);
         pipeline("wnnm_gram_apply", 0);
     } else {
-        pipeline(group <= 16 ? "wnnm_gram_block_n16" : "wnnm_gram_block_n32", group <= 16 ? 16 : 32, !residual);
-        if (group > 16) pipeline("wnnm_gram_apply_n32", 0, !residual);
+        pipeline(group <= 16 ? "wnnm_gram_block_n16" : "wnnm_gram_block_g32", group <= 16 ? 16 : 32, !residual);
+        if (group > 16) pipeline("wnnm_gram_apply_g32", 32, !residual, 128);
     }
 }
 
@@ -99,9 +99,10 @@ void WnnmKernels::filter(VkCommandBuffer commands, const WnnmGroupArgs& a) {
         dispatch(commands, pipeline("wnnm_gram_block_n16", 16, !a.residual), &push, batch);
     } else {
         if (!a.scratch) throw std::logic_error("nss_vk: WNNM groups above 16 need the eigen scratch");
-        dispatch(commands, pipeline("wnnm_gram_block_n32", 32, !a.residual), &push, batch);
+        dispatch(commands, pipeline("wnnm_gram_block_g32", 32, !a.residual), &push, batch);
         compute_barrier(*device_, commands);
-        dispatch(commands, pipeline("wnnm_gram_apply_n32", 0, !a.residual), &push, (batch + kGroupsPerApplyWorkgroup - 1) / kGroupsPerApplyWorkgroup);
+        dispatch(commands, pipeline("wnnm_gram_apply_g32", 32, !a.residual, 128), &push,
+                 (batch + kGroupsPerApplyWorkgroup - 1) / kGroupsPerApplyWorkgroup);
     }
 }
 

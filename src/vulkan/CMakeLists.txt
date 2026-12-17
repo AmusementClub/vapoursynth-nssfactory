@@ -76,6 +76,13 @@ foreach(_nss_s RANGE -1 8)
                       DEFINES S=${_nss_s} IMG=${_nss_img})
   endforeach()
 endforeach()
+# Paired temporal luma, direct or two-neighbour LDS staging. Wave-size neutral.
+foreach(_nss_s RANGE 2 4)
+  foreach(_nss_stage 0 1)
+    nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_pairs_s${_nss_s}_stage${_nss_stage} nlm/tile.comp
+                      DEFINES S=${_nss_s} IMG=0 PAIRED_LUMA=1 PAIR_STAGE=${_nss_stage})
+  endforeach()
+endforeach()
 # Single-frame Welsch, fixed search and patch radii. Interleave resident half UV only.
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_spatial_a2_s4 nlm/tile.comp
                   DEFINES S=4 IMG=0 SPATIAL_A2=1 TH=26)
@@ -216,8 +223,8 @@ foreach(_nss_emu 0 1)
                     match_lane_b8_l8_c1_p_${_nss_layer}_pair2_seed common/match_lane.comp
                     DEFINES B=8 L=8 C=1 PREDICTIVE=1 PS2=1 PAIR2=1 SEEDED=1 MATCH_WARPS=8 WARP_EMULATED=${_nss_emu})
 endforeach()
-# Exact column-reuse matching for one-channel spatial searches. CPT is step + 1,
-# the number of 128-reference segments a thread covers. B12/B16 group 8 uses
+# Non-paired column matchers keep existing shader IDs with suffix step + 1.
+# Each invocation owns step columns including apron work. B12/B16 group 8 uses
 # the paired layout of the eight-lane matcher; B4 step 2, B12 step 3 and B16
 # group 32 stay out (B16 group 8 step 3 also uses square), and get no shaders.
 foreach(_nss_b 4 8 12 16)
@@ -232,8 +239,9 @@ foreach(_nss_b 4 8 12 16)
       if((_nss_b EQUAL 4 AND _nss_cpt EQUAL 3) OR (_nss_b EQUAL 12 AND _nss_cpt EQUAL 4))
         continue()
       endif()
+      math(EXPR _nss_step "${_nss_cpt} - 1")
       nss_vk_add_shader(NSS_VK_SPIRV_SOURCES match_column_b${_nss_b}_k${_nss_k}_c${_nss_cpt} common/match_column.comp
-                        DEFINES B=${_nss_b} K=${_nss_k} CPT=${_nss_cpt})
+                        DEFINES B=${_nss_b} K=${_nss_k} CPT=${_nss_step})
     endforeach()
   endforeach()
 endforeach()
@@ -307,6 +315,11 @@ nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_spatial_b8_g8 bm3d/group_warp.comp L
                   DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 SPATIAL_BM3D=1 TOP7_SIDE=19 NY=4)
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_predict_b8_g8 bm3d/group_warp.comp LIGHT
                   DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 JOINT_BM3D=1)
+# Dedicated B16/G32 Basic CTA, including 32 KiB shared-memory devices.
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_large_b16_g32_h bm3d/group_large_basic.comp LIGHT
+                  DEFINES B=16 G=32 WIENER=0)
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_large_b16_g32_w bm3d/group_large_wiener.comp LIGHT
+                  DEFINES B=16 G=32 WIENER=1)
 set(_nss_bm3d_warp 402 404 408 416 432 802 804 808 816 1602 1604 1608 1616)
 set(_nss_bm3d_warp_hard 464 832 1632)
 foreach(_nss_b 1 2 4 8 12 16 32)
@@ -397,6 +410,12 @@ foreach(_nss_emu 0 1)
   foreach(_nss_n 16 32)
     nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_block_n${_nss_n}_${_nss_layer} wnnm/gram_block.comp LIGHT
                       DEFINES N=${_nss_n} WARP_EMULATED=${_nss_emu})
+    if(_nss_n EQUAL 32)
+      nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_block_g32_${_nss_layer} wnnm/gram_block.comp LIGHT
+                        DEFINES N=32 WARP_EMULATED=${_nss_emu} G32_OPTIMIZED=1)
+      nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_apply_g32_${_nss_layer} wnnm/gram_apply_block.comp
+                        DEFINES N=32 WARP_EMULATED=${_nss_emu} G32_OPTIMIZED=1)
+    endif()
   endforeach()
 endforeach()
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_solve wnnm/gram_solve.comp LIGHT)

@@ -118,8 +118,25 @@ def main():
         ("rgb wmode2 h20", rgb, dict(wmode=2, h=20.0)),
         ("gray s30 wmode3 h20", gray, dict(s=30, wmode=3, h=20.0)),
     ]
+    # Exercise the luma interior and clamped tails in the same dispatch.
+    luma = make_clip(core, vs.GRAYS, 195, 163, 73, length=7)
+    cases.extend([
+        ("luma interior spatial", luma, dict(d=0, a=10, s=3, h=10.0)),
+        ("luma paired s2", luma, dict(d=2, a=4, s=2, h=10.0)),
+        ("luma paired s3", luma, dict(d=2, a=7, s=3, h=8.0, wref=0.5)),
+        ("luma paired s4", luma, dict(d=3, a=5, s=4, h=10.0)),
+        ("luma maps tail", luma, dict(d=1, a=4, s=3, wmode=2, h=12.0)),
+    ])
     if args.quick:
         cases = [cases[0], cases[5], cases[7], cases[9]]
+    # Keep these clipped rows in --quick for compute-sanitizer --tool
+    # initcheck --initcheck-address-space all. Vector reads of padding
+    # can be invisible in the output when only unused sums consume it.
+    clipped = make_clip(core, vs.GRAYS, 104, 98, 74, length=5)
+    cases.extend([
+        ("clipped odd patch radius", clipped, dict(d=2, a=4, s=3, h=5.0)),
+        ("clipped even patch radius", clipped, dict(d=1, a=10, s=8, h=5.0)),
+    ])
     failures, worst, count = [], float("inf"), 0
     for label, clip, kw in cases:
         cpu = core.nss.NLM(clip, **kw)

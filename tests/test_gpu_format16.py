@@ -164,6 +164,34 @@ def run_case(core, ns, gpu, name, layout, kind, range_prop=None, mode="spatial",
         assert first == tuple(np.asarray(plane).tobytes() for plane in actual.get_frame(2)), label
 
 
+def check_nlm_budget(core, ns, gpu):
+    # 1024² makes every plane an exact MiB multiple. Charge the output
+    # by its sample size, while the internal slot remains float32.
+    for kind, reference in ((vs.INTEGER, False), (vs.FLOAT, False), (vs.FLOAT, True)):
+        src = source(core, (vs.GRAY, 0, 0, 1024, 1024), kind, 1, 106, reference)
+        if gpu:
+            src = src.std.GPUUpload()
+        for a, s, host_mib, gpu_mib in ((2, 4, 20, 10), (1, 32, 40, 30)):
+            # s=32 exceeds the tile capacity. This also checks the plane
+            # slot reservation independently of the default tile selection.
+            mib = gpu_mib + (2 if reference else 0) if gpu else host_mib
+            opts = dict(a=a, s=s, d=0, num_streams=1)
+            try:
+                ns.NLM(src, memory_limit_mb=mib - 1, **opts)
+            except vs.Error as error:
+                if "memory_limit_mb" not in str(error):
+                    raise
+            else:
+                raise AssertionError(f"NLM accepted {mib - 1} MiB for {src.format.name}, s={s}")
+            normal = ns.NLM(src, **opts)
+            limited = ns.NLM(src, memory_limit_mb=mib, **opts)
+            if gpu:
+                normal, limited = normal.std.GPUDownload(), limited.std.GPUDownload()
+            with normal.get_frame(0) as x, limited.get_frame(0) as y:
+                assert np.asarray(x[0]).tobytes() == np.asarray(y[0]).tobytes()
+                assert y.props["_NSSResourcePeak"] <= y.props["_NSSResourceLimit"] == mib << 20
+
+
 def check_pnlm_budget(core, ns):
     # Keep the same two streams and full window. The extra 8x8 match keys
     # fit only in the unlimited node. Include short windows at both ends.
@@ -352,6 +380,8 @@ def main():
                 out = ns.WNNM(src, rclip=src, sigma=[0, 3, 3], radius=1, rolling_chunk=2)
                 assert out.gpu_resident and out.format.id == fmt
                 assert out.get_frame(2).props["_NSSResourceBytes"][2] == 0
+    if args.ns == "nss_cuda":
+        check_nlm_budget(core, ns, args.gpu)
     reject_lower(core, ns, args.gpu, names)
     for kind in (vs.INTEGER, vs.FLOAT):
         if args.cpu:
