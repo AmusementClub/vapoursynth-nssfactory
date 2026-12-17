@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// B16/G32 Wiener, one 32 KiB shared cube per workgroup. The existing
-// two-cube device workspace keeps the gains, with its planned size unchanged.
+// B16/G32 Wiener, one 32 KiB shared cube per workgroup. One additional
+// 8192-float cube per group holds the gains in device scratch.
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
@@ -83,7 +83,7 @@ void main() {
     if (group >= pc.batch) return;
     const int thread = int(gl_LocalInvocationID.x);
     const int count = min(Counts(pc.counts).c[group], 32);
-    const uint64_t gain_address = pc.scratch + uint64_t(group) * 65536ul;
+    const uint64_t gain_address = pc.scratch + uint64_t(group) * 32768ul;
     load_cube(pc.ref, group, count, thread);
     transform_cube(false, thread);
     const float sigma2 = kScale * kScale * pc.sigma * pc.sigma;
