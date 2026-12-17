@@ -1130,9 +1130,13 @@ void bm3d_predict_groups(const Bm3dGroupArgs& a, TemporalWindow window, RasterGr
     NSS_CUDA_CHECK_LAUNCH();
 }
 
-void bm3d_filter_groups(const Bm3dGroupArgs& args, cudaStream_t stream) {
+void bm3d_filter_groups(const Bm3dGroupArgs& args, int step, cudaStream_t stream) {
     if (args.batch <= 0) return;
-    if (launch_cooperative(args, stream)) return;
+    // At 128 samples per warp lane, dense Basic grids still favor the
+    // warp kernel. Wider steps and larger groups benefit from cooperation.
+    const bool dense_basic = !args.ref && args.block * args.group == 128 && step <= 4 &&
+                             warp_serves(args.block, args.group, false);
+    if (!dense_basic && launch_cooperative(args, stream)) return;
     if (!launch_warps(args, stream) && !launch_shapes(args, stream)) {
         throw std::logic_error("nss_cuda: unsupported BM3D block or group size");
     }

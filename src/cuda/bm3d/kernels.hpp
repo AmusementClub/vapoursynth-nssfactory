@@ -46,6 +46,6 @@ bool bm3d_fuses(int block, int group, bool wiener);
 std::size_t bm3d_scratch_floats(int block, int group, bool wiener);
 void bm3d_predict_groups(const Bm3dGroupArgs& args, TemporalWindow window, RasterGrid grid, int begin, int height,
                          cudaStream_t stream);
-void bm3d_filter_groups(const Bm3dGroupArgs& args, cudaStream_t stream);
+void bm3d_filter_groups(const Bm3dGroupArgs& args, int step, cudaStream_t stream);
 
 }  // namespace nss_cuda
