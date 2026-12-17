@@ -416,6 +416,20 @@ __device__ __forceinline__ void uv_pair_weights(float* dm, const NlmTileArgs& a,
     __syncthreads();  // the next offset may overwrite either map
 }
 
+// Keep initialization out of the hot loop's register allocation. With
+// CUDA 13.3, inlining the clear makes SM86/89 spill even on direct S8
+// reads. Blackwell already fits the direct path with the inline clear.
+template <int NT>
+__device__ __forceinline__ void clear_distance(float* dm, int distance_floats) {
+    for (int i = threadIdx.x; i < distance_floats / 4; i += NT)
+        reinterpret_cast<float4*>(dm)[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+}
+
+template <int NT>
+__device__ __noinline__ void clear_distance_out_of_line(float* dm, int distance_floats) {
+    clear_distance<NT>(dm, distance_floats);
+}
+
 template <int TW, int TH, int PIX, int S, bool IMG, bool KEEP, NlmTileMode Mode = NlmTileMode::Generic,
           int SpatialChannels = 0, int UvRadius = 2, bool LumaOnly = false>
 __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
@@ -445,8 +459,19 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
     // active width and pitch can change with each clamped displacement.
     // Initialize the maximum distance map once before the first fill.
     if constexpr (S >= 0) {
-        for (int i = tid; i < distance_floats / 4; i += NT)
-            reinterpret_cast<float4*>(dm)[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        // CUDA 13.3 ptxas: Turing benefits from inlining most window
+        // clears, except S5/6 where it doubles the spill traffic.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        constexpr bool inline_clear = IMG ? (S < 5 || S > 6) : (!KEEP && S == 6);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        constexpr bool inline_clear = !IMG;
+#else
+        constexpr bool inline_clear = false;
+#endif
+        if constexpr (inline_clear)
+            clear_distance<NT>(dm, distance_floats);
+        else
+            clear_distance_out_of_line<NT>(dm, distance_floats);
         __syncthreads();
     }
 
