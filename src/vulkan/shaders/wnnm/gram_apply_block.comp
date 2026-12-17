@@ -62,11 +62,10 @@ void main() {
         const float mu = center ? sum / float(max(n, 1)) : 0.0f;
         float out_ = 0.0f;
         [[unroll]] for (int k = 0; k < N; ++k) out_ = fma(k < n ? row[k] - mu : 0.0f, acc[k], out_);
-        // Keep the exchange loop converged. Inactive lanes add an integer zero
-        // to a valid cell; no source lane exits before the next exchange.
-        const int64_t store_cell = write ? cell + target : int64_t(0);
-        const float stored = write ? weight * (out_ + mu) : 0.0f;
-        fixed_add(pc.fused.num, store_cell, stored);
+        // Skip contended zero adds. As with the address branches, we rely
+        // on lanes rejoining at the next subgroupBarrier before the shuffle.
+        // No lane may leave this uniform loop early.
+        if (write) fixed_add(pc.fused.num, cell + target, weight * (out_ + mu));
         if (++c == pc.block) {
             c = 0;
             offset += pc.pitch - pc.block;
