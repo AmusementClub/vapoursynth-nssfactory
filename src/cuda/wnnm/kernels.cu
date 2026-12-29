@@ -29,6 +29,8 @@ struct WnnmModel {
     // tuned sigma; against the CPU 76.6 dB or more where the Jacobi kept 95.
     static constexpr bool kDivideAndConquer = true;
     static constexpr bool kWarpJacobi16 = true;
+    // Two half-warp Jacobi groups at 16, direct tridiagonal leaves at 32.
+    static constexpr bool kWarpPolicy = true;
     static constexpr bool kSharedDc32 = true;
     static constexpr bool kBroadcastGram16 = true;
     template <int N>

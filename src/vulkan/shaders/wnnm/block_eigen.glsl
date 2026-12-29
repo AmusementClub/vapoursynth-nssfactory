@@ -11,12 +11,12 @@
 // The workgroup is one 32-lane warp (WARP_L 32; native or emulated), so
 // nss_cuda's __syncthreads and __syncwarp are both sync() here. Storage: a
 // (the matrix, then the vectors, one per row) s_g, the reflectors s_v, fast
-// s_fast (N + 20), slow s_slow (6 N: d, e), all shared; the divide and
+// s_fast (N), slow s_slow (2 N for d and e), all shared; the divide and
 // conquer's scratch (dc_floats() a group) in device memory at `dc`, its
 // integers stored as float bits.
 //
 // Needs: N == 32, common/warp.glsl (WARP_L 32), wnnm/common.glsl (Scratch),
-// shared float s_g[N * N], s_v[N * N], s_fast[N + 20], s_slow[6 * N].
+// shared float s_g[N * N], s_v[N * N], s_fast[N], s_slow[2 * N].
 #ifndef NSS_VK_WNNM_BLOCK_EIGEN_GLSL
 #define NSS_VK_WNNM_BLOCK_EIGEN_GLSL
 
@@ -29,7 +29,13 @@ const float kWarpEigenSettled = 1e-8f;
 const float kEps = 1.2e-7f;
 
 // The device scratch's floats a group, vulkan/wnnm/kernels.cpp's kDcFloats.
-int dc_floats() { return 2 * N * N + 20 * N + 8 + 10 * 8; }
+int dc_floats() {
+#if defined(G32_OPTIMIZED)
+    return 20 * N + 8 + 10 * 8;
+#else
+    return 2 * N * N + 20 * N + 8 + 10 * 8;
+#endif
+}
 // A group's scratch: the divide and conquer's, then M (N x N) and the
 // weight for the apply kernel (vulkan/wnnm/kernels.cpp kBlockFloats).
 int group_floats() { return dc_floats() + N * N + 1; }
@@ -46,28 +52,29 @@ float copysign_f(float x, float y) {
     return uintBitsToFloat((floatBitsToUint(x) & 0x7fffffffu) | (floatBitsToUint(y) & 0x80000000u));
 }
 
-// The divide and conquer's scratch, all of it in this workgroup's device
-// memory at g_dc, as nss_cuda's: its two k x k matrices (the leaves' and
-// secular vectors u, a merge's new rows tmp; DM), then its vectors (DV), its
-// integers as float bits. The buffer is workgroupcoherent under the Vulkan
-// memory model (gram_block.comp's pragma), so NVIDIA reads it through L1 (a
-// plain coherent buffer was read past L1: the secular equation's loops
-// waited on L2) and the shared memory stays the block kernel's (9.2 KB: more
-// workgroups an SM than with the vectors there, 12.1 KB).
+// The optimized merge uses registers. Its leaves start from d and e
+// and write s_g directly. Only the vectors (DV) and coefficients
+// remain in device scratch. The generic merge also uses two matrices
+// (DM). Integers occupy float cells as raw bits. Workgroup coherence
+// allows local caching under the Vulkan memory model.
 uint64_t g_dc;
 layout(buffer_reference, std430, buffer_reference_align = 4) workgroupcoherent buffer DcCells { float v[]; };
+#if defined(G32_OPTIMIZED)
+const int kDvBase = 0;
+#else
 const int kDvBase = 2 * N * N;
+#endif
 #define DM(i) DcCells(g_dc).v[(i)]
 #define DV(i) DcCells(g_dc).v[kDvBase + (i)]
 #define DVI(i) floatBitsToInt(DcCells(g_dc).v[kDvBase + (i)])
 #define SET_DVI(i, value) DcCells(g_dc).v[kDvBase + (i)] = intBitsToFloat(value)
 
 // ---------------------------------------------------------------- warp_eigen
-// Cyclic Jacobi for a k x k matrix (k <= 16) in the scratch at `ab` on the
+// Cyclic Jacobi for one 16-by-16 tridiagonal leaf at offset lo on the
 // warp, in registers (nss_cuda's warp_eigen, block_jacobi.cuh): the pairs of
 // a round are (2j, 2j + 1), the indices move between rounds as in the circle
 // method, lane (ja, jb) holds the rows of pair ja at the columns of pairs jb
-// and jb + 4 of g and v; on return the eigenvectors, one per row, at ab and
+// and jb + 4 of g and v. The eigenvectors go to rows of s_g and
 // the eigenvalues at vb (in no order).
 
 // The columns of pairs (jb, jb + 4) of one row move one step along the ring.
@@ -82,26 +89,21 @@ void warp_eigen_move_columns(inout float u0, inout float u1, inout float u2, ino
     u2 = even1;
 }
 
-void warp_eigen(int ab, int k, int vb) {
+void warp_eigen(int lo, int vb) {
+    const int k = 16;
     const int lane = w_index() & 31;
-    if (k < 2) {
-        if (lane < k) {
-            DV(vb) = DM(ab);
-            DM(ab) = 1.0f;
-        }
-        sync();
-        return;
-    }
     const int ja = lane & 7, jb = lane >> 3;
     const int r0 = 2 * ja;
     // Cell (dr, b), index dr * 4 + b: row r0 + dr, column 2 (jb + 4 (b >> 1)) + (b & 1).
     float x[8], y[8];
     float trace = 0.0f;
-    for (int i = 0; i < k; ++i) trace += abs(DM(ab + i * k + i));  // identical on every lane
+    for (int i = 0; i < k; ++i) trace += abs(s_slow[lo + i]);  // identical on every lane
     [[unroll]] for (int dr = 0; dr < 2; ++dr) {
         [[unroll]] for (int b = 0; b < 4; ++b) {
             const int r = r0 + dr, c = 2 * (jb + 4 * (b >> 1)) + (b & 1);
-            x[dr * 4 + b] = r < k && c < k ? DM(ab + r * k + c) : 0.0f;
+            x[dr * 4 + b] = r == c ? s_slow[lo + r] :
+                                c == r + 1 ? s_slow[N + lo + r] :
+                                r == c + 1 ? s_slow[N + lo + c] : 0.0f;
             y[dr * 4 + b] = r == c ? 1.0f : 0.0f;
         }
     }
@@ -184,7 +186,7 @@ void warp_eigen(int ab, int k, int vb) {
     [[unroll]] for (int dr = 0; dr < 2; ++dr) {
         [[unroll]] for (int b = 0; b < 4; ++b) {
             const int r = r0 + dr, c = 2 * (jb + 4 * (b >> 1)) + (b & 1);
-            if (r < k && c < k) DM(ab + c * k + r) = y[dr * 4 + b];
+            s_g[(lo + c) * N + lo + r] = y[dr * 4 + b];
         }
     }
     sync();
@@ -223,17 +225,9 @@ void block_eigen_dc() {
     }
     for (int i = lane; i < k * k; i += lanes) s_g[i] = 0.0f;
     sync();
-    for (int p = 0; p < leaves; ++p) {  // one warp: every leaf in turn
-        const int lo = p * kWarpEigen, n = kWarpEigen, l = lane & 31;
-        const int g = kU + lo * kWarpEigen;
-        for (int i = l; i < n * n; i += 32) {
-            const int r = i / n, c = i % n;
-            DM(g + i) = r == c ? s_slow[lo + r] : c == r + 1 ? s_slow[k + lo + r] : r == c + 1 ? s_slow[k + lo + c] : 0.0f;
-        }
-        sync();
-        warp_eigen(g, n, kLam + lo);
-        for (int i = l; i < n * n; i += 32) s_g[(lo + i / n) * k + lo + i % n] = DM(g + i);
-    }
+    // The two 16-by-16 leaves start directly from d/e and publish
+    // their vectors to the disjoint diagonal blocks of the parent.
+    for (int lo = 0; lo < k; lo += kWarpEigen) warp_eigen(lo, kLam + lo);
     sync();
     {
         // One merge, node 0, at the start of every work vector.
@@ -532,12 +526,12 @@ void block_eigen(uint64_t dc) {
     g_dc = dc;
     const int k = N, lane = w_index();
     const int row = lane;  // one invocation a row (32 lanes)
-    for (int j = 0; j + 2 < k; ++j) {
+    for (int j = 0; j + 2 < USED; ++j) {
         const int x = j * k;  // row j of s_g
         float tau = 0.0f, alpha = 0.0f, u0 = 0.0f, mine = 0.0f, p = 0.0f;
-        if (row >= j) {
+        if (row >= j && row < USED) {
             float tail = 0.0f;
-            for (int c = j + 2; c < k; ++c) tail += s_g[x + c] * s_g[x + c];  // the same on every invocation
+            for (int c = j + 2; c < USED; ++c) tail += s_g[x + c] * s_g[x + c];  // the same on every invocation
             const float x0 = s_g[x + j + 1];
             const float norm = sqrt(tail + x0 * x0);
             const float h = tail + x0 * x0 + abs(x0) * norm;
@@ -553,9 +547,9 @@ void block_eigen(uint64_t dc) {
                 mine = row == j + 1 ? u0 : s_g[x + row];
                 float sum = 0.0f;
                 // Over x (x[j + 1] is still x0), then the correction to u0.
-                for (int t = j + 1, c = row; t < k; ++t) {
+                for (int t = j + 1, c = row; t < USED; ++t) {
                     sum += s_g[mine_row + c] * s_g[x + c];
-                    if (++c == k) c = j + 1;
+                    if (++c == USED) c = j + 1;
                 }
                 sum += s_g[mine_row + j + 1] * (u0 - x0);
                 p = tau * sum;
@@ -563,7 +557,7 @@ void block_eigen(uint64_t dc) {
         }
         const float dot = w_sum_f(p * mine);
         sync();
-        if (row >= j) {
+        if (row >= j && row < USED) {
             if (row > j) s_fast[row] = p - 0.5f * tau * dot * mine;
             if (row == j + 1) {
                 s_g[x + j + 1] = u0;
@@ -577,10 +571,10 @@ void block_eigen(uint64_t dc) {
         sync();
         // The columns beyond j, from a skewed one; (row, c) and (c, row) get
         // the same rounded products and sum, so the matrix stays symmetric.
-        const int low = j + 1, high = k;
-        if (row > j && s_g[x + j] != 0.0f) {
+        const int low = j + 1, high = USED;
+        if (row > j && row < USED && s_g[x + j] != 0.0f) {
             const float ui = s_g[x + row], wi = s_fast[row];
-            for (int t = low, c = low + row % (high - low); t < high; ++t) {
+            for (int t = low, c = row; t < high; ++t) {
                 const float uc = s_g[x + c], wc = s_fast[c];
                 precise float m1 = ui * wc;
                 precise float m2 = wi * uc;
@@ -592,8 +586,16 @@ void block_eigen(uint64_t dc) {
         }
         sync();
     }
-    // The reflectors move out; with the last two rows the tridiagonal matrix
-    // is complete; s_g becomes the identity.
+    // For the omitted zero-tail reflectors tau is zero. Retain
+    // all 32 eigenvalues and the original split into two leaves.
+    if (row >= USED - 2 && row < k - 2) {
+        s_slow[row] = s_g[row * k + row];
+        s_slow[row + k] = s_g[row * k + row + 1];
+        s_g[row * k + row] = 0.0f;
+    }
+    sync();
+    // Move out the reflectors and finish d and e. The two leaf solves
+    // will initialize the eigenvector matrix after clearing s_g.
     for (int t = 0, c = row; t < k; ++t) {
         const float value = s_g[row * k + c];
         if (row + 2 < k) {
@@ -604,7 +606,6 @@ void block_eigen(uint64_t dc) {
         } else if (c == row + 1) {
             s_slow[k + row] = value;
         }
-        s_g[row * k + c] = row == c ? 1.0f : 0.0f;
         if (++c == k) c = 0;
     }
     sync();

@@ -36,7 +36,7 @@ struct WnnmGroupArgs {
 };
 
 // Floats of scratch per group: the Gram matrix, M and the weight up to 8
-// patches, the divide and conquer's two matrices, M and the weight from 17.
+// patches. From 17, keep the solver vectors, coefficients, M and the weight.
 std::size_t wnnm_scratch_floats(int group);
 
 class WnnmKernels {
@@ -59,7 +59,7 @@ private:
     // A kernel by name; `lanes`: the warp layer's segment (0: no warp
     // operations, the driver's subgroup size).
     const Pipeline& pipeline(const std::string& name, int lanes, bool uncentered = false,
-                             std::uint32_t invocations = 0);
+                             std::uint32_t invocations = 0, int columns = 32);
     void dispatch(VkCommandBuffer commands, const Pipeline& p, const void* push, std::uint32_t groups) const;
 
     std::shared_ptr<Device> device_;

@@ -42,7 +42,7 @@ __host__ __device__ constexpr int block_eigen_dc_reals(int k) { return 3 * k * k
 // the reflectors take them to the eigenvectors. d becomes the eigenvalues, in
 // no order. The block has at least k threads, a multiple of 32; scratch:
 // block_eigen_dc_reals(k) reals of any memory.
-template <class Real, bool Gram32 = false, bool RegisterMerge = false>
+template <class Real, bool Gram32 = false, bool RegisterMerge = false, bool DirectLeaf = false>
 __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, const Real* e, Real* scratch) {
     static_assert(!RegisterMerge || Gram32, "register merge is a single 32-column Gram matrix");
     const int lane = threadIdx.x, lanes = blockDim.x, warp = lane >> 5, warps = lanes >> 5;
@@ -51,7 +51,8 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
     Real* u = RegisterMerge ? scratch
                             : scratch + k * k;  // the secular vectors of a merge (K x K); first the leaves' matrices
     Real* tmp = RegisterMerge ? u : u + k * k;    // a merge's new rows (n x n)
-    Real* lam = RegisterMerge ? scratch + 512 : tmp + k * k;  // eigenvalues of the rows of z
+    static_assert(!DirectLeaf || RegisterMerge, "direct leaves require the 32-lane register merge");
+    Real* lam = DirectLeaf ? scratch : RegisterMerge ? scratch + 512 : tmp + k * k;  // eigenvalues of the rows of z
     Real* ds = lam + k;       // sorted values, weights and rows of a merge
     Real* zs = ds + k;
     Real* kd = zs + k;  // kept: values, weights, rows
@@ -86,16 +87,23 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
     }
     for (int i = lane; i < k * k; i += lanes) z[i] = 0;
     __syncthreads();
-    for (int p = warp; p < leaves; p += warps) {
-        const int lo = bound(p), n = bound(p + 1) - lo, l = lane & 31;
-        Real* g = u + lo * kWarpEigen;
-        for (int i = l; i < n * n; i += 32) {
-            const int r = i / n, c = i % n;
-            g[i] = r == c ? d[lo + r] : c == r + 1 ? e[lo + r] : r == c + 1 ? e[lo + c] : Real(0);
+    if constexpr (DirectLeaf) {
+        // Both 16-column leaves stay in registers until the vectors
+        // reach z. Off-diagonal blocks were cleared above.
+        for (int lo = 0; lo < 32; lo += 16)
+            warp_eigen<Real, true, true>(z + lo * 33, 16, lam + lo, d + lo, e + lo);
+    } else {
+        for (int p = warp; p < leaves; p += warps) {
+            const int lo = bound(p), n = bound(p + 1) - lo, l = lane & 31;
+            Real* g = u + lo * kWarpEigen;
+            for (int i = l; i < n * n; i += 32) {
+                const int r = i / n, c = i % n;
+                g[i] = r == c ? d[lo + r] : c == r + 1 ? e[lo + r] : r == c + 1 ? e[lo + c] : Real(0);
+            }
+            __syncwarp();
+            warp_eigen<Real, RegisterMerge>(g, n, lam + lo);
+            for (int i = l; i < n * n; i += 32) z[(lo + i / n) * k + lo + i % n] = g[i];
         }
-        __syncwarp();
-        warp_eigen<Real, RegisterMerge>(g, n, lam + lo);
-        for (int i = l; i < n * n; i += 32) z[(lo + i / n) * k + lo + i % n] = g[i];
     }
     __syncthreads();
     for (int width = 1; width < leaves; width *= 2) {
@@ -568,7 +576,8 @@ __device__ void block_eigen_ql(Real* d, Real* e, int k, Real floor, int& l, int&
 // its row's offset when k is even, so that the threads of a warp read
 // different banks (a column of a row-major matrix is one bank when k is a
 // multiple of 32).
-template <class Real, bool kDc = false, bool Gram32 = false, bool RegisterMerge = false>
+template <class Real, bool kDc = false, bool Gram32 = false, bool RegisterMerge = false, bool DirectLeaf = false,
+          int Active = 0>
 __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* slow, Real* dc = nullptr) {
     const bool divide = kDc && dc != nullptr;
     // The G32 Gram kernel launches exactly one warp, one row per lane.
@@ -588,12 +597,15 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
 
     // A <- H A H for the reflector H = I - tau u u^T that clears row j
     // beyond j + 1; u stays in row j, tau on the diagonal.
-    for (int j = 0; j + 2 < k; ++j) {
+    // The physical matrix remains k by k. Columns from limit onward
+    // start and stay zero, so skipping them preserves the cyclic order.
+    const int limit = DirectLeaf && Active && divide ? Active : k;
+    for (int j = 0; j + 2 < limit; ++j) {
         const Real* x = a + j * k;
         Real tau = 0, alpha = 0, u0 = 0, mine = 0, p = 0;
-        if (owner && row >= j) {
+        if (owner && row < limit && row >= j) {
             Real tail = 0;
-            for (int c = j + 2; c < k; ++c) tail += x[c] * x[c];  // the same on every thread
+            for (int c = j + 2; c < limit; ++c) tail += x[c] * x[c];  // the same on every thread
             const Real x0 = x[j + 1];
             const Real norm = sqrt(tail + x0 * x0);
             const Real h = tail + x0 * x0 + fabs(x0) * norm;
@@ -609,15 +621,15 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
                 Real sum = 0;
                 if (divide) {
                     // Over x (x[j + 1] is still x0), then the correction to u0.
-                    for (int t = j + 1, c = (k & 1) ? j + 1 : row; t < k; ++t) {
+                    for (int t = j + 1, c = (k & 1) ? j + 1 : row; t < limit; ++t) {
                         sum += mine_row[c] * x[c];
-                        if (++c == k) c = j + 1;
+                        if (++c == limit) c = j + 1;
                     }
                     sum += mine_row[j + 1] * (u0 - x0);
                 } else {
-                    for (int t = j + 1, c = (k & 1) ? j + 1 : row; t < k; ++t) {
+                    for (int t = j + 1, c = (k & 1) ? j + 1 : row; t < limit; ++t) {
                         sum += mine_row[c] * (c == j + 1 ? u0 : x[c]);
-                        if (++c == k) c = j + 1;
+                        if (++c == limit) c = j + 1;
                     }
                 }
                 p = tau * sum;
@@ -637,10 +649,10 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
                 if (lane % 32 == 0) part[lane / 32] = sum;
             }
             __syncthreads();
-            if (owner && row >= j)
+            if (owner && row < limit && row >= j)
                 for (int warp = 0; warp < owner_warps; ++warp) dot += part[warp];
         }
-        if (owner && row >= j) {
+        if (owner && row < limit && row >= j) {
             if (row > j) w[row] = p - Real(0.5) * tau * dot * mine;
             if (row == j + 1) {
                 a[j * k + j + 1] = u0;
@@ -656,7 +668,7 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
         // The columns beyond j of the thread's segment, from a skewed one.
         // (row, c) and (c, row) get the same rounded products and sum
         // (commutative), so the matrix stays symmetric bit for bit.
-        const int low = max(begin, j + 1), high = min(begin + span, k);
+        const int low = max(begin, j + 1), high = min(begin + span, limit);
         if (!divide && row > j && begin + span > j + 1 && x[j] != Real(0)) {
             const Real ui = x[row], wi = w[row];
             for (int t = 0, c = first; t < span; ++t) {
@@ -672,7 +684,7 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
                 if (++c == begin + span) c = begin;
             }
         }
-        if (divide && row > j && high > low && x[j] != Real(0)) {
+        if (divide && row < limit && row > j && high > low && x[j] != Real(0)) {
             const Real ui = x[row], wi = w[row];
             // Each update touches one independent cell. For a single
             // segment row is already in [low,high), so no remainder.
@@ -686,6 +698,16 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
         }
         if constexpr (Gram32) __syncwarp();
         else __syncthreads();
+    }
+    if constexpr (DirectLeaf && Active && Active < 32) {
+        // The omitted reflectors have an all-zero tail, hence tau is
+        // zero. Preserve the untouched diagonal and first subdiagonal.
+        if (divide && row >= limit - 2 && row < k - 2) {
+            d[row] = a[row * k + row];
+            e[row] = a[row * k + row + 1];
+            a[row * k + row] = 0;
+        }
+        __syncwarp();
     }
     // The reflectors move out, with the last two rows the tridiagonal
     // matrix is complete; a becomes the identity.
@@ -720,7 +742,7 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
 
     if constexpr (kDc) {
         if (divide) {
-            block_eigen_dc<Real, Gram32, RegisterMerge>(a, reflectors, k, d, e, dc);
+            block_eigen_dc<Real, Gram32, RegisterMerge, DirectLeaf>(a, reflectors, k, d, e, dc);
             return;
         }
     }

@@ -19,10 +19,10 @@ struct Push {
 static_assert(sizeof(Push) == 120, "matches the push block of shaders/wnnm/common.glsl");
 
 // shaders/wnnm/gram8.glsl's kSplitFloats; from 17 patches the divide and
-// conquer's two 32 x 32 matrices and its vectors (shaders/wnnm/block_eigen.glsl
+// conquer vectors and coefficients (shaders/wnnm/block_eigen.glsl,
 // dc_floats), then M and the weight for the apply kernel (group_floats).
 constexpr std::size_t kSplitFloats = 36 + 64 + 1;
-constexpr std::size_t kDcFloats = 2 * 32 * 32 + 20 * 32 + 8 + 10 * 8;
+constexpr std::size_t kDcFloats = 20 * 32 + 8 + 10 * 8;
 constexpr std::size_t kBlockFloats = kDcFloats + 32 * 32 + 1;
 
 // Workgroups: up to 8 patches, the rows and apply kernels 16 groups (128
@@ -39,16 +39,23 @@ std::size_t wnnm_scratch_floats(int group) {
     return group > 16 ? kBlockFloats : 0;
 }
 
-const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes, bool uncentered, std::uint32_t invocations) {
+const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes, bool uncentered, std::uint32_t invocations,
+                                      int columns) {
     const auto width = gram_subgroup_size(device_->caps(), lanes, force_emulation_, invocations);
     std::string id = name;
     if (lanes > 0) id += width ? "_n" : "_e";
-    const std::string key = uncentered ? id + "_uncentered" : id;
+    // Both G32 stages must agree on which rows of M are materialized.
+    const bool compact = lanes == 32 && columns < 32 && device_->caps().vendor_id == 0x10de;
+    std::string key = uncentered ? id + "_uncentered" : id;
+    if (compact) key += "_cols" + std::to_string(columns);
     std::lock_guard lock(mutex_);
     auto it = pipelines_.find(key);
     if (it == pipelines_.end()) {
         PipelineDesc desc{id, sizeof(Push), width, {}};
-        if (uncentered) desc.constants = {1u};
+        if (compact)
+            desc.constants = {uncentered ? 1u : 0u, static_cast<std::uint32_t>(columns)};
+        else if (uncentered)
+            desc.constants = {1u};
         it = pipelines_.emplace(key, Pipeline(device_, desc)).first;
     }
     return it->second;
@@ -61,8 +68,8 @@ void WnnmKernels::prepare(int group, bool residual) {
         pipeline("wnnm_gram_solve", 0);
         pipeline("wnnm_gram_apply", 0);
     } else {
-        pipeline(group <= 16 ? "wnnm_gram_block_n16" : "wnnm_gram_block_g32", group <= 16 ? 16 : 32, !residual);
-        if (group > 16) pipeline("wnnm_gram_apply_g32", 32, !residual, 128);
+        pipeline(group <= 16 ? "wnnm_gram_block_n16" : "wnnm_gram_block_g32", group <= 16 ? 16 : 32, !residual, 0, group);
+        if (group > 16) pipeline("wnnm_gram_apply_g32", 32, !residual, 128, group);
     }
 }
 
@@ -99,9 +106,9 @@ void WnnmKernels::filter(VkCommandBuffer commands, const WnnmGroupArgs& a) {
         dispatch(commands, pipeline("wnnm_gram_block_n16", 16, !a.residual), &push, batch);
     } else {
         if (!a.scratch) throw std::logic_error("nss_vk: WNNM groups above 16 need the eigen scratch");
-        dispatch(commands, pipeline("wnnm_gram_block_g32", 32, !a.residual), &push, batch);
+        dispatch(commands, pipeline("wnnm_gram_block_g32", 32, !a.residual, 0, a.group), &push, batch);
         compute_barrier(*device_, commands);
-        dispatch(commands, pipeline("wnnm_gram_apply_g32", 32, !a.residual, 128), &push,
+        dispatch(commands, pipeline("wnnm_gram_apply_g32", 32, !a.residual, 128, a.group), &push,
                  (batch + kGroupsPerApplyWorkgroup - 1) / kGroupsPerApplyWorkgroup);
     }
 }

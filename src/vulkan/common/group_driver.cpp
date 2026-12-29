@@ -737,6 +737,26 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         window.ps_num = p.ps_num;
         window.ps_range = p.ps_range;
     }
+    // Keep NVIDIA scheduling separate from the required storage
+    // dependency. The slow dispatch can be the prediction itself, as
+    // well as the group transform after a spatial or temporal match.
+    const bool nvidia = d.device->caps().vendor_id == 0x10de;
+    const bool bm = d.model == nss::Model::BM3D;
+    const bool wnnm = d.model == nss::Model::WNNM;
+    const bool luma8 = nvidia && u.channels == 1 && p.block == 8 && p.group >= 8 && p.group <= 32;
+    const bool predict_sync = luma8 && p.step == 4 && (bm || (wnnm && p.group <= 16));
+    const bool spatial_sync =
+        d.radius == 0 &&
+        ((luma8 && bm && ((p.step >= 2 && p.step <= 4) || (p.group == 16 && p.wiener))) ||
+         (luma8 && wnnm && ((p.group <= 16 && p.step == 4) ||
+                            (p.group == 16 && (p.step == 2 || p.step == 3)) ||
+                            (p.group == 32 && (p.step == 3 || p.step == 8)))) ||
+         (nvidia && bm && u.channels == 1 && p.block == 16 && p.step == 8 && (p.group == 8 || p.group == 16)));
+    const auto schedule = [&] {
+        constexpr auto rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        memory_barrier(*d.device, commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw);
+    };
     for (int begin = 0; begin < p.grid.count(); begin += p.batch) {
         const int count = std::min(p.batch, p.grid.count() - begin);
         const bool square_seeded = d.radius > 0 && d.square_matcher && d.matcher->lanes(geometry, p.ps_num) &&
@@ -756,6 +776,7 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
             timer.square_end();
             if (!joint) {
                 compute_barrier(*d.device, commands);
+                if (predict_sync) schedule();
                 d.matcher->predictive(commands, geometry, window, p.grid, begin, count, buffers.matches.address(),
                                       buffers.counts.address(), true);
                 timer.predictive_end();
@@ -801,15 +822,9 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         launch.scratch = buffers.scratch ? buffers.scratch.address() : 0;
         launch.channel_active = write;
         launch.fused = fixed;
-        // NVIDIA driver scheduling workaround after dense square matching.
-        // Keep this separate from the normal compute dependency above.
-        const bool dense_wnnm = d.model == nss::Model::WNNM && d.radius == 0 && p.block == 8 &&
-                                p.group == 16 && p.step == 4 && p.range == 7;
-        if (d.device->caps().vendor_id == 0x10de && (dense_wnnm || (joint && square_seeded))) {
-            constexpr auto rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-            memory_barrier(*d.device, commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw,
-                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, rw);
-        }
+        const bool dense_wnnm = nvidia && wnnm && d.radius == 0 && p.block == 8 && p.group == 16 &&
+                                p.step == 4 && p.range == 7;
+        if (dense_wnnm || spatial_sync || (square_seeded && (joint || predict_sync))) schedule();
         d.launch(launch);
         // The next batch's matches and scratch reuse the buffers.
         compute_barrier(*d.device, commands);

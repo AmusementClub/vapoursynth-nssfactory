@@ -43,7 +43,8 @@ shared int s_flag;
 #define WNNM_JACOBI_FULL_WARP
 #include "wnnm/block_jacobi.glsl"
 #else
-shared float s_fast[N + 20], s_slow[6 * N];
+layout(constant_id = 1) const int USED = 32;
+shared float s_fast[N], s_slow[2 * N];
 #include "wnnm/block_eigen.glsl"
 #endif
 
@@ -190,7 +191,7 @@ void main() {
     // floats). Left here, the pixel loop's registers (the 32 column
     // addresses, the 32 terms of M and a row) set the whole kernel's, 255.
     const uint64_t m_at = pc.scratch + (uint64_t(r) * uint64_t(group_floats()) + uint64_t(dc_floats())) * 4ul;
-    [[unroll]] for (int k = 0; k < N; ++k) {
+    [[unroll]] for (int k = 0; k < N; ++k) if (k < USED) {
         float sum = 0.0f;
         [[unroll]] for (int i = 0; i < N; ++i) sum = fma(s_v[gb + k * N + i], s_g[gb + i * N + lane], sum);
         Scratch(m_at).v[k * N + lane] = sum;

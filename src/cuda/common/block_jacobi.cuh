@@ -45,8 +45,10 @@ __device__ __forceinline__ void jacobi_schedule(int round, int pair, int K, int&
 // round and takes every second row, so the walk is unrolled with the size a
 // constant and the pair's rotation read once a round: 1.17-1.30x over the
 // run-time-sized loop at 16 and 32 with the same bits.
-template <class Real, int KN, bool SingleWarp = false, bool UniformRotations = false>
+template <class Real, int KN, bool SingleWarp = false, bool UniformRotations = false,
+          bool Repeat = false>
 __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identity, int lane) {
+    static_assert(!Repeat || (SingleWarp && KN == 16), "duplicated rotations require half-warp groups");
     static_assert(!SingleWarp || KN == 16 || KN == 32, "a warp holds one or two matrices");
     static_assert(!UniformRotations || (SingleWarp && (KN == 16 || KN == 32)),
                   "uniform rotations require one full warp");
@@ -67,10 +69,12 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
         }
         for (int round = 0; round < k - 1; ++round) {
             bool pair_rotated = false;
-            if (lane < half) {
-                int p, q;
-                jacobi_schedule(round, lane, k, p, q);
-                Real c = 1, sn = 0;
+            Real c = 1, sn = 0;
+            int p, q;
+            jacobi_schedule(round, mine, k, p, q);
+            // Repeating the identical solve in both halves keeps each
+            // lane's own rotation in registers. Only one half publishes it.
+            if (Repeat || lane < half) {
                 const Real apq = g[p * k + q], app = g[p * k + p], aqq = g[q * k + q];
                 if (fabs(apq) > tolerance * sqrt(fabs(app * aqq)) && fabs(apq) > floor) {
                     const Real theta = (aqq - app) / (Real(2) * apq);
@@ -80,8 +84,10 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
                     if constexpr (SingleWarp) pair_rotated = true;
                     else *flag = round + 1;
                 }
-                cs[2 * lane] = c;
-                cs[2 * lane + 1] = sn;
+                if (lane < half) {
+                    cs[2 * lane] = c;
+                    cs[2 * lane + 1] = sn;
+                }
             }
             if constexpr (SingleWarp) {
                 // Every thread participates, including both halves of
@@ -97,9 +103,10 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
                     continue;
                 }
             }
-            const Real c = cs[2 * mine], sn = cs[2 * mine + 1];
-            int p, q;
-            jacobi_schedule(round, mine, k, p, q);
+            if constexpr (!Repeat) {
+                c = cs[2 * mine];
+                sn = cs[2 * mine + 1];
+            }
 #pragma unroll
             for (int i = 0; i < half; ++i) {
                 const int row = row_first + 2 * i;
@@ -178,8 +185,10 @@ __device__ __forceinline__ void warp_eigen_move_columns(Real* u, int jb, int dow
     u[2] = even1;
 }
 
-template <class Real, bool FixedDiagonal = false>
-__device__ void warp_eigen(Real* a, int k, Real* values) {
+// DirectLeaf reads a tridiagonal leaf in place. Only its 16 by 16
+// diagonal block is written into the parent's 32-column output.
+template <class Real, bool FixedDiagonal = false, bool DirectLeaf = false>
+__device__ void warp_eigen(Real* a, int k, Real* values, const Real* d = nullptr, const Real* e = nullptr) {
     const unsigned all = 0xffffffffu;
     const int lane = threadIdx.x & 31;
     if (k < 2) {
@@ -193,13 +202,16 @@ __device__ void warp_eigen(Real* a, int k, Real* values) {
     const auto col = [=](int b) { return 2 * (jb + 4 * (b >> 1)) + (b & 1); };
     Real x[2][4], y[2][4];
     Real trace = 0;
-    for (int i = 0; i < k; ++i) trace += fabs(a[i * k + i]);  // identical on every lane
+    for (int i = 0; i < k; ++i) trace += fabs(DirectLeaf ? d[i] : a[i * k + i]);  // identical on every lane
 #pragma unroll
     for (int dr = 0; dr < 2; ++dr) {
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const int r = r0 + dr, c = col(b);
-            x[dr][b] = r < k && c < k ? a[r * k + c] : Real(0);
+            if constexpr (DirectLeaf)
+                x[dr][b] = r == c ? d[r] : c == r + 1 ? e[r] : r == c + 1 ? e[c] : Real(0);
+            else
+                x[dr][b] = r < k && c < k ? a[r * k + c] : Real(0);
             y[dr][b] = r == c ? Real(1) : Real(0);
         }
     }
@@ -286,7 +298,7 @@ __device__ void warp_eigen(Real* a, int k, Real* values) {
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const int r = r0 + dr, c = col(b);
-            if (r < k && c < k) a[c * k + r] = y[dr][b];
+            if (r < k && c < k) a[c * (DirectLeaf ? 32 : k) + r] = y[dr][b];
         }
     }
     __syncwarp();

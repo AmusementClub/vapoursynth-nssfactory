@@ -26,10 +26,16 @@
 
 // Specialize away the pixel row sums when no mean is needed.
 layout(constant_id = 0) const int UNCENTERED = 0;
+layout(constant_id = 1) const int USED = 32;
 layout(local_size_x = 128) in;
 
 // wnnm/block_eigen.glsl's dc_floats and group_floats.
-const int kDcFloats = 2 * N * N + 20 * N + 8 + 10 * 8, kGroupFloats = kDcFloats + N * N + 1;
+#if defined(G32_OPTIMIZED)
+const int kDcFloats = 20 * N + 8 + 10 * 8;
+#else
+const int kDcFloats = 2 * N * N + 20 * N + 8 + 10 * 8;
+#endif
+const int kGroupFloats = kDcFloats + N * N + 1;
 
 #if defined(G32_OPTIMIZED) && !WARP_EMULATED
 void main() {
@@ -46,7 +52,7 @@ void main() {
     const bool write = live && lane < n && cell >= 0;
     const uint64_t m_at = pc.scratch + (uint64_t(r) * uint64_t(kGroupFloats) + uint64_t(kDcFloats)) * 4ul;
     float acc[N];
-    [[unroll]] for (int k = 0; k < N; ++k) acc[k] = Scratch(m_at).v[k * N + lane];
+    [[unroll]] for (int k = 0; k < N; ++k) if (k < USED) acc[k] = Scratch(m_at).v[k * N + lane];
     const float weight = Scratch(m_at).v[N * N];
     const bool center = UNCENTERED == 0 && wnnm_center();
     const int area = pc.block * pc.block;
@@ -55,13 +61,13 @@ void main() {
         // Rejoin after address/quantization branches before reading source lanes.
         subgroupBarrier();
         float row[N], sum = 0.0f;
-        [[unroll]] for (int j = 0; j < N; ++j) {
+        [[unroll]] for (int j = 0; j < N; ++j) if (j < USED) {
             row[j] = w_shfl_f(pixel, j);
             sum += row[j];
         }
         const float mu = center ? sum / float(max(n, 1)) : 0.0f;
         float out_ = 0.0f;
-        [[unroll]] for (int k = 0; k < N; ++k) out_ = fma(k < n ? row[k] - mu : 0.0f, acc[k], out_);
+        [[unroll]] for (int k = 0; k < N; ++k) if (k < USED) out_ = fma(k < n ? row[k] - mu : 0.0f, acc[k], out_);
         // Skip contended zero adds. As with the address branches, we rely
         // on lanes rejoining at the next subgroupBarrier before the shuffle.
         // No lane may leave this uniform loop early.
@@ -89,22 +95,22 @@ void main() {
     if (cell < 0) return;
     const uint64_t m_at = pc.scratch + (uint64_t(r) * uint64_t(kGroupFloats) + uint64_t(kDcFloats)) * 4ul;
     float acc[N];
-    [[unroll]] for (int k = 0; k < N; ++k) acc[k] = Scratch(m_at).v[k * N + lane];
+    [[unroll]] for (int k = 0; k < N; ++k) if (k < USED) acc[k] = Scratch(m_at).v[k * N + lane];
     const float weight = Scratch(m_at).v[N * N];
     uint64_t col[N];
-    [[unroll]] for (int j = 0; j < N; ++j) col[j] = match_base(Matches(pc.matches).m[first + (j < n ? j : 0)]);
+    [[unroll]] for (int j = 0; j < N; ++j) if (j < USED) col[j] = match_base(Matches(pc.matches).m[first + (j < n ? j : 0)]);
     const bool center = UNCENTERED == 0 && wnnm_center();
     const int area = pc.block * pc.block;
     for (int p = 0, c = 0, offset = 0, target = 0; p < area; ++p) {
         float row[N];
         float sum = 0.0f;
-        [[unroll]] for (int j = 0; j < N; ++j) {
+        [[unroll]] for (int j = 0; j < N; ++j) if (j < USED) {
             row[j] = j < n ? Plane(col[j]).v[offset] : 0.0f;
             sum += row[j];
         }
         const float mu = center ? sum / float(n) : 0.0f;
         float out_ = 0.0f;
-        [[unroll]] for (int k = 0; k < N; ++k) out_ = fma(k < n ? row[k] - mu : 0.0f, acc[k], out_);
+        [[unroll]] for (int k = 0; k < N; ++k) if (k < USED) out_ = fma(k < n ? row[k] - mu : 0.0f, acc[k], out_);
         fixed_add(pc.fused.num, cell + target, weight * (out_ + mu));
         if (++c == pc.block) {
             c = 0;
