@@ -54,7 +54,16 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
                   "uniform rotations require one full warp");
     static_assert(KN >= 2 && KN % 2 == 0, "an even matrix size");
     constexpr int k = KN, half = KN / 2;
-    for (int e = lane; identity && e < k * k; e += k) v[e] = (e / k == e % k) ? Real(1) : Real(0);
+    // In WNNM each lane keeps one eigenvector through the sweeps.
+    // The other paths update pairs of columns of v in shared memory.
+    constexpr bool local_vector = Repeat && UniformRotations;
+    Real column[local_vector ? k : 1];
+    if constexpr (local_vector) {
+#pragma unroll
+        for (int j = 0; j < k; ++j) column[j] = identity ? Real(lane == j) : v[j * k + lane];
+    } else {
+        for (int e = lane; identity && e < k * k; e += k) v[e] = (e / k == e % k) ? Real(1) : Real(0);
+    }
     const Real tolerance = sizeof(Real) == 8 ? Real(1e-15) : Real(1e-7);
     __syncthreads();
     Real trace = 0;
@@ -107,10 +116,28 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
                 c = cs[2 * mine];
                 sn = cs[2 * mine + 1];
             }
+            if constexpr (local_vector) {
+                // Invert jacobi_schedule. Column k-1 always belongs to
+                // pair zero. Each other pair is indexed by its shortest
+                // distance from this round's pivot on the (k-1)-ring.
+                const int distance = lane == k - 1 ? 0 : abs(lane - round);
+                const int pair = min(distance, k - 1 - distance);
+                const int peer = __shfl_sync(0xffffffffu, p + q, pair, k) - lane;
+                const Real cosine = __shfl_sync(0xffffffffu, c, pair, k);
+                const Real sine = __shfl_sync(0xffffffffu, sn, pair, k);
+#pragma unroll
+                for (int j = 0; j < k; ++j) {
+                    const Real value = column[j];
+                    const Real other = __shfl_sync(0xffffffffu, value, peer, k);
+                    // Preserve the two distinct contraction orders of v J.
+                    column[j] = lane < peer ? fma(cosine, value, -(sine * other))
+                                            : fma(sine, other, cosine * value);
+                }
+            }
 #pragma unroll
             for (int i = 0; i < half; ++i) {
                 const int row = row_first + 2 * i;
-                if (UniformRotations || sn != Real(0)) {
+                if (!local_vector && (UniformRotations || sn != Real(0))) {
                     const Real vip = v[row * k + p], viq = v[row * k + q];
                     v[row * k + p] = c * vip - sn * viq;
                     v[row * k + q] = sn * vip + c * viq;
@@ -150,6 +177,11 @@ __device__ void block_jacobi(Real* g, Real* v, Real* cs, int* flag, bool identit
             __syncthreads();
             if (!rotated) break;
         }
+    }
+    if constexpr (local_vector) {
+#pragma unroll
+        for (int j = 0; j < k; ++j) v[j * k + lane] = column[j];
+        __syncwarp();
     }
 }
 
@@ -299,6 +331,126 @@ __device__ void warp_eigen(Real* a, int k, Real* values, const Real* d = nullptr
         for (int b = 0; b < 4; ++b) {
             const int r = r0 + dr, c = col(b);
             if (r < k && c < k) a[c * (DirectLeaf ? 32 : k) + r] = y[dr][b];
+        }
+    }
+    __syncwarp();
+}
+
+// In the half-warp layout the two lanes owning a row differ in bit 3.
+// They hold alternating column pairs. Exchange the old values in both
+// directions before overwriting either end of the ring.
+template <class Real>
+__device__ __forceinline__ void warp_eigen_pair_move(Real (&v)[8], int parity) {
+    Real tmp[8];
+#pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        const Real even = i == 0 ? v[1] : parity ? v[i - 2] : v[i];
+        const Real odd = parity ? v[i + 1] : v[i < 6 ? i + 3 : 7];
+        tmp[i] = __shfl_xor_sync(0xffffffffu, even, 8, 16);
+        tmp[i + 1] = __shfl_xor_sync(0xffffffffu, odd, 8, 16);
+    }
+    if (!parity) tmp[0] = v[0];
+    if (parity) tmp[7] = v[6];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = tmp[i];
+}
+
+// Two direct tridiagonal leaves, one per half warp. Each lane holds
+// two rows of four column pairs. Keep all lanes participating in the
+// ring permutation, even if one leaf has already converged.
+template <class Real>
+__device__ __forceinline__ void warp_eigen_pair(Real* a, Real* values, const Real* d, const Real* e) {
+    constexpr int k = kWarpEigen;
+    constexpr unsigned all = 0xffffffffu;
+    const int lane = threadIdx.x & 15, ja = lane & 7, jb = lane >> 3;
+    const int from = ja + 8 * (ja & 1);
+    const auto col = [=](int b) { return 2 * (jb + (b & ~1)) + (b & 1); };
+    Real x[2][8], y[2][8], trace = 0;
+#pragma unroll
+    for (int i = 0; i < k; ++i) trace += fabs(d[i]);
+#pragma unroll
+    for (int dr = 0; dr < 2; ++dr) {
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const int r = 2 * ja + dr, c = col(b);
+            x[dr][b] = r == c ? d[r] : c == r + 1 ? e[r] : r == c + 1 ? e[c] : Real(0);
+            y[dr][b] = r == c ? Real(1) : Real(0);
+        }
+    }
+    const Real tolerance = sizeof(Real) == 8 ? Real(1e-15) : Real(1e-7);
+    const Real floor = tolerance * trace / k;
+    const int before = (lane & 8) | ((ja + 7) & 7), after = (lane & 8) | ((ja + 1) & 7);
+    bool active = true;
+    for (int sweep = 0; sweep < 30; ++sweep) {
+        bool large = false;
+#pragma unroll 1
+        for (int round = 0; round < k - 1; ++round) {
+            Real c = 1, sn = 0;
+            if (active && (ja & 1) == jb) {
+                const auto at = [=](const Real* row) {
+                    return (ja & 4) ? ((ja & 2) ? row[6] : row[4]) : ((ja & 2) ? row[2] : row[0]);
+                };
+                // Keep the single-leaf rotation order. Extracting the
+                // rotation from warp_eigen changes codegen for TWSC.
+                const Real app = at(x[0]), apq = at(x[0] + 1), aqq = at(x[1] + 1);
+                if (apq * apq > tolerance * tolerance * fabs(app * aqq) && fabs(apq) > floor) {
+                    const Real dx = aqq - app, dy = Real(2) * apq;
+                    const Real square = fma(dx, dx, dy * dy);
+                    const Real hypot = square * rsqrt(square);
+                    const Real t = __fdividef(copysign(dy, dx) * copysign(Real(1), dy), fabs(dx) + hypot);
+                    const Real one = fma(t, t, Real(1));
+                    Real inverse = rsqrt(one);
+                    inverse = inverse * (Real(1.5) - Real(0.5) * one * inverse * inverse);
+                    c = inverse;
+                    sn = t * inverse;
+                    large = large || apq * apq > kWarpEigenSettled * fabs(app * aqq);
+                }
+            }
+            if (__any_sync(all, sn != Real(0))) {
+                const Real ca = __shfl_sync(all, c, from, 16), sa = __shfl_sync(all, sn, from, 16);
+#pragma unroll
+                for (int b = 0; b < 8; b += 2) {
+                    const Real cb = __shfl_sync(all, c, 9 * jb + b, 16);
+                    const Real sb = __shfl_sync(all, sn, 9 * jb + b, 16);
+#pragma unroll
+                    for (int dr = 0; dr < 2; ++dr) {
+                        const Real p = x[dr][b], q = x[dr][b + 1];
+                        x[dr][b] = cb * p - sb * q, x[dr][b + 1] = sb * p + cb * q;
+                        const Real u = y[dr][b], v = y[dr][b + 1];
+                        y[dr][b] = cb * u - sb * v, y[dr][b + 1] = sb * u + cb * v;
+                    }
+                }
+#pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    const Real p = x[0][b], q = x[1][b];
+                    x[0][b] = ca * p - sa * q, x[1][b] = sa * p + ca * q;
+                }
+            }
+#pragma unroll
+            for (int dr = 0; dr < 2; ++dr) {
+                warp_eigen_pair_move(x[dr], jb);
+                warp_eigen_pair_move(y[dr], jb);
+            }
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const Real even = __shfl_sync(all, ja == 0 ? x[1][b] : x[0][b], before, 16);
+                const Real odd = __shfl_sync(all, x[1][b], after, 16);
+                const Real stay = x[0][b];
+                x[0][b] = ja == 0 ? stay : even;
+                x[1][b] = ja == 7 ? stay : odd;
+            }
+        }
+        const unsigned votes = __ballot_sync(all, large);
+        active = (votes & (0xffffu << (threadIdx.x & 16))) != 0;
+        if (!votes) break;
+    }
+#pragma unroll
+    for (int dr = 0; dr < 2; ++dr) {
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const int r = 2 * ja + dr, c = col(b);
+            if (r == c) values[r] = x[dr][b];
+            a[c * 32 + r] = y[dr][b];
         }
     }
     __syncwarp();

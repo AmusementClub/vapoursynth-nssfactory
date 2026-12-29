@@ -99,6 +99,25 @@ def main():
         ("gray step2 residual", gray, dict(sigma=5, block_step=2, residual=True, **small)),
         ("gray b16 g8", gray, dict(sigma=8, block_size=16, block_step=8, **small)),
         ("gray b12 g5", gray, dict(sigma=8, block_size=12, group_size=5, block_step=6, **small)),
+        # With 53 x 47 pixels, B8/S4 makes 13 x 11 groups. The last
+        # Jacobi warp has only one live matrix. A 3 x 3 search also
+        # leaves the second tridiagonal leaf completely diagonal.
+        ("gray g9 odd batch", gray, dict(sigma=8, group_size=9, block_step=4, **small)),
+        ("gray g17 short", gray, dict(sigma=8, group_size=17, block_step=4, bm_range=1)),
+        ("gray g18 residual", gray, dict(sigma=8, group_size=18, block_step=4, residual=True, **small)),
+        # The 20- and 28-column panel arrays have independent sizes.
+        # Exercise both the single and paired tridiagonal leaf schedules,
+        # including a partially filled final leaf and a zero-padded suffix.
+        ("gray g20 b4", gray, dict(sigma=8, group_size=20, block_size=4, block_step=2, **small)),
+        ("gray g25 b12", gray, dict(sigma=8, group_size=25, block_size=12, block_step=4, **small)),
+        ("gray g25 paired short", gray, dict(sigma=8, group_size=25, block_size=4, block_step=2, bm_range=1)),
+        ("gray g27 b6", gray, dict(sigma=8, group_size=27, block_size=6, block_step=3, **small)),
+        ("gray g28 paired", gray, dict(sigma=8, group_size=28, block_size=8, block_step=4,
+                                      adaptive_aggregation=False, **small)),
+        ("gray g29 paired residual", gray, dict(sigma=8, group_size=29, block_size=4, block_step=2,
+                                               residual=True, **small)),
+        ("gray g31 paired guide", gray, dict(sigma=8, group_size=31, block_size=8, block_step=4,
+                                            residual=True, rclip=guide, **small)),
     ]
     temporal = [
         ("gray r1", gray, dict(sigma=5, radius=1, **small)),

@@ -30,6 +30,18 @@ struct alignas(4 * sizeof(Real)) BlockEigenQuad {
     Real x[4];
 };
 
+// For a direct leaf, panel b contains columns 4*b+1 .. end-1 of four
+// reflectors. The first b panels contain b*(end+1-2*b) quads. Each quad
+// includes explicit zeros for empty reflectors and entries above the tail.
+__host__ __device__ constexpr int block_eigen_panels(int end) { return (end + 1) / 4; }
+__host__ __device__ constexpr int block_eigen_panel_reals(int end) {
+    const int panels = block_eigen_panels(end);
+    return 4 * panels * (end + 1 - 2 * panels);
+}
+__host__ __device__ constexpr int block_eigen_quad_index(int end, int b, int c) {
+    return b * (end - 3 - 2 * b) + c - 1;
+}
+
 // Reals of the scratch of block_eigen_dc (any memory, read by every thread).
 __host__ __device__ constexpr int block_eigen_dc_reals(int k) { return 3 * k * k + 20 * k + 8; }
 
@@ -42,7 +54,8 @@ __host__ __device__ constexpr int block_eigen_dc_reals(int k) { return 3 * k * k
 // the reflectors take them to the eigenvectors. d becomes the eigenvalues, in
 // no order. The block has at least k threads, a multiple of 32; scratch:
 // block_eigen_dc_reals(k) reals of any memory.
-template <class Real, bool Gram32 = false, bool RegisterMerge = false, bool DirectLeaf = false>
+template <class Real, bool Gram32 = false, bool RegisterMerge = false, bool DirectLeaf = false, int Active = 0,
+          bool Paired = false>
 __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, const Real* e, Real* scratch) {
     static_assert(!RegisterMerge || Gram32, "register merge is a single 32-column Gram matrix");
     const int lane = threadIdx.x, lanes = blockDim.x, warp = lane >> 5, warps = lanes >> 5;
@@ -87,11 +100,23 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
     }
     for (int i = lane; i < k * k; i += lanes) z[i] = 0;
     __syncthreads();
-    if constexpr (DirectLeaf) {
+    if constexpr (Paired) {
+        static_assert(DirectLeaf && Active >= 28);
+        const int lo = lane & 16;
+        warp_eigen_pair(z + lo * 33, lam + lo, d + lo, e + lo);
+    } else if constexpr (DirectLeaf) {
         // Both 16-column leaves stay in registers until the vectors
         // reach z. Off-diagonal blocks were cleared above.
-        for (int lo = 0; lo < 32; lo += 16)
-            warp_eigen<Real, true, true>(z + lo * 33, 16, lam + lo, d + lo, e + lo);
+        warp_eigen<Real, true, true>(z, 16, lam, d, e);
+        // Short groups can leave the second tridiagonal block diagonal.
+        // Its eigenpairs are already in order for the merge. Test all
+        // fifteen off-diagonals, excluding the tear between the leaves.
+        if (__any_sync(0xffffffffu, lane < 15 && e[16 + lane] != Real(0))) {
+            warp_eigen<Real, true, true>(z + 16 * 33, 16, lam + 16, d + 16, e + 16);
+        } else if (lane >= 16) {
+            lam[lane] = d[lane];
+            z[lane * 33] = Real(1);
+        }
     } else {
         for (int p = warp; p < leaves; p += warps) {
             const int lo = bound(p), n = bound(p + 1) - lo, l = lane & 31;
@@ -337,7 +362,10 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
     // products of their vectors (v_m . v_i, m > i) beside (the quads take at
     // most k (k + 1) reals and the alignment, before tmp).
     using Quad = BlockEigenQuad<Real>;
-    const int steps = (k - 2 + 3) / 4;
+    // Direct leaves have a known zero suffix. Keep the k-wide eigenvector
+    // stride and all k eigenvectors, storing only the active panel tails.
+    const int end = DirectLeaf && Active ? Active : k;
+    const int steps = block_eigen_panels(end);
     Quad* quads = reinterpret_cast<Quad*>((reinterpret_cast<unsigned long long>(scratch) + sizeof(Quad) - 1) / sizeof(Quad) * sizeof(Quad));
     // Gram32 has 8 panels of 10 coefficients in the unused 4*k
     // QL rotation slots. Its reflectors are already padded in shared.
@@ -364,8 +392,11 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
         const int b = i / 6, pair = i % 6;
         const int m = pair < 1 ? 1 : pair < 3 ? 2 : 3, o = pair - (m * (m - 1)) / 2;
         Real sum = 0;
-        for (int c = 4 * b + 1; c < k; ++c) {
-            if constexpr (Gram32) {
+        for (int c = 4 * b + 1; c < end; ++c) {
+            if constexpr (DirectLeaf) {
+                const int at = 4 * block_eigen_quad_index(end, b, c);
+                sum += reflectors[at + m] * reflectors[at + o];
+            } else if constexpr (Gram32) {
                 sum += reflectors[(4 * b + m) * k + c] * reflectors[(4 * b + o) * k + c];
             } else {
                 const Quad q = quads[b * k + c];
@@ -382,13 +413,23 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
         // shuffles, and the __syncwarp that orders a step's writes of one
         // half of a row before the next step's reads of the other); a lane
         // past the rows has no columns.
-        const int per = lanes >= 2 * k ? 2 : 1, r = lane / per, part = lane % per;
+        // The 32-thread direct path owns a whole row per lane. No other
+        // lane reads or writes that row between panels.
+        const int per = DirectLeaf ? 1 : (lanes >= 2 * k ? 2 : 1), r = lane / per, part = lane % per;
         if (lane < 32 * ((per * k + 31) / 32)) {
             Real* row = a + min(r, k - 1) * k;
+            // In omitted columns every reflector component is +0. The
+            // FMAs can still turn a negative zero into a positive zero.
+            // Track their effect once per row, starting with -0, the
+            // identity for adding a signed zero in round-to-nearest.
+            constexpr bool padded = DirectLeaf && Active && Active < 32;
+            Real padding = -Real(0);
             for (int b = steps - 1; b >= 0; --b) {
-                __syncwarp();
+                if constexpr (!DirectLeaf) __syncwarp();
                 const auto panel_column = [=](int c) {
-                    if constexpr (Gram32) {
+                    if constexpr (DirectLeaf) {
+                        return reinterpret_cast<const Quad*>(reflectors)[block_eigen_quad_index(end, b, c)];
+                    } else if constexpr (Gram32) {
                         Quad q;
 #pragma unroll
                         for (int m = 0; m < 4; ++m) q.x[m] = reflectors[(4 * b + m) * k + c];
@@ -398,16 +439,20 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
                     }
                 };
                 const Real* f = coefficients + 10 * b;
-                const int j = 4 * b, len = k - j - 1, half = (len + per - 1) / per;
+                const int j = 4 * b, len = end - j - 1, half = (len + per - 1) / per;
                 const int from = r < k ? part * half : len, to = min(len, from + half);
-                const int skew = r % len;
+                // Start modulo the physical row, exactly as before trimming.
+                // A start in the suffix wraps to the first active column.
+                const int offset = r % (k - j - 1);
+                const int skew = DirectLeaf && offset >= len ? 0 : offset;
+                const int start = j + 1 + (DirectLeaf ? skew : (from + skew) % len);
                 Real dot[4] = {0, 0, 0, 0};
-                for (int t = from, c = j + 1 + (from + skew) % len; t < to; ++t) {
+                for (int t = from, c = start; t < to; ++t) {
                     const Quad q = panel_column(c);
                     const Real x = row[c];
 #pragma unroll
                     for (int m = 0; m < 4; ++m) dot[m] += x * q.x[m];
-                    if (++c == k) c = j + 1;
+                    if (++c == end) c = j + 1;
                 }
                 if (per == 2) {
 #pragma unroll
@@ -422,8 +467,14 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
                 const Real s2 = f[2] * (dot[2] - s3 * f[9]);
                 const Real s1 = f[1] * (dot[1] - s3 * f[8] - s2 * f[6]);
                 const Real s0 = f[0] * (dot[0] - s3 * f[7] - s2 * f[5] - s1 * f[4]);
+                if constexpr (padded) {
+                    padding = fma(-s3, Real(0), padding);
+                    padding = fma(-s2, Real(0), padding);
+                    padding = fma(-s1, Real(0), padding);
+                    padding = fma(-s0, Real(0), padding);
+                }
                 if (r >= k) continue;
-                for (int t = from, c = j + 1 + (from + skew) % len; t < to; ++t) {
+                for (int t = from, c = start; t < to; ++t) {
                     const Quad q = panel_column(c);
                     Real x = row[c];
                     x = fma(-s3, q.x[3], x);
@@ -431,8 +482,12 @@ __device__ void block_eigen_dc(Real* a, const Real* reflectors, int k, Real* d, 
                     x = fma(-s1, q.x[1], x);
                     x = fma(-s0, q.x[0], x);
                     row[c] = x;
-                    if (++c == k) c = j + 1;
+                    if (++c == end) c = j + 1;
                 }
+            }
+            if constexpr (padded) {
+#pragma unroll
+                for (int c = Active; c < 32; ++c) row[c] += padding;
             }
         }
     }
@@ -564,8 +619,9 @@ __device__ void block_eigen_ql(Real* d, Real* e, int k, Real floor, int& l, int&
 
 // a: symmetric k x k (row-major, both triangles), on return its
 // eigenvectors, one per row. The eigenvalues are slow[0 .. k), in no order.
-// reflectors: k x k reals of any memory (written once, read once). Keep a
-// and fast in shared memory. The block has at least max(k, 32) threads, a
+// reflectors: k x k reals, or block_eigen_panel_reals(limit) reals aligned
+// for BlockEigenQuad on the direct path. Keep a and fast in shared memory.
+// The block has at least max(k, 32) threads, a
 // multiple of 32. With kDc and dc (block_eigen_dc_reals(k) reals of any
 // memory) the tridiagonal matrix goes to block_eigen_dc; that path also
 // takes a leaner rank-2 update (only the columns beyond j, products that
@@ -577,8 +633,17 @@ __device__ void block_eigen_ql(Real* d, Real* e, int k, Real floor, int& l, int&
 // different banks (a column of a row-major matrix is one bank when k is a
 // multiple of 32).
 template <class Real, bool kDc = false, bool Gram32 = false, bool RegisterMerge = false, bool DirectLeaf = false,
-          int Active = 0>
+          int Active = 0, bool Paired = false>
 __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* slow, Real* dc = nullptr) {
+    // Direct leaves are only instantiated by the 32-row Gram solver.
+    // launch_gram_blocks checks its mandatory scratch before dispatch.
+    static_assert(!DirectLeaf || (kDc && Gram32));
+    if constexpr (DirectLeaf) {
+        if (!dc) {
+            __trap();
+            return;
+        }
+    }
     const bool divide = kDc && dc != nullptr;
     // The G32 Gram kernel launches exactly one warp, one row per lane.
     const int lane = threadIdx.x, lanes = Gram32 ? 32 : blockDim.x;
@@ -599,13 +664,30 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
     // beyond j + 1; u stays in row j, tau on the diagonal.
     // The physical matrix remains k by k. Columns from limit onward
     // start and stay zero, so skipping them preserves the cyclic order.
-    const int limit = DirectLeaf && Active && divide ? Active : k;
+    const int limit = DirectLeaf && Active ? Active : k;
     for (int j = 0; j + 2 < limit; ++j) {
         const Real* x = a + j * k;
         Real tau = 0, alpha = 0, u0 = 0, mine = 0, p = 0;
         if (owner && row < limit && row >= j) {
-            Real tail = 0;
-            for (int c = j + 2; c < limit; ++c) tail += x[c] * x[c];  // the same on every thread
+            Real tail = 0, row_dot = 0;
+            if constexpr (DirectLeaf) {
+                // Interleave two independent sums. Keep the norm in column
+                // order and the dot product in its original cyclic order.
+                // Row j only needs the norm and discards its dot product.
+                const Real* line = a + row * k;
+                row_dot += line[row] * x[row];
+#pragma unroll 4
+                for (int t = j + 2; t < limit; ++t) {
+                    // Compute the cyclic index independently for each tap.
+                    // At most one wrap over [j + 1, limit) is possible.
+                    const int index = row + t - j - 1;
+                    const int c = index < limit ? index : index - (limit - j - 1);
+                    tail += x[t] * x[t];
+                    row_dot += line[c] * x[c];
+                }
+            } else {
+                for (int c = j + 2; c < limit; ++c) tail += x[c] * x[c];
+            }
             const Real x0 = x[j + 1];
             const Real norm = sqrt(tail + x0 * x0);
             const Real h = tail + x0 * x0 + fabs(x0) * norm;
@@ -621,9 +703,13 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
                 Real sum = 0;
                 if (divide) {
                     // Over x (x[j + 1] is still x0), then the correction to u0.
-                    for (int t = j + 1, c = (k & 1) ? j + 1 : row; t < limit; ++t) {
-                        sum += mine_row[c] * x[c];
-                        if (++c == limit) c = j + 1;
+                    if constexpr (DirectLeaf) {
+                        sum = row_dot;
+                    } else {
+                        for (int t = j + 1, c = (k & 1) ? j + 1 : row; t < limit; ++t) {
+                            sum += mine_row[c] * x[c];
+                            if (++c == limit) c = j + 1;
+                        }
                     }
                     sum += mine_row[j + 1] * (u0 - x0);
                 } else {
@@ -653,7 +739,7 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
                 for (int warp = 0; warp < owner_warps; ++warp) dot += part[warp];
         }
         if (owner && row < limit && row >= j) {
-            if (row > j) w[row] = p - Real(0.5) * tau * dot * mine;
+            if (!DirectLeaf && row > j) w[row] = p - Real(0.5) * tau * dot * mine;
             if (row == j + 1) {
                 a[j * k + j + 1] = u0;
                 e[j] = alpha;
@@ -662,6 +748,55 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
                 d[j] = a[j * k + j];
                 a[j * k + j] = tau;
             }
+        }
+        if constexpr (DirectLeaf) {
+            // Cell (c,col) uses u[c]*w[col] followed by w[c]*u[col].
+            const Real wi = p - Real(0.5) * tau * dot * mine;
+            const bool update = row > j && row < limit && tau != Real(0);
+            const unsigned mask = __ballot_sync(0xffffffffu, update);
+            if (mask && limit - j - 1 <= 16) {
+                // The two half warps own alternating rows of the last
+                // 16 columns. Shuffle from the complete warp, masking
+                // only the store. The last odd row can read lane j.
+                static_assert(!Active || (Active >= 16 && Active <= 32));
+                const int col = limit - 16 + lane % 16;
+                const Real uj = __shfl_sync(0xffffffffu, mine, col);
+                const Real wj = __shfl_sync(0xffffffffu, wi, col);
+#pragma unroll 4
+                for (int pos = limit - 1; pos > j; pos -= 2) {
+                    const int c = pos - lane / 16;
+                    const Real uc = __shfl_sync(0xffffffffu, mine, c);
+                    const Real wc = __shfl_sync(0xffffffffu, wi, c);
+                    if (col > j && c > j) {
+                        Real* at = a + c * k + col;
+                        *at = block_eigen_sub(*at, block_eigen_add(block_eigen_mul(uc, wj), block_eigen_mul(wc, uj)));
+                    }
+                }
+            } else if (update) {
+                // Both triangles of this Gram matrix start identical.
+                // The two rounded products only exchange places for the
+                // transpose. Update one cyclic diagonal at a time, writing
+                // its mirror too, except where the opposite lane owns it.
+                Real* diag = a + row * k + row;
+                const Real diag_prod = block_eigen_mul(mine, wi);
+                *diag = block_eigen_sub(*diag, block_eigen_add(diag_prod, diag_prod));
+                const int side = limit - j - 1;
+#pragma unroll 4
+                for (int gap = 1; gap <= side / 2; ++gap) {
+                    const int next = row + gap;
+                    const int c = next < limit ? next : next - side;
+                    const Real uc = __shfl_sync(mask, mine, c);
+                    const Real wc = __shfl_sync(mask, wi, c);
+                    Real* cell = a + c * k + row;
+                    const Real u = block_eigen_mul(uc, wi);
+                    const Real v = block_eigen_mul(wc, mine);
+                    const Real adjusted = block_eigen_sub(*cell, block_eigen_add(u, v));
+                    *cell = adjusted;
+                    if (2 * gap != side) a[row * k + c] = adjusted;
+                }
+            }
+            __syncwarp();
+            continue;
         }
         if constexpr (Gram32) __syncwarp();
         else __syncthreads();
@@ -702,7 +837,7 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
     if constexpr (DirectLeaf && Active && Active < 32) {
         // The omitted reflectors have an all-zero tail, hence tau is
         // zero. Preserve the untouched diagonal and first subdiagonal.
-        if (divide && row >= limit - 2 && row < k - 2) {
+        if (row >= limit - 2 && row < k - 2) {
             d[row] = a[row * k + row];
             e[row] = a[row * k + row + 1];
             a[row * k + row] = 0;
@@ -722,8 +857,16 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
     for (int t = 0, c = first; t < span; ++t) {
         if (c < k) {
             const Real value = a[row * k + c];
-            if constexpr (Gram32)
-                reflectors[row * k + c] = c > row && panel_tau != Real(0) ? value : Real(0);
+            if constexpr (Gram32) {
+                const Real component = c > row && panel_tau != Real(0) ? value : Real(0);
+                if constexpr (DirectLeaf) {
+                    const int b = row / 4;
+                    if (b < block_eigen_panels(limit) && c > 4 * b && c < limit)
+                        reflectors[4 * block_eigen_quad_index(limit, b, c) + row % 4] = component;
+                } else {
+                    reflectors[row * k + c] = component;
+                }
+            }
             if (row + 2 < k) {
                 if constexpr (!Gram32) {
                     if (c >= row) reflectors[row * k + c] = value;
@@ -742,7 +885,7 @@ __device__ void block_eigen(Real* a, Real* reflectors, int k, Real* fast, Real* 
 
     if constexpr (kDc) {
         if (divide) {
-            block_eigen_dc<Real, Gram32, RegisterMerge, DirectLeaf>(a, reflectors, k, d, e, dc);
+            block_eigen_dc<Real, Gram32, RegisterMerge, DirectLeaf, Active, Paired>(a, reflectors, k, d, e, dc);
             return;
         }
     }

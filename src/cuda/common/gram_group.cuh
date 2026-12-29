@@ -41,6 +41,9 @@
 //     between reading the eigenvalues and writing C).
 //   static constexpr int kLaneFinishMax = 16;
 //     finish_lane only up to that N (lane 0 runs `finish` above it).
+//   static constexpr bool kWarpPolicy = true;
+//     at N=32, row_gains(values, gains, n, area, lane) writes the spectral
+//     gains directly and returns the weight. The eigenvectors stay in rows.
 //   static constexpr bool kDivideAndConquer = true;
 //     groups of 17 to 32 take Householder tridiagonalization and divide and
 //     conquer for the eigen step (a third of the Jacobi's time on 32 x 32
@@ -112,7 +115,7 @@ struct GramLaneFinishMax<Model, std::void_t<decltype(Model::kLaneFinishMax)>>
 // N threads per group and 32 / N groups per block, so that the warp is full
 // (a block's groups share the barriers and nothing else). A block's last
 // groups may lie beyond the batch: they run as empty groups and store nothing.
-template <int N, class Model, bool Broadcast = false, int Active = N>
+template <int N, class Model, bool Broadcast = false, int Active = N, bool Paired = false>
 __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& model) {
     static_assert(Active > 0 && Active <= N, "group capacity exceeds the physical matrix");
     constexpr int kGroups = 32 / N;
@@ -120,7 +123,16 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
     constexpr bool direct = tuned && N == 32;
     // Offset the second half warp's banks for the two 16-column groups.
     constexpr int stride = N * N + (tuned && N == 16 ? 12 : 0);
-    __shared__ float g_all[kGroups][stride], v_all[kGroups][stride], cs_all[kGroups][N + 2], weight_all[kGroups];
+    // The direct path uses v for aligned reflector panels, then N gains.
+    // cuSolverDx also needs a complete backup for non-convergence.
+#if NSS_CUDA_SOLVERDX
+    constexpr int v_stride = stride;
+#else
+    constexpr int v_stride = direct ? block_eigen_panel_reals(Active) : stride;
+#endif
+    static_assert(!direct || (GramDivide<Model>::value && v_stride >= N));
+    __shared__ __align__(direct ? 16 : alignof(float)) float g_all[kGroups][stride], v_all[kGroups][v_stride],
+        cs_all[kGroups][N + 2], weight_all[kGroups];
     [[maybe_unused]] __shared__ int flag;  // block_jacobi's (not NCSR's divide and conquer)
     const int slot = threadIdx.x / N, lane = threadIdx.x % N;
     float* const g = g_all[slot];
@@ -156,6 +168,8 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
     // pixel order and is written once to both symmetric positions.
     if (Broadcast && (N == 16 || N == 32) && !center) {
         float triangle[N / 2 + 1] = {};
+        constexpr int pixels_per_step = direct ? 4 : 2;
+#pragma unroll pixels_per_step
         for (int p = 0, c = 0, offset = 0; p < area; ++p) {
             const float mine = lane < n ? own[offset] : 0.f;
             triangle[0] = fmaf(mine, mine, triangle[0]);
@@ -211,9 +225,8 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
     if constexpr (N == 32 && GramDivide<Model>::value) {
         // Householder tridiagonalization and divide and conquer (one group
         // a block of 32; eig_bench.cu: 0.14 against 0.47 ms per 1000
-        // matrices). The reflectors take v until the vectors, rows of g, are
-        // copied to its columns; the eigenvalues go to g's diagonal
-        // (block_jacobi's contract).
+        // matrices). The reflectors take v until the vectors are ready
+        // in the rows of g and the eigenvalues are in values.
         constexpr int dc_stride = direct ? kGramLeafFloats : kGramDcFloats;
         __shared__ float fast[block_eigen_fast_reals(N)], values[block_eigen_slow_reals(N)];
 #if NSS_CUDA_SOLVERDX && defined(__CUDA_ARCH__)
@@ -237,28 +250,36 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
         if (heev_info != 0) {
             for (int e = lane; e < N * N; e += N) g[e] = v[e];
             __syncthreads();
-            block_eigen<float, true, Model::kSharedDc32, Broadcast, direct, Active>(
+            block_eigen<float, true, Model::kSharedDc32, Broadcast, direct, Active, Paired>(
                 g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * dc_stride);
         }
 #else
-        block_eigen<float, true, Model::kSharedDc32, Broadcast, direct, Active>(
+        block_eigen<float, true, Model::kSharedDc32, Broadcast, direct, Active, Paired>(
             g, v, N, fast, values, a.scratch + static_cast<long long>(blockIdx.x) * dc_stride);
 #endif
         __syncthreads();
-        for (int e = lane; e < N * N; e += N) v[e] = g[(e % N) * N + e / N];
-        __syncthreads();
-        for (int e = lane; e < N * N; e += N) g[e] = e / N == e % N ? values[e / N] : 0.f;
-        __syncthreads();
+        if constexpr (direct) {
+            const float w = model.row_gains(values, v, n, area, lane);
+            if (lane == 0) weight = w;
+        } else {
+            // Restore block_jacobi's column and diagonal layout.
+            for (int e = lane; e < N * N; e += N) v[e] = g[(e % N) * N + e / N];
+            __syncthreads();
+            for (int e = lane; e < N * N; e += N) g[e] = e / N == e % N ? values[e / N] : 0.f;
+            __syncthreads();
+        }
     } else {
         // N=16 has exactly two matrices in one full 32-thread CTA.
         block_jacobi<float, N, N == 16 && Model::kWarpJacobi16, tuned && N == 16, tuned && N == 16>(
             g, v, cs, &flag, true, lane);
     }
-    if constexpr (GramLaneFinish<Model>::value && N <= GramLaneFinishMax<Model>::value) {
-        const float w = model.template finish_lane<N>(g, v, m, n, area, lane);
-        if (lane == 0 && live) weight = w;
-    } else if (lane == 0 && live) {
-        weight = model.template finish<N>(g, v, m, n, area, true);
+    if constexpr (!direct) {
+        if constexpr (GramLaneFinish<Model>::value && N <= GramLaneFinishMax<Model>::value) {
+            const float w = model.template finish_lane<N>(g, v, m, n, area, lane);
+            if (lane == 0 && live) weight = w;
+        } else if (lane == 0 && live) {
+            weight = model.template finish<N>(g, v, m, n, area, true);
+        }
     }
     __syncthreads();
     const bool fused = a.fused.num != nullptr;
@@ -268,36 +289,73 @@ __device__ __forceinline__ void gram_block(const GramGroupArgs& a, const Model& 
     const bool write = lane < n && (!fused || cell >= 0);
     // Broadcast sources must remain active even when their output is discarded.
     if (Broadcast || write) {
+        if constexpr (direct) {
+            // Round each C[i,lane] as when it was stored in shared memory.
+            // Use all 32 eigenvectors and retain the FMA order for each k.
 #pragma unroll
-        for (int k = 0; k < Active; ++k) {
-            float sum = 0.f;
+            for (int i = 0; i < N; ++i) {
+                const float coeff = __fmul_rn(v[i], g[i * N + lane]);
 #pragma unroll
-            for (int i = 0; i < N; ++i) sum = fmaf(v[k * N + i], g[i * N + lane], sum);
-            acc[k] = sum;
+                for (int k = 0; k < Active; ++k)
+                    acc[k] = fmaf(g[i * N + k], coeff, i == 0 ? 0.f : acc[k]);
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < Active; ++k) {
+                float sum = 0.f;
+#pragma unroll
+                for (int i = 0; i < N; ++i) sum = fmaf(v[k * N + i], g[i * N + lane], sum);
+                acc[k] = sum;
+            }
         }
-        for (int p = 0, c = 0, offset = 0, target = 0; p < area; ++p) {
-            const float mine = lane < n ? own[offset] : 0.f;
-            float row[N];
-            float sum = 0.f;
+        // Four independent dot products hide the latency of the ordered
+        // FMAs. Padded input lanes already broadcast zero. The block width
+        // must contain whole runs, so no run crosses a patch-row boundary.
+        constexpr int run = 4;
+        if (tuned && Broadcast && fused && !center && a.block % run == 0) {
+            for (int p = 0, c = 0, offset = 0, target = 0; p < area; p += run) {
+                float mine[run], value[run] = {};
 #pragma unroll
-            for (int j = 0; j < Active; ++j) {
-                if constexpr (Broadcast)
-                    row[j] = __shfl_sync(0xffffffffu, mine, j, N);
-                else
-                    row[j] = j < n ? col[j][offset] : 0.f;
-                sum += row[j];
-            }
-            const float mu = center ? sum / static_cast<float>(Broadcast ? max(n, 1) : n) : 0.f;
-            float out = 0.f;
+                for (int i = 0; i < run; ++i) mine[i] = lane < n ? own[offset + i] : 0.f;
 #pragma unroll
-            for (int k = 0; k < Active; ++k) out = fmaf(k < n ? row[k] - mu : 0.f, acc[k], out);
-            if (write && fused) {
-                fixed_add(a.fused.num, cell + target, weight * (out + mu));
-            } else if (write) {
-                x[lane * area + p] = out + mu;
+                for (int j = 0; j < Active; ++j) {
+#pragma unroll
+                    for (int i = 0; i < run; ++i)
+                        value[i] = fmaf(__shfl_sync(0xffffffffu, mine[i], j, N), acc[j], value[i]);
+                }
+                if (write) {
+#pragma unroll
+                    for (int i = 0; i < run; ++i) fixed_add(a.fused.num, cell + target + i, weight * value[i]);
+                }
+                c += run;
+                if (c == a.block) c = 0, offset += a.pitch - a.block, target += a.fused.pitch - a.block;
+                offset += run, target += run;
             }
-            if (++c == a.block) c = 0, offset += a.pitch - a.block, target += a.fused.pitch - a.block;
-            ++offset, ++target;
+        } else {
+            for (int p = 0, c = 0, offset = 0, target = 0; p < area; ++p) {
+                const float mine = lane < n ? own[offset] : 0.f;
+                float row[N];
+                float sum = 0.f;
+#pragma unroll
+                for (int j = 0; j < Active; ++j) {
+                    if constexpr (Broadcast)
+                        row[j] = __shfl_sync(0xffffffffu, mine, j, N);
+                    else
+                        row[j] = j < n ? col[j][offset] : 0.f;
+                    sum += row[j];
+                }
+                const float mu = center ? sum / static_cast<float>(Broadcast ? max(n, 1) : n) : 0.f;
+                float out = 0.f;
+#pragma unroll
+                for (int k = 0; k < Active; ++k) out = fmaf(k < n ? row[k] - mu : 0.f, acc[k], out);
+                if (write && fused) {
+                    fixed_add(a.fused.num, cell + target, weight * (out + mu));
+                } else if (write) {
+                    x[lane * area + p] = out + mu;
+                }
+                if (++c == a.block) c = 0, offset += a.pitch - a.block, target += a.fused.pitch - a.block;
+                ++offset, ++target;
+            }
         }
         if (write && fused) fixed_add(a.fused.den, cell, weight);
     }
@@ -319,6 +377,11 @@ __global__ void gram_block_kernel(GramGroupArgs a, Model model) {
 template <int N, class Model, bool Broadcast = false, int Active = N>
 __global__ void __launch_bounds__(32, 12) gram_block_bounded_kernel(GramGroupArgs a, Model model) {
     gram_block<N, Model, Broadcast, Active>(a, model);
+}
+
+template <class Model, int Active>
+__global__ void __launch_bounds__(32, 12) gram_paired_leaves_kernel(GramGroupArgs a, Model model) {
+    gram_block<32, Model, true, Active, true>(a, model);
 }
 
 // Up to 8 columns: three kernels, so that the eigen step runs in registers
@@ -505,10 +568,12 @@ void launch_gram_blocks(const GramGroupArgs& args, const Model& model, cudaStrea
                     gram_block_bounded_kernel<32, Model, true, 20><<<batch, 32, 0, stream>>>(args, model);
                 else if (args.group <= 24)
                     gram_block_bounded_kernel<32, Model, true, 24><<<batch, 32, 0, stream>>>(args, model);
+                // Split the warp between the two 16-row subproblems
+                // when the second one has enough active columns.
                 else if (args.group <= 28)
-                    gram_block_bounded_kernel<32, Model, true, 28><<<batch, 32, 0, stream>>>(args, model);
+                    gram_paired_leaves_kernel<Model, 28><<<batch, 32, 0, stream>>>(args, model);
                 else
-                    gram_block_bounded_kernel<32, Model, true><<<batch, 32, 0, stream>>>(args, model);
+                    gram_paired_leaves_kernel<Model, 32><<<batch, 32, 0, stream>>>(args, model);
             } else {
                 gram_block_bounded_kernel<32, Model, true><<<batch, 32, 0, stream>>>(args, model);
             }

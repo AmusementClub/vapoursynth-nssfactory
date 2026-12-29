@@ -13,7 +13,7 @@ struct WnnmModel {
     int adaptive;
     __device__ bool center() const { return !Uncentered && residual != 0; }
     // The block kernels' finish (gram_shrink_spectrum with codes) on the
-    // group's N threads: lane i forms row i of C, gain_i v[:, i]^T. The
+    // group's N threads: lane i supplies gain_i for row i of C. The
     // spectrum is walked in descending order and stops at the first value
     // that falls to the threshold; s^2 - constant falls with s, so a value
     // is kept exactly when its place is below `start`, or below the rank
@@ -33,13 +33,12 @@ struct WnnmModel {
     static constexpr bool kWarpPolicy = true;
     static constexpr bool kSharedDc32 = true;
     static constexpr bool kBroadcastGram16 = true;
+
     template <int N>
-    __device__ float finish_lane(float* g, const float* v, const DeviceMatch*, int n, int area, int lane) const {
+    __device__ float shrink_lane(int n, int area, float sv, int place, float& gain) const {
         const float constant = 8.f * sqrtf(2.f * static_cast<float>(n)) * sigma * sigma;
         const int rank = min(area, n), start = min(center() ? 0 : 1, rank);
-        float sv;
-        const int place = singular_place<N>(g, lane, &sv);
-        float gain = 0.f;
+        gain = 0.f;
         bool kept = place < start;
         if (kept) {
             gain = 1.f;
@@ -53,10 +52,35 @@ struct WnnmModel {
         // The group's lanes: all 32, or one half of the warp at N = 16.
         const unsigned group_lanes = N == 32 ? 0xffffffffu : 0xffffu << (threadIdx.x & 16);
         const int count = __popc(__ballot_sync(0xffffffffu, kept) & group_lanes);
+        return adaptive && count > 0 ? 1.f / static_cast<float>(count) : 1.f;
+    }
+
+    // One full warp owns the tridiagonal solver's spectrum. Keep its
+    // original order and the index tie-break of singular_place.
+    __device__ float row_gains(const float* values, float* gains, int n, int area, int lane) const {
+        const float lambda = values[lane];
+        const float sv = lambda > 0.f ? sqrtf(lambda) : 0.f;
+        int place = 0;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float other = __shfl_sync(0xffffffffu, sv, i);
+            place += other > sv || (other == sv && i < lane);
+        }
+        float gain;
+        const float weight = shrink_lane<32>(n, area, sv, place, gain);
+        gains[lane] = gain;
+        return weight;
+    }
+
+    template <int N>
+    __device__ float finish_lane(float* g, const float* v, const DeviceMatch*, int n, int area, int lane) const {
+        float sv, gain;
+        const int place = singular_place<N>(g, lane, &sv);
+        const float weight = shrink_lane<N>(n, area, sv, place, gain);
         __syncthreads();  // every eigenvalue is read before C overwrites g
 #pragma unroll
         for (int j = 0; j < N; ++j) g[lane * N + j] = gain * v[j * N + lane];
-        return adaptive && count > 0 ? 1.f / static_cast<float>(count) : 1.f;
+        return weight;
     }
 
     template <int N>
