@@ -645,7 +645,7 @@ void tile_frame(NlmData& d, int n, const Frames& srcf, const Frames& reff, const
         WeightLease weights(d.weights, n, s.stream);
         args.weight_load = weights.load();
         args.weight_save = weights.save();
-        nlm_tile(args, s.stream);
+        nlm_tile(args, s.stream, d.device.cc_major == 7 && d.device.cc_minor == 5);
         weights.queued(n);
         for (int c = 0; c < nc; ++c) {
             const int plane = d.first_plane + c;

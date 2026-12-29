@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cuda/nlm/kernels.hpp"
 #include "cuda/runtime/error.hpp"
+#include "gpuhost/nlm_schedule.hpp"
 
 #include <cuda_fp16.h>
 
@@ -998,7 +999,10 @@ template <int S, bool Stage, bool Flexible, int PIX = 4>
 __global__ void __launch_bounds__(1024 / PIX, (kPairedMinBlocks<S, PIX>)) temporal_luma_tile(const NlmTileArgs a) {
     static_assert(PIX == 4 || (PIX == 8 && !Stage && !Flexible));
     const int reach = a.a + S;
-    const int2 tile = paired_tile(a.width, a.height, reach);
+    // The SM75 direct four-output variant uses separate maps and reads
+    // both the interior and the halo in linear order.
+    constexpr bool linear = !Stage && !Flexible && PIX == 4 && (S == 8 || S == 12);
+    const int2 tile = linear ? make_int2(blockIdx.x, blockIdx.y) : paired_tile(a.width, a.height, reach);
     // Outside the full interior, both directions must clamp the patch
     // coordinate first, then apply and clamp the displacement.
     if (!tile.x || !tile.y || (tile.x + 1) * 32 + reach > a.width || (tile.y + 1) * 32 + reach > a.height) {
@@ -1026,7 +1030,7 @@ __global__ void __launch_bounds__(1024 / PIX, (kPairedMinBlocks<S, PIX>)) tempor
     // after it as top/bottom rows, then left/right strips. With a guide
     // the sum needs a separate source read, so keep the linear traversal.
     const auto map_index = [&](int j) {
-        if constexpr (Flexible) return tid + j * nt;
+        if constexpr (Flexible || linear) return tid + j * nt;
         if (j < PIX) return (row + S + j) * side + S + lane;
         const int n = (j - PIX) * nt + tid;
         if (n < 2 * S * side) return n < S * side ? n : n + 32 * side;
@@ -1076,7 +1080,7 @@ __global__ void __launch_bounds__(1024 / PIX, (kPairedMinBlocks<S, PIX>)) tempor
                         const int e = map_index(j);
                         const int y = e / side, x = e % side, idx = top + y * stride + x;
                         const float l = bwd[idx + shift], r = fwd[idx - shift];
-                        if (!Flexible && j < PIX) {
+                        if (!Flexible && !linear && j < PIX) {
                             left[j] = l;
                             right[j] = r;
                         }
@@ -1088,6 +1092,11 @@ __global__ void __launch_bounds__(1024 / PIX, (kPairedMinBlocks<S, PIX>)) tempor
                 __syncthreads();
                 if constexpr (reuse) {
                     paired_wide_row<S, dp>(dm, tid);
+                } else if constexpr (linear) {
+                    // Preserve the four-output loop. Unrolling twice increases
+                    // register pressure in the SM75 direct kernel.
+                    for (int e = tid; e < 2 * hsize / horizontal; e += nt)
+                        paired_horizontal<S, horizontal, dp>(dm, hs, e);
                 } else {
 #pragma unroll 2
                     for (int e = tid; e < 2 * hsize / horizontal; e += nt)
@@ -1113,7 +1122,10 @@ __global__ void __launch_bounds__(1024 / PIX, (kPairedMinBlocks<S, PIX>)) tempor
                 for (int k = 0; k < PIX; k++) {
                     const float u = weights[0][k], v = weights[1][k];
                     highest[k] = fmaxf(fmaxf(u, v), highest[k]);
-                    if constexpr (Flexible) {
+                    if constexpr (linear) {
+                        const int here = top + (S + row + k) * stride + S + lane;
+                        sum[k] += __fmaf_rn(u, bwd[here + shift], __fmul_rn(v, fwd[here - shift]));
+                    } else if constexpr (Flexible) {
                         const int at = (y0 + row + k) * w + x0 + lane;
                         const int offset = oy * w + ox;
                         const float l = a.src[i].p[0][at + offset], r = a.src[2 * radius - i].p[0][at - offset];
@@ -1139,7 +1151,7 @@ __global__ void __launch_bounds__(1024 / PIX, (kPairedMinBlocks<S, PIX>)) tempor
     }
 }
 
-template <int S>
+template <int S, int Pixels = (S >= 4 ? 8 : 4)>
 bool try_luma_tile_s(const NlmTileArgs& a, cudaStream_t stream) {
     if (a.d == 0) {
         if (a.a <= 4) return launch_spatial_luma<4, S>(a, stream);
@@ -1169,23 +1181,24 @@ bool try_luma_tile_s(const NlmTileArgs& a, cudaStream_t stream) {
         if (flexible)
             temporal_luma_tile<S, false, true><<<grid, 256, bytes(pair), stream>>>(a);
         else {
-            // From S=4, keep eight vertical outputs per lane. S=4
-            // still uses four-wide horizontal runs. From S=9 each
-            // thread replaces a whole padded map row in place.
-            constexpr int pixels = S >= 4 ? 8 : 4;
-            constexpr int pitch = paired_pitch<S, pixels>();
-            constexpr int storage = 2 * side * (pitch + (S >= 9 ? 0 : 32));
+            // The four-output kernel needs separate horizontal maps even at S=12.
+            constexpr bool reuse = Pixels == 8 && S >= 9;
+            constexpr int pitch = paired_pitch<S, Pixels>();
+            constexpr int storage = 2 * side * (pitch + (reuse ? 0 : 32));
             static_assert(pitch >= side && pitch % 4 == 0 && storage * sizeof(float) <= kTileSharedBytes);
-            const auto shared = S >= 9 ? storage * sizeof(float) : bytes(storage);
-            temporal_luma_tile<S, false, false, pixels><<<grid, 1024 / pixels, shared, stream>>>(a);
+            const auto shared = reuse ? storage * sizeof(float) : bytes(storage);
+            temporal_luma_tile<S, false, false, Pixels><<<grid, 1024 / Pixels, shared, stream>>>(a);
         }
     }
     NSS_CUDA_CHECK_LAUNCH();
     return true;
 }
-bool try_luma_tile(const NlmTileArgs& a, cudaStream_t stream) {
+bool try_luma_tile(const NlmTileArgs& a, cudaStream_t stream, bool sm75) {
     if (a.mode != NlmTileMode::Generic || a.channels != 1 || a.distance != NlmDistance::Luma) return false;
-    if (a.d == 0 && (a.weight_mode != NlmWeight::Welsch || a.src[0].p[0] != a.ref[0].p[0])) return false;
+    const bool plain = a.weight_mode == NlmWeight::Welsch && a.src[0].p[0] == a.ref[0].p[0];
+    if (a.d == 0 && !plain) return false;
+    if (nss::gpuhost::nlm_linear_pairs(sm75, a.s, a.d, plain))
+        return a.s == 8 ? try_luma_tile_s<8, 4>(a, stream) : try_luma_tile_s<12, 4>(a, stream);
     switch (a.s) {
         case 1:
             return try_luma_tile_s<1>(a, stream);
@@ -1302,8 +1315,8 @@ bool nlm_paired_luma(int width, int height, int a, int s) {
            nlm_tile_supported(1, a, s);
 }
 
-void nlm_tile(const NlmTileArgs& args, cudaStream_t stream) {
-    if (try_luma_tile(args, stream)) return;
+void nlm_tile(const NlmTileArgs& args, cudaStream_t stream, bool sm75) {
+    if (try_luma_tile(args, stream, sm75)) return;
     if (args.mode == NlmTileMode::Generic && args.d == 0 && args.a == 2 && args.s == 4 &&
         args.weight_mode == NlmWeight::Welsch &&
         (args.distance == NlmDistance::Luma || args.distance == NlmDistance::Rgb)) {

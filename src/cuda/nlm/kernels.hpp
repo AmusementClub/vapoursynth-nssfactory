@@ -90,6 +90,6 @@ struct NlmTileArgs {
 bool nlm_tile_supported(int d, int a, int s);
 // Both temporal directions evaluated together. No saved weight maps.
 bool nlm_paired_luma(int width, int height, int a, int s);
-void nlm_tile(const NlmTileArgs& args, cudaStream_t stream);
+void nlm_tile(const NlmTileArgs& args, cudaStream_t stream, bool sm75);
 
 }  // namespace nss_cuda

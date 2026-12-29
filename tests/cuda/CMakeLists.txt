@@ -9,6 +9,12 @@ target_compile_features(test_cuda_da3d_shared_capacity PRIVATE cxx_std_17)
 add_test(NAME test_cuda_da3d_shared_capacity COMMAND test_cuda_da3d_shared_capacity)
 set_tests_properties(test_cuda_da3d_shared_capacity PROPERTIES LABELS cuda)
 
+add_executable(test_cuda_schedule test_cuda_schedule.cpp)
+target_include_directories(test_cuda_schedule PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_features(test_cuda_schedule PRIVATE cxx_std_17)
+add_test(NAME test_cuda_schedule COMMAND test_cuda_schedule)
+set_tests_properties(test_cuda_schedule PROPERTIES LABELS cuda)
+
 # Primitive tests compare against the CPU kernels, so they need the CPU tree.
 if(TARGET nss_cpu)
   add_executable(test_cuda_match test_cuda_match.cpp)
