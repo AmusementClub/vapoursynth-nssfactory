@@ -264,6 +264,12 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Fill the gaps between the sizes above, including both sides of
+    // the paired-leaf dispatch. Use the exact per-group scratch and a
+    // partial final workgroup on both native and emulated subgroups.
+    for (const int group : {18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31}) {
+        run_case(device, kernels, aggregator, Case{79, 67, 8, group, 4, 7, false, true});
+    }
     const char* timing = std::getenv("NSS_VK_TEST_TIME");
     if (timing && timing[0] == '1') time_kernels(device, kernels, aggregator);
     std::printf("vk wnnm: %d failures\n", failures);

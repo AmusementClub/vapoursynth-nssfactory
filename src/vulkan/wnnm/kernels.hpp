@@ -36,7 +36,7 @@ struct WnnmGroupArgs {
 };
 
 // Floats of scratch per group: the Gram matrix, M and the weight up to 8
-// patches. From 17, keep the solver vectors, coefficients, M and the weight.
+// patches. From 17 patches the solver and (M, weight) reuse the same space.
 std::size_t wnnm_scratch_floats(int group);
 
 class WnnmKernels {

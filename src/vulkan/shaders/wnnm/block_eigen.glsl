@@ -12,7 +12,7 @@
 // nss_cuda's __syncthreads and __syncwarp are both sync() here. Storage: a
 // (the matrix, then the vectors, one per row) s_g, the reflectors s_v, fast
 // s_fast (N), slow s_slow (2 N for d and e), all shared; the divide and
-// conquer's scratch (dc_floats() a group) in device memory at `dc`, its
+// conquer's scratch in device memory at `dc`, its
 // integers stored as float bits.
 //
 // Needs: N == 32, common/warp.glsl (WARP_L 32), wnnm/common.glsl (Scratch),
@@ -28,18 +28,6 @@ const int kWarpEigen = 16;
 const float kWarpEigenSettled = 1e-8f;
 const float kEps = 1.2e-7f;
 
-// The device scratch's floats a group, vulkan/wnnm/kernels.cpp's kDcFloats.
-int dc_floats() {
-#if defined(G32_OPTIMIZED)
-    return 20 * N + 8 + 10 * 8;
-#else
-    return 2 * N * N + 20 * N + 8 + 10 * 8;
-#endif
-}
-// A group's scratch: the divide and conquer's, then M (N x N) and the
-// weight for the apply kernel (vulkan/wnnm/kernels.cpp kBlockFloats).
-int group_floats() { return dc_floats() + N * N + 1; }
-
 void sync() {
     // The divide and conquer's device scratch is workgroupcoherent (Vulkan
     // memory model): a workgroup barrier with acquire-release semantics on
@@ -53,8 +41,8 @@ float copysign_f(float x, float y) {
 }
 
 // The optimized merge uses registers. Its leaves start from d and e
-// and write s_g directly. Only the vectors (DV) and coefficients
-// remain in device scratch. The generic merge also uses two matrices
+// and write s_g directly. Only the vectors (DV) remain in device
+// scratch. The generic merge also uses two matrices
 // (DM). Integers occupy float cells as raw bits. Workgroup coherence
 // allows local caching under the Vulkan memory model.
 uint64_t g_dc;
@@ -201,11 +189,119 @@ const int kDs = kLam + kK, kZs = kDs + kK, kKd = kZs + kK, kKz = kKd + kK, kDd =
 const int kZh = kTau + kK, kInv = kZh + kK, kRc = kInv + kK, kNewlam = kRc + 2 * kK;
 const int kSrc = kNewlam + kK, kKsrc = kSrc + kK, kDsrc = kKsrc + kK, kOrg = kDsrc + kK, kRr = kOrg + kK;
 const int kCounts = kRr + 2 * kK;
-const int kCoef = 20 * kK + 8;  // the reflectors' coefficients: 10 a step
 
-// Reflector j's component at column c (nss_cuda's quads): zero up to its
-// own row, and for a missing (j >= k - 2) or empty (tau 0) reflector.
-float reflector(int j, int c) { return j < kK - 2 && c > j && s_v[j * kK + j] != 0.0f ? s_v[j * kK + c] : 0.0f; }
+// The reflectors are zero-padded once before the leaf solves.
+float reflector(int j, int c) { return s_v[j * kK + c]; }
+
+#if defined(G32_OPTIMIZED) && !WARP_EMULATED
+// The two lanes owning a row are eight apart in the same half
+// subgroup. Rotate the columns as in warp_eigen_move_columns.
+void paired_move_columns(inout float v[16], int parity) {
+    [[unroll]] for (int dr = 0; dr < 2; ++dr) {
+        const int first = dr * 8;
+        float tmp[8];
+        [[unroll]] for (int i = 0; i < 8; i += 2) {
+            const float even = i == 0 ? v[first + 1] : parity != 0 ? v[first + max(0, i - 2)] : v[first + i];
+            const float odd = parity != 0 ? v[first + i + 1] : v[first + min(i + 3, 7)];
+            tmp[i] = w_xor_f(even, 8);
+            tmp[i + 1] = w_xor_f(odd, 8);
+        }
+        tmp[0] = parity == 0 ? v[first] : tmp[0];
+        tmp[7] = parity == 1 ? v[first + 6] : tmp[7];
+        [[unroll]] for (int i = 0; i < 8; ++i) v[first + i] = tmp[i];
+    }
+}
+
+// One native subgroup holds two independent 16-row leaves. Each lane
+// owns two rows (2*ja and 2*ja+1) of four column pairs of parity jb.
+// Keep warp_eigen's rotation order and convergence test for each leaf.
+void warp_eigen_pair(int vb) {
+    const int k = kWarpEigen, lane = w_index();
+    const int lo = lane & 16, ja = lane & 7, jb = (lane >> 3) & 1;
+    const int from_a = lo + ja + 8 * (ja & 1);
+    const int before = (lane & ~7) | ((ja + 7) & 7), after = (lane & ~7) | ((ja + 1) & 7);
+    float x[16], y[16], trace = 0.0f;
+    [[unroll]] for (int i = 0; i < k; ++i) trace += abs(s_slow[lo + i]);
+    [[unroll]] for (int dr = 0; dr < 2; ++dr) {
+        [[unroll]] for (int b = 0; b < 8; ++b) {
+            const int r = 2 * ja + dr, c = 2 * (jb + (b & ~1)) + (b & 1);
+            x[8 * dr + b] = r == c ? s_slow[lo + r] :
+                            c == r + 1 ? s_slow[kK + lo + r] :
+                            r == c + 1 ? s_slow[kK + lo + c] : 0.0f;
+            y[8 * dr + b] = r == c ? 1.0f : 0.0f;
+        }
+    }
+    sync();
+    const float tolerance = 1e-7f, floor_ = tolerance * trace / float(k);
+    bool solving = true;
+    for (int sweep = 0; sweep < 30; ++sweep) {
+        bool large = false;
+        [[dont_unroll]] for (int round = 0; round < k - 1; ++round) {
+            float c = 1.0f, sn = 0.0f;
+            if (solving && jb == (ja & 1)) {
+                // The diagonal 2x2 starts at column slot ja & 6.
+                const float app = (ja & 4) == 0 ? ((ja & 2) == 0 ? x[0] : x[2]) : ((ja & 2) == 0 ? x[4] : x[6]);
+                const float apq = (ja & 4) == 0 ? ((ja & 2) == 0 ? x[1] : x[3]) : ((ja & 2) == 0 ? x[5] : x[7]);
+                const float aqq = (ja & 4) == 0 ? ((ja & 2) == 0 ? x[9] : x[11]) : ((ja & 2) == 0 ? x[13] : x[15]);
+                if (apq * apq > tolerance * tolerance * abs(app * aqq) && abs(apq) > floor_) {
+                    const float dx = aqq - app, dy = 2.0f * apq;
+                    const float square = fma(dx, dx, dy * dy);
+                    const float hyp = square * inversesqrt(square);
+                    const float t = (copysign_f(dy, dx) * copysign_f(1.0f, dy)) / (abs(dx) + hyp);
+                    const float one = fma(t, t, 1.0f);
+                    float inverse = inversesqrt(one);
+                    inverse = inverse * (1.5f - 0.5f * one * inverse * inverse);
+                    c = inverse;
+                    sn = t * inverse;
+                    large = large || apq * apq > kWarpEigenSettled * abs(app * aqq);
+                }
+            }
+            subgroupBarrier();
+            const float ca = w_shfl_f(c, from_a), sa = w_shfl_f(sn, from_a);
+            [[unroll]] for (int b = 0; b < 8; b += 2) {
+                const float cb = w_shfl_f(c, lo + 9 * jb + b);
+                const float sb = w_shfl_f(sn, lo + 9 * jb + b);
+                [[unroll]] for (int dr = 0; dr < 2; ++dr) {
+                    const int idx = 8 * dr + b;
+                    const float p = x[idx], q = x[idx + 1], u = y[idx], v = y[idx + 1];
+                    x[idx] = solving ? cb * p - sb * q : p;
+                    x[idx + 1] = solving ? sb * p + cb * q : q;
+                    y[idx] = solving ? cb * u - sb * v : u;
+                    y[idx + 1] = solving ? sb * u + cb * v : v;
+                }
+            }
+            [[unroll]] for (int b = 0; b < 8; ++b) {
+                const float p = x[b], q = x[8 + b];
+                x[b] = solving ? ca * p - sa * q : p;
+                x[8 + b] = solving ? sa * p + ca * q : q;
+            }
+            subgroupBarrier();
+            paired_move_columns(x, jb);
+            paired_move_columns(y, jb);
+            [[unroll]] for (int b = 0; b < 8; ++b) {
+                const float even = w_shfl_f(ja == 0 ? x[8 + b] : x[b], before);
+                const float odd = w_shfl_f(x[8 + b], after);
+                const float stay = x[b];
+                x[b] = ja == 0 ? stay : even;
+                x[8 + b] = ja == 7 ? stay : odd;
+            }
+        }
+        // A settled half still takes part in the shuffles. Its values
+        // pass through unmodified and return to their original slots
+        // after all 15 rounds, even if the other half needs more sweeps.
+        const uint large_mask = w_ballot(large);
+        solving = (large_mask & (0xffffu << uint(lo))) != 0u;
+        if (large_mask == 0u) break;
+    }
+    [[unroll]] for (int dr = 0; dr < 2; ++dr) {
+        [[unroll]] for (int b = 0; b < 8; ++b) {
+            const int r = 2 * ja + dr, c = 2 * (jb + (b & ~1)) + (b & 1);
+            if (r == c) DV(vb + lo + r) = x[dr * 8 + b];
+            s_g[(lo + c) * N + lo + r] = y[dr * 8 + b];
+        }
+    }
+}
+#endif
 
 // d (s_slow[0 .. k)), e (s_slow[k .. 2k)): the tridiagonal matrix; on return d
 // holds the eigenvalues (no order) and s_g the vectors, one per row.
@@ -227,7 +323,25 @@ void block_eigen_dc() {
     sync();
     // The two 16-by-16 leaves start directly from d/e and publish
     // their vectors to the disjoint diagonal blocks of the parent.
-    for (int lo = 0; lo < k; lo += kWarpEigen) warp_eigen(lo, kLam + lo);
+#if defined(G32_OPTIMIZED) && !WARP_EMULATED
+    if (PAIR_LEAVES != 0) {
+        warp_eigen_pair(kLam);
+    } else
+#endif
+    {
+        for (int lo = 0; lo < k; lo += kWarpEigen) {
+            if (USED == kWarpEigen + 1 && lo == kWarpEigen) {
+                // Only the first diagonal cell of the second leaf can be
+                // nonzero. The tear was already applied to that cell.
+                if (lane >= kWarpEigen) {
+                    DV(kLam + lane) = s_slow[lane];
+                    s_g[lane * k + lane] = 1.0f;
+                }
+            } else {
+                warp_eigen(lo, kLam + lo);
+            }
+        }
+    }
     sync();
     {
         // One merge, node 0, at the start of every work vector.
@@ -459,23 +573,19 @@ void block_eigen_dc() {
         for (int j = lane; j < k; j += lanes) DV(kLam + j) = DV(kNewlam + j);
         sync();
     }
-    // a <- z Q^T = z H_{k - 3} ... H_0 (reflectors: row j of s_v holds tau at j
-    // and u beyond), four reflectors a step: reflector 4 b + m's component at
-    // column c (zero up to its own row; a missing or empty reflector is all
-    // zeros), read from s_v (nss_cuda copies them into quads first), with
-    // their tau and the products of their vectors (v_m . v_i, m > i) at kCoef.
-    const int steps = (k - 2 + 3) / 4;
-    for (int i = lane; i < steps * 4; i += lanes) {
-        const int b = i / 4, c = i % 4, j = 4 * b + c;
-        DV(kCoef + 10 * b + c) = j < k - 2 ? s_v[j * k + j] : 0.0f;
-    }
+    // a <- z Q^T = z H_{k - 3} ... H_0, four reflectors per step.
+    // Only the leading USED columns can have nonzero components.
+    // Keep all k eigenvectors and the physical k-column row stride.
+    const int steps = (USED - 2 + 3) / 4;
+    // Tau is still in s_fast. The merge is finished with d and e, so
+    // s_slow has 64 free floats for up to 8 * 6 pairwise products.
     for (int i = lane; i < steps * 6; i += lanes) {
         // The pairs (m, o): (1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2).
         const int b = i / 6, pair = i % 6;
         const int m = pair < 1 ? 1 : pair < 3 ? 2 : 3, o = pair - (m * (m - 1)) / 2;
         float sum = 0.0f;
-        for (int c = 4 * b + 1; c < k; ++c) sum += reflector(4 * b + m, c) * reflector(4 * b + o, c);
-        DV(kCoef + 10 * b + 4 + pair) = sum;
+        for (int c = 4 * b + 1; c < USED; ++c) sum += reflector(4 * b + m, c) * reflector(4 * b + o, c);
+        s_slow[i] = sum;
     }
     sync();
     {
@@ -483,35 +593,49 @@ void block_eigen_dc() {
         // skewed by the row so that the rows read different banks.
         const int r = lane;
         const int rowb = r * k;
+        // Every omitted reflector component is +0. Track its effect
+        // on the sign of a zero once, then apply it to the whole suffix.
+        float padding = -0.0f;
         for (int b = steps - 1; b >= 0; --b) {
-            const int j = 4 * b, len = k - j - 1;
-            const int skew = r % len;
+            const int j = 4 * b, len = USED - j - 1;
+            // The original cyclic walk starts modulo the full row. A
+            // start in the padded suffix wraps to the first live term.
+            const int start = r % (k - j - 1);
+            const int skew = start < len ? start : 0;
             float dot[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
-            for (int t = 0, c = j + 1 + skew % len; t < len; ++t) {
+            for (int t = 0, c = j + 1 + skew; t < len; ++t) {
                 const float x = s_g[rowb + c];
                 [[unroll]] for (int m = 0; m < 4; ++m) dot[m] += x * reflector(j + m, c);
-                if (++c == k) c = j + 1;
+                if (++c == USED) c = j + 1;
             }
             // H_{j + 3} first: each scale takes off what the ones before it
             // moved along its vector.
-            const int f = kCoef + 10 * b;
-            const float s3 = DV(f + 3) * dot[3];
-            const float s2 = DV(f + 2) * (dot[2] - s3 * DV(f + 9));
-            const float s1 = DV(f + 1) * (dot[1] - s3 * DV(f + 8) - s2 * DV(f + 6));
-            const float s0 = DV(f + 0) * (dot[0] - s3 * DV(f + 7) - s2 * DV(f + 5) - s1 * DV(f + 4));
-            for (int t = 0, c = j + 1 + skew % len; t < len; ++t) {
+            const int f = 6 * b;
+            const float s3 = s_fast[j + 3] * dot[3];
+            const float s2 = s_fast[j + 2] * (dot[2] - s3 * s_slow[f + 5]);
+            const float s1 = s_fast[j + 1] * (dot[1] - s3 * s_slow[f + 4] - s2 * s_slow[f + 2]);
+            const float s0 = s_fast[j] * (dot[0] - s3 * s_slow[f + 3] - s2 * s_slow[f + 1] - s1 * s_slow[f]);
+            if (USED < k) {
+                padding = fma(-s3, 0.0f, padding);
+                padding = fma(-s2, 0.0f, padding);
+                padding = fma(-s1, 0.0f, padding);
+                padding = fma(-s0, 0.0f, padding);
+            }
+            for (int t = 0, c = j + 1 + skew; t < len; ++t) {
                 float x = s_g[rowb + c];
                 x = fma(-s3, reflector(j + 3, c), x);
                 x = fma(-s2, reflector(j + 2, c), x);
                 x = fma(-s1, reflector(j + 1, c), x);
                 x = fma(-s0, reflector(j, c), x);
                 s_g[rowb + c] = x;
-                if (++c == k) c = j + 1;
+                if (++c == USED) c = j + 1;
             }
         }
+        for (int c = USED; c < k; ++c) s_g[rowb + c] += padding;
     }
     sync();
     for (int i = lane; i < k; i += lanes) s_slow[i] = DV(kLam + i);
+    // The following projection can now reuse this group's device scratch.
     sync();
 }
 
@@ -530,8 +654,17 @@ void block_eigen(uint64_t dc) {
         const int x = j * k;  // row j of s_g
         float tau = 0.0f, alpha = 0.0f, u0 = 0.0f, mine = 0.0f, p = 0.0f;
         if (row >= j && row < USED) {
-            float tail = 0.0f;
-            for (int c = j + 2; c < USED; ++c) tail += s_g[x + c] * s_g[x + c];  // the same on every invocation
+            // Keep the original traversal of each sum. The norm starts
+            // at j + 2 and the independent row dot starts at its diagonal.
+            const int mine_row = row * k;
+            int col = row;
+            float tail = 0.0f, row_dot = 0.0f;
+            row_dot += s_g[mine_row + col] * s_g[x + col];
+            for (int c = j + 2; c < USED; ++c) {
+                if (++col == USED) col = j + 1;
+                tail += s_g[x + c] * s_g[x + c];
+                row_dot += s_g[mine_row + col] * s_g[x + col];
+            }
             const float x0 = s_g[x + j + 1];
             const float norm = sqrt(tail + x0 * x0);
             const float h = tail + x0 * x0 + abs(x0) * norm;
@@ -543,20 +676,17 @@ void block_eigen(uint64_t dc) {
                 tau = 1.0f / h;
             }
             if (row > j && tau != 0.0f) {
-                const int mine_row = row * k;
                 mine = row == j + 1 ? u0 : s_g[x + row];
-                float sum = 0.0f;
-                // Over x (x[j + 1] is still x0), then the correction to u0.
-                for (int t = j + 1, c = row; t < USED; ++t) {
-                    sum += s_g[mine_row + c] * s_g[x + c];
-                    if (++c == USED) c = j + 1;
-                }
+                float sum = row_dot;
                 sum += s_g[mine_row + j + 1] * (u0 - x0);
                 p = tau * sum;
             }
         }
+#if !WARP_EMULATED
+        subgroupBarrier();
+#endif
         const float dot = w_sum_f(p * mine);
-        sync();
+        barrier();  // the Householder phase exchanges only shared data
         if (row >= j && row < USED) {
             if (row > j) s_fast[row] = p - 0.5f * tau * dot * mine;
             if (row == j + 1) {
@@ -568,23 +698,22 @@ void block_eigen(uint64_t dc) {
                 s_g[x + j] = tau;
             }
         }
-        sync();
-        // The columns beyond j, from a skewed one; (row, c) and (c, row) get
-        // the same rounded products and sum, so the matrix stays symmetric.
+        barrier();
+        // Write a contiguous row across lanes. Both triangles still get
+        // the same separately rounded products and sum.
         const int low = j + 1, high = USED;
         if (row > j && row < USED && s_g[x + j] != 0.0f) {
             const float ui = s_g[x + row], wi = s_fast[row];
-            for (int t = low, c = row; t < high; ++t) {
+            for (int c = low; c < high; ++c) {
                 const float uc = s_g[x + c], wc = s_fast[c];
                 precise float m1 = ui * wc;
                 precise float m2 = wi * uc;
                 precise float update = m1 + m2;
-                precise float value = s_g[row * k + c] - update;
-                s_g[row * k + c] = value;
-                if (++c == high) c = low;
+                precise float value = s_g[c * k + row] - update;
+                s_g[c * k + row] = value;
             }
         }
-        sync();
+        barrier();
     }
     // For the omitted zero-tail reflectors tau is zero. Retain
     // all 32 eigenvalues and the original split into two leaves.
@@ -593,22 +722,23 @@ void block_eigen(uint64_t dc) {
         s_slow[row + k] = s_g[row * k + row + 1];
         s_g[row * k + row] = 0.0f;
     }
-    sync();
-    // Move out the reflectors and finish d and e. The two leaf solves
-    // will initialize the eigenvector matrix after clearing s_g.
+    barrier();
+    // The rank-two updates are complete. Reuse s_fast for tau and
+    // materialize zeros up to each pivot and for empty or absent rows.
+    const float tau = row + 2 < k ? s_g[row * k + row] : 0.0f;
+    s_fast[row] = tau;
     for (int t = 0, c = row; t < k; ++t) {
         const float value = s_g[row * k + c];
-        if (row + 2 < k) {
-            if (c >= row) s_v[row * k + c] = value;
-        } else if (c == row) {
+        s_v[row * k + c] = c > row && tau != 0.0f ? value : 0.0f;
+        if (row + 2 >= k && c == row) {
             s_slow[row] = value;
             if (row + 1 == k) s_slow[k + row] = 0.0f;
-        } else if (c == row + 1) {
+        } else if (row + 2 >= k && c == row + 1) {
             s_slow[k + row] = value;
         }
         if (++c == k) c = 0;
     }
-    sync();
+    barrier();
     block_eigen_dc();
 }
 

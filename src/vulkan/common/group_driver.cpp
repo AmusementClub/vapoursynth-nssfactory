@@ -750,7 +750,7 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         ((luma8 && bm && ((p.step >= 2 && p.step <= 4) || (p.group == 16 && p.wiener))) ||
          (luma8 && wnnm && ((p.group <= 16 && p.step == 4) ||
                             (p.group == 16 && (p.step == 2 || p.step == 3)) ||
-                            (p.group == 32 && (p.step == 3 || p.step == 8)))) ||
+                            (p.group == 32 && (p.step == 2 || p.step == 3 || (p.step >= 5 && p.step <= 8))))) ||
          (nvidia && bm && u.channels == 1 && p.block == 16 && p.step == 8 && (p.group == 8 || p.group == 16)));
     const auto schedule = [&] {
         constexpr auto rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;

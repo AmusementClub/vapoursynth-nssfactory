@@ -18,16 +18,16 @@ struct Push {
 };
 static_assert(sizeof(Push) == 120, "matches the push block of shaders/wnnm/common.glsl");
 
-// shaders/wnnm/gram8.glsl's kSplitFloats; from 17 patches the divide and
-// conquer vectors and coefficients (shaders/wnnm/block_eigen.glsl,
-// dc_floats), then M and the weight for the apply kernel (group_floats).
+// shaders/wnnm/gram8.glsl's kSplitFloats. From 17 patches the
+// register merge and the subsequent matrix share a single allocation
+// (shaders/wnnm/common.glsl, G32_OPTIMIZED).
 constexpr std::size_t kSplitFloats = 36 + 64 + 1;
-constexpr std::size_t kDcFloats = 20 * 32 + 8 + 10 * 8;
-constexpr std::size_t kBlockFloats = kDcFloats + 32 * 32 + 1;
+constexpr std::size_t kBlockFloats = 32 * 32 + 1;
+static_assert(20 * 32 + 8 <= kBlockFloats);
 
 // Workgroups: up to 8 patches, the rows and apply kernels 16 groups (128
 // invocations, 8 a group) and the solve kernel 64; then one workgroup of 32
-// takes one group of 16 or 32.
+// takes two groups of 16 or one group of 32.
 constexpr std::uint32_t kGroupsPerSplitWorkgroup = 16, kSolveWorkgroup = 64;
 // From 17 patches the apply kernel: 128 invocations, one a patch of 4 groups.
 constexpr std::uint32_t kGroupsPerApplyWorkgroup = 4;
@@ -45,17 +45,22 @@ const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes, bool u
     std::string id = name;
     if (lanes > 0) id += width ? "_n" : "_e";
     // Both G32 stages must agree on which rows of M are materialized.
-    const bool compact = lanes == 32 && columns < 32 && device_->caps().vendor_id == 0x10de;
+    const bool nvidia = device_->caps().vendor_id == 0x10de;
+    const bool compact = nvidia && lanes == 32 && columns < 32;
+    // USED defaults to 32 even for short groups on other devices. Select
+    // parallel leaves from the actual group size and the native solve path.
+    const bool paired = nvidia && width == 32 && name == "wnnm_gram_block_g32" && columns >= 24;
     std::string key = uncentered ? id + "_uncentered" : id;
     if (compact) key += "_cols" + std::to_string(columns);
     std::lock_guard lock(mutex_);
     auto it = pipelines_.find(key);
     if (it == pipelines_.end()) {
         PipelineDesc desc{id, sizeof(Push), width, {}};
-        if (compact)
+        if (compact || paired)
             desc.constants = {uncentered ? 1u : 0u, static_cast<std::uint32_t>(columns)};
         else if (uncentered)
             desc.constants = {1u};
+        if (paired) desc.constants.push_back(1u);
         it = pipelines_.emplace(key, Pipeline(device_, desc)).first;
     }
     return it->second;
@@ -103,7 +108,7 @@ void WnnmKernels::filter(VkCommandBuffer commands, const WnnmGroupArgs& a) {
         compute_barrier(*device_, commands);
         dispatch(commands, pipeline("wnnm_gram_apply", 0), &push, split);
     } else if (a.group <= 16) {
-        dispatch(commands, pipeline("wnnm_gram_block_n16", 16, !a.residual), &push, batch);
+        dispatch(commands, pipeline("wnnm_gram_block_n16", 16, !a.residual), &push, (batch + 1) / 2);
     } else {
         if (!a.scratch) throw std::logic_error("nss_vk: WNNM groups above 16 need the eigen scratch");
         dispatch(commands, pipeline("wnnm_gram_block_g32", 32, !a.residual, 0, a.group), &push, batch);

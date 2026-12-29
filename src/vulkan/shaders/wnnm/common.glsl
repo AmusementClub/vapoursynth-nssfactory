@@ -29,6 +29,18 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Cou
 // coherent, ordered by memoryBarrierBuffer and barrier).
 layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Scratch { float v[]; };
 
+#if defined(N) && N == 32
+// Both dispatches use this layout. In the register merge the solve
+// needs only 20*N + 8 floats. Its final buffer barrier releases the
+// entire range before the same group stores M and its weight.
+#if defined(G32_OPTIMIZED)
+const int kMatrixOffset = 0;
+#else
+const int kMatrixOffset = 2 * N * N + 20 * N + 8;
+#endif
+const int kGroupFloats = kMatrixOffset + N * N + 1;
+#endif
+
 // As vulkan/wnnm/kernels.cpp's Push (128 bytes, the push-constant size every
 // Vulkan device has).
 layout(push_constant) uniform Push {
@@ -44,6 +56,11 @@ layout(push_constant) uniform Push {
     float sigma;       // user sigma / 255
     int flags;         // 1: residual (centre the rows), 2: adaptive weight
 } pc;
+
+#if defined(N) && N == 32
+uint64_t group_scratch(int r) { return pc.scratch + uint64_t(r) * uint64_t(kGroupFloats) * 4ul; }
+uint64_t matrix_address(int r) { return group_scratch(r) + uint64_t(kMatrixOffset) * 4ul; }
+#endif
 
 bool wnnm_center() { return (pc.flags & 1) != 0; }
 bool wnnm_adaptive() { return (pc.flags & 2) != 0; }

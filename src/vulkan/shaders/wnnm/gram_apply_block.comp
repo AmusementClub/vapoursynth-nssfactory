@@ -4,7 +4,8 @@
 // wnnm/gram_block.comp (N = 32) left in the group's scratch. One invocation
 // a patch of the group (its output column), four groups a workgroup; the
 // same arithmetic in the same order as the block kernel's own loop did.
-// No warp operations and no shared memory: the occupancy is the registers'.
+// Native subgroups exchange input samples. Emulated subgroups read
+// the samples directly.
 //
 // Defines: N (32).
 #version 460
@@ -29,14 +30,6 @@ layout(constant_id = 0) const int UNCENTERED = 0;
 layout(constant_id = 1) const int USED = 32;
 layout(local_size_x = 128) in;
 
-// wnnm/block_eigen.glsl's dc_floats and group_floats.
-#if defined(G32_OPTIMIZED)
-const int kDcFloats = 20 * N + 8 + 10 * 8;
-#else
-const int kDcFloats = 2 * N * N + 20 * N + 8 + 10 * 8;
-#endif
-const int kGroupFloats = kDcFloats + N * N + 1;
-
 #if defined(G32_OPTIMIZED) && !WARP_EMULATED
 void main() {
     // Full groups share a source row. Invalid tail groups mirror the last
@@ -50,7 +43,7 @@ void main() {
     const uint64_t own = match_base(own_match);
     const int64_t cell = fixed_patch_cell(pc.fused, own_match.t, own_match.y, own_match.x);
     const bool write = live && lane < n && cell >= 0;
-    const uint64_t m_at = pc.scratch + (uint64_t(r) * uint64_t(kGroupFloats) + uint64_t(kDcFloats)) * 4ul;
+    const uint64_t m_at = matrix_address(r);
     float acc[N];
     [[unroll]] for (int k = 0; k < N; ++k) if (k < USED) acc[k] = Scratch(m_at).v[k * N + lane];
     const float weight = Scratch(m_at).v[N * N];
@@ -93,7 +86,7 @@ void main() {
     const Match own_match = Matches(pc.matches).m[first + lane];
     const int64_t cell = fixed_patch_cell(pc.fused, own_match.t, own_match.y, own_match.x);
     if (cell < 0) return;
-    const uint64_t m_at = pc.scratch + (uint64_t(r) * uint64_t(kGroupFloats) + uint64_t(kDcFloats)) * 4ul;
+    const uint64_t m_at = matrix_address(r);
     float acc[N];
     [[unroll]] for (int k = 0; k < N; ++k) if (k < USED) acc[k] = Scratch(m_at).v[k * N + lane];
     const float weight = Scratch(m_at).v[N * N];
