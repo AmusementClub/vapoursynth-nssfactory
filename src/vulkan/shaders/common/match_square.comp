@@ -98,24 +98,25 @@ void main() {
     const bool live = tx < REFS && ty < rows && col >= 0 && row >= 0 && ref >= pc.ref_begin &&
                       ref < pc.ref_begin + pc.ref_count;
     const int max_x = pc.width - R * Q, max_y = pc.height - R * Q;
-    const int last_row = pc.height - 1, last_col = pc.width - 1;
-    int cols[Q];
-    [[unroll]] for (int c = 0; c < Q; ++c) cols[c] = min(max(x0 + c, 0), last_col);
+    const int last_row = pc.height - 1;
+    // Every tile contributing to a valid patch lies fully in bounds.
+    // Clamp the tile origin once for the other lanes, whose loads must
+    // still be safe while they participate in the shared-memory barriers.
+    const int ref_x = clamp(x0, 0, pc.width - Q);
     float rq[Q][Q];
     [[unroll]] for (int r = 0; r < Q; ++r) {
         const int at = min(max(y0 + r, 0), last_row) * pc.pitch;
-        [[unroll]] for (int c = 0; c < Q; ++c) rq[r][c] = Plane(source).v[at + cols[c]];
+        [[unroll]] for (int c = 0; c < Q; ++c) rq[r][c] = Plane(source).v[at + ref_x + c];
     }
     uint64_t best[K];
     [[unroll]] for (int i = 0; i < K; ++i) best[i] = kEmpty;
     int buf = 0;
     for (int dx = -range; dx <= range; ++dx) {
-        int xs[Q];
-        [[unroll]] for (int c = 0; c < Q; ++c) xs[c] = min(max(x0 + c + dx, 0), last_col);
+        const int candidate_x = clamp(x0 + dx, 0, pc.width - Q);
         float v[Q][Q];
         [[unroll]] for (int k = 0; k < Q - 1; ++k) {
             const int at = min(max(y0 - range + k, 0), last_row) * pc.pitch;
-            [[unroll]] for (int c = 0; c < Q; ++c) v[k + 1][c] = Plane(source).v[at + xs[c]];
+            [[unroll]] for (int c = 0; c < Q; ++c) v[k + 1][c] = Plane(source).v[at + candidate_x + c];
         }
         const int xc = x0 + dx;
         const bool col_ok = live && xc >= 0 && xc <= max_x;
@@ -124,7 +125,7 @@ void main() {
             [[unroll]] for (int s = 0; s < Q; ++s) {
                 if (dy <= range) {
                     const int at = min(max(y0 + dy + Q - 1, 0), last_row) * pc.pitch;
-                    [[unroll]] for (int c = 0; c < Q; ++c) v[s][c] = Plane(source).v[at + xs[c]];
+                    [[unroll]] for (int c = 0; c < Q; ++c) v[s][c] = Plane(source).v[at + candidate_x + c];
                     float cs[Q];
                     [[unroll]] for (int c = 0; c < Q; ++c) {
                         precise float sum = 0.0;

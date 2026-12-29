@@ -103,6 +103,9 @@ void spatial_match_prepare(const float* plane, const MatchGeometry& geometry, vo
 inline constexpr int kSquareTensorRadius = 40;
 bool spatial_match_square_shape(const MatchGeometry& geometry, const RasterGrid& grid);
 bool spatial_match_square_takes(const MatchGeometry& geometry, const RasterGrid& grid);
+// A conservative bound for a batch of up to max_count references,
+// including an unaligned first grid row and both clamped end passes.
+bool square_may_launch(const MatchGeometry& geometry, const RasterGrid& grid, int max_count, int sms);
 bool spatial_match_square(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
                           int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream, bool any_shape = false);
 // The same search of frame `frame` of the device pointer table `frames`
@@ -120,7 +123,7 @@ struct TemporalWindow {
     int valid_end;    // one past the last usable index
     int ps_num;
     int ps_range;
-    bool paired_ssd = false;  // BM3D/WNNM B8 G8, two radius-four prediction windows
+    bool paired_ssd = false;  // BM3D/WNNM B8, up to two radius-four prediction windows
 };
 
 void predictive_match(const MatchGeometry& geometry, const TemporalWindow& window, const RasterGrid& grid,

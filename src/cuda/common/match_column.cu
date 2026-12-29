@@ -142,7 +142,13 @@ __global__ void __launch_bounds__(kThreads)
     int queued = 0;
     int buf = 0;
 
-    for (int dx = -lo; dx <= hi; ++dx) {
+    // Keys include both coordinates. Visit near columns first on
+    // wide B8/S3 lists to tighten the rejection threshold early.
+    constexpr bool reordered = B == 8 && Step == 3 && K > 7;
+    for (int xoff = reordered ? 0 : -lo; xoff <= (reordered ? lo + hi : hi); ++xoff) {
+        const int dx = !reordered ? xoff
+                       : lo == hi ? ((xoff & 1) ? -(xoff + 1) / 2 : xoff / 2)
+                                  : xoff - lo;
         int xs[Step];
         float values[Step][B];
 #pragma unroll

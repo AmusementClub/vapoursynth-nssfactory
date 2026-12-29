@@ -203,32 +203,43 @@ __device__ __forceinline__ void lane_scan(const float* plane, const MatchGeometr
 
 // Two 9x9 prediction windows for one 8x8 reference. Each lane
 // owns a subset of the vertical offsets and keeps two distinct keys.
-// A final XOR tree merges those lists across the eight lanes.
-template <bool Crop>
+// Eight lanes split the rows, and each extra set of eight lanes takes
+// another column. The two windows make one run of 18 columns when L>8.
+// Each SSD still uses the same eight-column XOR tree.
+template <bool Crop, int L = 8>
 __device__ __forceinline__ unsigned long long scan_pair8(const float* plane, const MatchGeometry& g,
                                                          unsigned centers, int count, int sub, const float* ref,
-                                                         const unsigned long long* first = nullptr) {
-    const unsigned a = __shfl_sync(kAllLanes, centers, 0, 8);
-    const unsigned b = __shfl_sync(kAllLanes, centers, 1, 8);
+                                                         const unsigned long long* first = nullptr,
+                                                         int windows = 2) {
+    const unsigned a = __shfl_sync(kAllLanes, centers, 0, L);
+    const unsigned b = __shfl_sync(kAllLanes, centers, 1, L);
     const int ax = int(a & 65535u), ay = int(a >> 16);
     const int bx = int(b & 65535u), by = int(b >> 16);
     const int dx = min(9, abs(bx - ax)), dy = min(9, abs(by - ay));
     unsigned long long best = kLaneEmpty, second = kLaneEmpty;
+    const int lane = sub % 8;
+    static_assert(L == 8 || L == 16 || L == 32);
+    constexpr int parts = L / 8;
+    constexpr int runs = L == 8 ? 2 : 1;
+    const int cols = L == 8 ? 9 : 9 * windows;
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        if (i == 0 && first) {
+    for (int run = 0; run < runs; ++run) {
+        if (L == 8 && run == 0 && first) {
             if (sub < 2) best = first[sub];
             continue;
         }
-        const int mx = i ? bx : ax, my = i ? by : ay;
-        for (int j = 0; j < 9; ++j) {
+        for (int col = 0; col < cols; col += parts) {
+            const int p = col + sub / 8;
+            const int i = L == 8 ? run : int(p >= 9);
+            const int j = L == 8 ? p : p - i * 9;
+            const int mx = i ? bx : ax, my = i ? by : ay;
             // Visit the full columns first, then the exposed rows of the
             // second window. Without clipping, discard equal keys below.
             const int x = Crop && i && bx > ax ? mx + 4 - j : mx - 4 + j;
             const int rows = Crop && i && j >= dx ? dy : 9;
             const int y0 = my - 4 + (Crop && i && by > ay ? 9 - rows : 0);
-            const bool valid = i < count && x >= 0 && x <= g.width - 8;
-            const int sx = min(max(x, 0), g.width - 8) + sub;
+            const bool valid = i < count && p < cols && x >= 0 && x <= g.width - 8;
+            const int sx = min(max(x, 0), g.width - 8) + lane;
             float v[16];
 #pragma unroll
             for (int k = 0; k < 16; ++k)
@@ -239,7 +250,11 @@ __device__ __forceinline__ unsigned long long scan_pair8(const float* plane, con
             constexpr int N = 8;
 #pragma unroll
             for (int base = 0; base < 9; base += N) {
-                if (Crop && i && !__any_sync(kAllLanes, base < rows)) break;
+                if constexpr (L == 8) {
+                    if (Crop && i && !__any_sync(kAllLanes, base < rows)) break;
+                } else if (!__any_sync(kAllLanes, valid && base < rows)) {
+                    break;
+                }
                 const int batch = base == 8 ? 1 : N;
                 float sums[N];
 #pragma unroll
@@ -266,9 +281,9 @@ __device__ __forceinline__ unsigned long long scan_pair8(const float* plane, con
                         sums[0] += __shfl_xor_sync(kAllLanes, sums[0], bit);
                     }
                 }
-                const int u = base + sub;
+                const int u = base + lane;
                 const int y = y0 + u;
-                const bool ok = valid && sub < batch && u < rows && y >= 0 && y <= g.height - 8;
+                const bool ok = valid && lane < batch && u < rows && y >= 0 && y <= g.height - 8;
                 const unsigned long long key =
                     ok ? static_cast<unsigned long long>(min(__float_as_uint(sums[0]), kLaneInfinity)) << 32 |
                              lane_position(x, y)
@@ -281,7 +296,7 @@ __device__ __forceinline__ unsigned long long scan_pair8(const float* plane, con
     }
     // Merge sorted pairs. Equal best keys in two lists count only once.
 #pragma unroll
-    for (int bit = 1; bit < 8; bit *= 2) {
+    for (int bit = 1; bit < L; bit *= 2) {
         const auto other = __shfl_xor_sync(kAllLanes, best, bit);
         const auto runner = __shfl_xor_sync(kAllLanes, second, bit);
         second = min(second, runner);
@@ -312,7 +327,8 @@ __device__ __forceinline__ int predictive_lanes(MatchGeometry g, TemporalWindow 
     float ref[C * B * kLaneCols<B, L>];
     lane_reference<B, L, C>(tw.frames[t0], g, cx, cy, sub, ref);
     unsigned long long held = kLaneEmpty;
-    if (seeded) {
+    // The wider paired launch accepts only precomputed spatial seeds.
+    if ((Pair8 && L > 8) || seeded) {
         // Lane j takes match j (entry 1 + j, after the reference); only this
         // reference's lanes read or write its entries.
         // A tail group may mirror the source pixels, never another group's
@@ -348,7 +364,7 @@ __device__ __forceinline__ int predictive_lanes(MatchGeometry g, TemporalWindow 
                 unsigned long long local = kLaneEmpty;
                 if constexpr (Pair8) {
                     const auto* first_pair = pairs && dt == 1 ? pairs + 2LL * (rr + (sign > 0 ? ref_count : 0)) : nullptr;
-                    local = scan_pair8<Crop>(plane, g, centers, nc, sub, ref, first_pair);
+                    local = scan_pair8<Crop, L>(plane, g, centers, nc, sub, ref, first_pair, tw.ps_num);
                 } else if (tw.ps_num <= 2) {
                     unsigned long long runner_up = kLaneEmpty;
                     const unsigned first_center = __shfl_sync(kAllLanes, centers, 0, L);

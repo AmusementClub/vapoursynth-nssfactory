@@ -104,33 +104,32 @@ __global__ void __launch_bounds__(kSide * kSide) square_match_kernel(Source sour
     const bool live = tx < refs && ty < rows && col >= 0 && row >= 0 && ref >= ref_begin &&
                       ref < ref_begin + ref_count;
     const int lo = g.lo(), hi = g.hi();
-    const int max_x = g.width - R * Q, max_y = g.height - R * Q, last_row = g.height - 1, last_col = g.width - 1;
+    const int max_x = g.width - R * Q, max_y = g.height - R * Q, last_row = g.height - 1;
     const long long pitch = g.pitch;
-    int cols[Q];
-#pragma unroll
-    for (int c = 0; c < Q; ++c) cols[c] = min(max(x0 + c, 0), last_col);
+    // Every tile contributing to a valid patch lies fully in bounds.
+    // Clamp the tile origin once for the other lanes, whose loads must
+    // still be safe while they participate in the shared-memory barriers.
+    const int ref_x = min(max(x0, 0), g.width - Q);
     float rq[Q][Q];
 #pragma unroll
     for (int r = 0; r < Q; ++r) {
         const long long at = min(max(y0 + r, 0), last_row) * pitch;
 #pragma unroll
-        for (int c = 0; c < Q; ++c) rq[r][c] = plane[at + cols[c]];
+        for (int c = 0; c < Q; ++c) rq[r][c] = plane[at + ref_x + c];
     }
     unsigned long long t[K];
 #pragma unroll
     for (int i = 0; i < K; ++i) t[i] = kEmpty;
     int buf = 0;
     for (int dx = -lo; dx <= hi; ++dx) {
-        int xs[Q];
-#pragma unroll
-        for (int c = 0; c < Q; ++c) xs[c] = min(max(x0 + c + dx, 0), last_col);
+        const int candidate_x = min(max(x0 + dx, 0), g.width - Q);
         // v[slot][column]: before phase s, row y0 + dy + k is in slot (s + 1 + k) % Q for k < Q - 1.
         float v[Q][Q];
 #pragma unroll
         for (int k = 0; k < Q - 1; ++k) {
             const long long at = min(max(y0 - lo + k, 0), last_row) * pitch;
 #pragma unroll
-            for (int c = 0; c < Q; ++c) v[k + 1][c] = plane[at + xs[c]];
+            for (int c = 0; c < Q; ++c) v[k + 1][c] = plane[at + candidate_x + c];
         }
         const int xc = x0 + dx;
         const bool col_ok = live && xc >= 0 && xc <= max_x;
@@ -141,7 +140,7 @@ __global__ void __launch_bounds__(kSide * kSide) square_match_kernel(Source sour
                 if (dy > hi) break;  // uniform over the block
                 const long long at = min(max(y0 + dy + Q - 1, 0), last_row) * pitch;
 #pragma unroll
-                for (int c = 0; c < Q; ++c) v[s][c] = plane[at + xs[c]];
+                for (int c = 0; c < Q; ++c) v[s][c] = plane[at + candidate_x + c];
                 float cs[Q];
 #pragma unroll
                 for (int c = 0; c < Q; ++c) {
@@ -288,6 +287,18 @@ bool spatial_match_square_takes(const MatchGeometry& g, const RasterGrid& grid) 
     const int r = g.lo();
     const bool lanes = grid.step != 6 && g.group >= 4 && g.group <= 16 && (r == 1 || (r == 2 && g.group >= 8));
     return !lanes;
+}
+
+bool square_may_launch(const MatchGeometry& g, const RasterGrid& grid, int max_count, int sms) {
+    if (!spatial_match_square_takes(g, grid)) return false;
+    const int refs = kSide - g.block / grid.step + 1;
+    const bool clamp_x = grid.max_x % grid.step != 0, clamp_y = grid.max_y % grid.step != 0;
+    const int columns = (grid.nx - int(clamp_x) + refs - 1) / refs + int(clamp_x);
+    // An interval can straddle one extra row of the reference grid.
+    // Count the last shifted band even if the interval misses it.
+    const int rows = std::min(grid.ny, 1 + (max_count + grid.nx - 1) / grid.nx);
+    const int bands = (rows + refs - 1) / refs + int(clamp_y);
+    return static_cast<long long>(columns) * bands >= sms;
 }
 
 namespace {

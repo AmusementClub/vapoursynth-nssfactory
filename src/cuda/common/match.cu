@@ -720,6 +720,13 @@ void launch_lane(const float* plane, const MatchGeometry& g, const TemporalWindo
     const int per_block = kLaneWarps * (32 / L);
     const int blocks = (ref_count + per_block - 1) / per_block;
     if (tw) {
+        if constexpr (B == 8 && L > 8 && C == 1) {
+            if (seeded && tw->paired_ssd && tw->ps_num <= 2 && tw->ps_range == 4) {
+                predictive_match_lane_kernel<B, L, C, true, true><<<blocks, 32 * kLaneWarps, 0, stream>>>(
+                    g, *tw, grid, ref_begin, ref_count, out, counts, true);
+                return;
+            }
+        }
         if constexpr (B == 8 && L == 8 && C == 1) {
             if (tw->paired_ssd && g.group == 8 && tw->ps_num == 2 && tw->ps_range == 4) {
                 if (seeded) {
