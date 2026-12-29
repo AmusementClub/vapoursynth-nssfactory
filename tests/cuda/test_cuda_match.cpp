@@ -164,9 +164,10 @@ void column_case(int block, int width, int height, int group, int step, int rang
 // kind: 0 as `flat` says, 2 a NaN, 3 a value FP16 cannot hold (the CPU
 // comparison is skipped for 2 and 3). The reference is spatial_match without
 // the window matcher: the lane kernels, or the select / top-K kernels for
-// groups above 33.
+// groups above 33. With dispatch, test the spatial dispatcher against
+// that same reference, including small-window overlap at block 16.
 void window_case(int width, int height, int group, int step, int range, int range_hi, int batches, bool flat,
-                 Stats& stats, int block = 8, int kind = 0) {
+                 Stats& stats, int block = 8, int kind = 0, bool dispatch = false) {
     auto plane = make_plane(width, height, 23u + group + step + range, flat);
     if (kind == 2) plane[static_cast<std::size_t>(height / 2) * width + width / 3] = std::nanf("");
     if (kind == 3) plane[static_cast<std::size_t>(height / 3) * width + width / 2] = 1.0e6f;
@@ -179,7 +180,7 @@ void window_case(int width, int height, int group, int step, int range, int rang
     char label[128];
     std::snprintf(label, sizeof label, "window %dx%d b%d g%d s%d r%d/%d batches %d%s", width, height, block, group, step,
                   range, range_hi, batches, flat ? " flat" : "");
-    CHECK(nss_cuda::spatial_match_window_takes(g, grid), "%s: not taken", label);
+    if (!dispatch) CHECK(nss_cuda::spatial_match_window_takes(g, grid), "%s: not taken", label);
     std::vector<nss_cuda::DeviceMatch> out[2];
     std::vector<int> counts[2];
     for (int path = 0; path < 2; ++path) {
@@ -191,7 +192,10 @@ void window_case(int width, int height, int group, int step, int range, int rang
             const int begin = static_cast<int>(static_cast<long long>(n) * b * b / (batches * batches));
             const int end = static_cast<int>(static_cast<long long>(n) * (b + 1) * (b + 1) / (batches * batches));
             auto* dst = d_out.as<nss_cuda::DeviceMatch>() + static_cast<std::size_t>(begin) * group;
-            if (path) {
+            if (path && dispatch) {
+                nss_cuda::spatial_match(d_plane.as<float>(), g, grid, begin, end - begin, dst,
+                                        d_counts.as<int>() + begin, nullptr);
+            } else if (path) {
                 CHECK(nss_cuda::spatial_match_window(d_plane.as<float>(), g, grid, begin, end - begin, dst,
                                                      d_counts.as<int>() + begin, nullptr),
                       "%s: the window matcher declined a batch", label);
@@ -605,6 +609,13 @@ int main() {
         window_case(8, 8, 32, 1, 16, -1, 1, flat, stats);
         window_case(1920 / 8, 1080 / 8, 8, 8, 9, -1, 2, flat, stats);
     }
+    // Both overlap widths, clipped final rows and columns, off-grid
+    // batch endpoints, exact ties and a non-finite sample.
+    for (const bool flat : {false, true}) {
+        window_case(433, 269, 32, 4, 9, -1, 3, flat, stats, 16, 0, true);
+        window_case(617, 393, 32, 8, 11, -1, 2, flat, stats, 16, 0, true);
+    }
+    window_case(415, 221, 32, 4, 4, -1, 2, false, stats, 16, 2, true);
     // Generalized window matcher: wide windows (tiles of up to 33 x 33
     // candidates), groups 34 to 64 (one row-major chain, two list slots),
     // blocks 12 and 16 (two lanes a candidate, both lane-kernel layouts),

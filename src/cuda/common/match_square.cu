@@ -36,9 +36,16 @@ constexpr unsigned long long kEmpty = ~0ull;
 
 template <int K>
 __device__ __forceinline__ void insert_sorted(unsigned long long (&t)[K], unsigned long long key) {
+    // Each comparison also decides whether the next slot can change.
+    // Retain the full (distance, y, x) key, including exact SSD ties.
+    bool below = key < t[K - 1];
 #pragma unroll
-    for (int i = K - 1; i > 0; --i) t[i] = key < t[i - 1] ? t[i - 1] : (key < t[i] ? key : t[i]);
-    t[0] = key < t[0] ? key : t[0];
+    for (int i = K - 1; i > 0; --i) {
+        const bool left = key < t[i - 1];
+        if (below) t[i] = left ? t[i - 1] : key;
+        below = left;
+    }
+    if (below) t[0] = key;
 }
 
 // A lattice: position (j, i) of block (bx, by) is the tile at

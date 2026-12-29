@@ -1398,6 +1398,119 @@ void spatial_match_prepare(const float* plane, const MatchGeometry& g, void* scr
 
 namespace {
 
+// The 16-column lane reduction for adjacent references. For the same
+// displacement their overlapping columns have identical SSDs. A warp
+// computes the union once and gives each reference a segment of the warp
+// for its sorted list. The final reference can start off the regular grid.
+template <int Refs>
+__global__ void __launch_bounds__(32 * kLaneWarps)
+overlap16_kernel(const float* plane, MatchGeometry g, RasterGrid grid, int begin, int count, int first_row,
+                 int segments, int first_task, int end_task, DeviceMatch* out, int* counts) {
+    constexpr int width = 32 / Refs;
+    static_assert(Refs == 2 || Refs == 4);
+    const int task = first_task + blockIdx.x * kLaneWarps + threadIdx.x / 32;
+    if (task >= end_task) return;
+    const int lane = threadIdx.x % 32, sub = lane % width;
+    const int row = first_row + task / segments, first = task % segments * Refs;
+    const int col = first + lane / width, index = row * grid.nx + col - begin;
+    const bool live = col < grid.nx && index >= 0 && index < count;
+    const int x0 = min(first * grid.step, grid.max_x);
+    const int cx = min(col * grid.step, grid.max_x), cy = min(row * grid.step, grid.max_y);
+    const int column = x0 + lane, span = g.lo();
+    const long long pitch = g.pitch;
+    float ref[16];
+#pragma unroll
+    for (int y = 0; y < 16; ++y) ref[y] = plane[(cy + y) * pitch + min(column, g.width - 1)];
+    unsigned long long best[Refs];
+#pragma unroll
+    for (int i = 0; i < Refs; ++i) best[i] = kLaneEmpty;
+    const int top = max(0, cy - span), bottom = min(grid.max_y, cy + span);
+    for (int dx = -span; dx <= span; ++dx) {
+        const int xc = cx + dx;
+        const bool valid = live && xc >= 0 && xc <= grid.max_x;
+        if (!__any_sync(kAllLanes, valid)) continue;
+        const int x = min(max(0, column + dx), g.width - 1);
+        float buf[16];
+#pragma unroll
+        for (int j = 0; j < 15; ++j) buf[j + 1] = plane[(top + j) * pitch + x];
+        for (int start = top; start <= bottom; start += 16) {
+#pragma unroll
+            for (int s = 0; s < 16; ++s) {
+                const int y = start + s;
+                if (y > bottom) break;
+                buf[s] = plane[(y + 15) * pitch + x];
+                float sum = 0.f;
+#pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    const float delta = ref[r] - buf[(s + 1 + r) % 16];
+                    sum = fmaf(delta, delta, sum);
+                }
+                // At each valid start the four additions form exactly
+                // lane_scan's tree. The last required column is at most 31.
+#pragma unroll
+                for (int d = 1; d < 16; d *= 2) sum += __shfl_down_sync(kAllLanes, sum, d);
+                sum = __shfl_sync(kAllLanes, sum, cx - x0);
+                const unsigned long long key =
+                    valid && (xc != cx || y != cy)
+                        ? (static_cast<unsigned long long>(min(__float_as_uint(sum), kLaneInfinity)) << 32) |
+                              lane_position(xc, y)
+                        : kLaneEmpty;
+                // A lane owns Refs consecutive ranks. Its predecessor's
+                // last entry is the only value needed across lane boundaries.
+                const auto prev = __shfl_up_sync(kAllLanes, best[Refs - 1], 1, width);
+#pragma unroll
+                for (int j = Refs - 1; j > 0; --j)
+                    if (key < best[j]) best[j] = key < best[j - 1] ? best[j - 1] : key;
+                if (key < best[0]) best[0] = sub == 0 || key >= prev ? key : prev;
+            }
+        }
+    }
+    if (!live) return;
+    DeviceMatch* dst = out + static_cast<long long>(index) * g.group;
+#pragma unroll
+    for (int i = 0; i < Refs; ++i) {
+        const int rank = sub * Refs + i + 1;
+        if (rank < g.group && best[i] != kLaneEmpty) dst[rank] = lane_match(best[i], 0);
+    }
+    if (sub == 0) {
+        dst[0] = DeviceMatch{cx, cy, 0, 0.f};
+        const int columns = min(cx, span) + min(grid.max_x - cx, span) + 1;
+        counts[index] = min(g.group, columns * (bottom - top + 1));
+    }
+}
+
+template <int Refs>
+void launch_overlap16(const float* plane, const MatchGeometry& g, const RasterGrid& grid, int begin, int count,
+                      DeviceMatch* out, int* counts, cudaStream_t stream) {
+    const int first_row = begin / grid.nx, last = begin + count - 1;
+    const int segments = (grid.nx + Refs - 1) / Refs;
+    const int first_task = begin % grid.nx / Refs;
+    const int end_task = (last / grid.nx - first_row) * segments + last % grid.nx / Refs + 1;
+    const int blocks = (end_task - first_task + kLaneWarps - 1) / kLaneWarps;
+    overlap16_kernel<Refs><<<blocks, 32 * kLaneWarps, 0, stream>>>(
+        plane, g, grid, begin, count, first_row, segments, first_task, end_task, out, counts);
+    NSS_CUDA_CHECK_LAUNCH();
+}
+
+bool try_overlap16(const float* plane, const MatchGeometry& g, const RasterGrid& grid, int begin, int count,
+                   DeviceMatch* out, int* counts, cudaStream_t stream) {
+    if (g.block != 16 || g.group != 32 || g.channels != 1 || g.range_hi >= 0 || g.lo() < 4 || g.lo() > 11 ||
+        (grid.step != 4 && grid.step != 8) || g.width > kLaneMaxCoordinate || g.height > kLaneMaxCoordinate ||
+        g.width < 16 || g.height < 16 || grid.nx < 4)
+        return false;
+    // A smaller batch lacks enough independent references to share a warp.
+    // At step 4 a full block covers sixteen references, four per warp.
+    int device = 0, sms = 0;
+    NSS_CUDA_CHECK(cudaGetDevice(&device));
+    NSS_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    if (count < 16 * sms) return false;
+    if (grid.step == 4)
+        launch_overlap16<4>(plane, g, grid, begin, count, out, counts, stream);
+    else
+        launch_overlap16<2>(plane, g, grid, begin, count, out, counts, stream);
+    return true;
+}
+
 void spatial_match_paths(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
                          int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream, const void* scratch,
                          bool window) {
@@ -1408,6 +1521,7 @@ void spatial_match_paths(const float* plane, const MatchGeometry& geometry, cons
     // (it reproduces the kernels after them, not theirs).
     const bool joint = geometry.channels > 1;
     if (window && !joint && spatial_match_window(plane, geometry, grid, ref_begin, ref_count, out, counts, stream)) return;
+    if (window && try_overlap16(plane, geometry, grid, ref_begin, ref_count, out, counts, stream)) return;
     if (launch_lanes(plane, geometry, nullptr, grid, ref_begin, ref_count, out, counts, stream)) return;
     if (window && joint && spatial_match_window(plane, geometry, grid, ref_begin, ref_count, out, counts, stream)) return;
     const int span = geometry.lo() + geometry.hi();
