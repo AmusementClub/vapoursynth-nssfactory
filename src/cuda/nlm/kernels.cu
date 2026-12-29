@@ -431,7 +431,7 @@ __device__ __noinline__ void clear_distance_out_of_line(float* dm, int distance_
 }
 
 template <int TW, int TH, int PIX, int S, bool IMG, bool KEEP, NlmTileMode Mode = NlmTileMode::Generic,
-          int SpatialChannels = 0, int UvRadius = 2, bool LumaOnly = false>
+          int SpatialChannels = 0, int UvRadius = 2, bool LumaOnly = false, bool Flexible = false>
 __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
     constexpr bool uv = Mode != NlmTileMode::Generic;
     static_assert(!uv || (TW == kUvSide && TH == kUvSide && PIX == 4 && S == 4 && !IMG && !KEEP));
@@ -443,7 +443,7 @@ __device__ __forceinline__ void tile_body(const NlmTileArgs& a) {
                           : spatial ? (SpatialChannels == 1 ? NlmDistance::Luma : NlmDistance::Rgb)
                                     : a.distance;
     const int channels = LumaOnly ? 1 : spatial ? SpatialChannels : uv ? 2 : a.channels;
-    const NlmWeight weight_mode = LumaOnly || spatial || uv ? NlmWeight::Welsch : a.weight_mode;
+    const NlmWeight weight_mode = (LumaOnly && !Flexible) || spatial || uv ? NlmWeight::Welsch : a.weight_mode;
     constexpr int NT = TW * TH / PIX;
     extern __shared__ __align__(16) float shared[];
     const int tid = threadIdx.x;
@@ -648,6 +648,7 @@ __global__ void spatial_kernel(NlmTileArgs a) {
 constexpr long long kTileSharedBytes = 48 * 1024;
 // Patch radii with a kernel of their own (the box sums unroll).
 constexpr int kTileFixedS = 8;
+constexpr int kLumaMaxS = 12;
 
 // The spatial and temporal luma paths use the same FP32 order as tile_weights.
 // Four neighboring outputs reuse a contiguous 4 + 2*S row. Every input
@@ -768,19 +769,130 @@ bool launch_spatial_luma(const NlmTileArgs& a, cudaStream_t stream) {
     return false;
 }
 
+// Translate the forward tile by the displacement, then clamp its
+// patch coordinate before the sample offset, just like tile_weights.
+template <int S, bool Flexible>
+__device__ __forceinline__ void paired_border(const NlmTileArgs& a) {
+    constexpr int PIX = 4;
+    constexpr int nt = 1024 / PIX, side = 32 + 2 * S, dp = map_pitch(side);
+    constexpr int taps = 2 * S + 1, area = dp * side, hsize = 32 * side;
+    extern __shared__ __align__(16) float shared[];
+    float* const dm = shared;
+    float* const hs = shared + 2 * area;
+    const int x0 = int(blockIdx.x) * 32, y0 = int(blockIdx.y) * 32;
+    const int tid = threadIdx.x, lane = tid % 32, row = (tid / 32) * PIX;
+    const int amax = a.a, w = a.width, h = a.height, radius = a.d;
+    const float* const center = a.ref[radius].p[0];
+    float high[PIX], sum[PIX] = {}, den[PIX] = {};
+#pragma unroll
+    for (int k = 0; k < PIX; ++k) high[k] = FLT_EPSILON;
+    if constexpr (dp > side) {
+        if (tid < 2 * side) dm[tid * dp + side] = dm[tid * dp + side + 1] = 0.f;
+    }
+    for (int i = 0; i <= radius; ++i) {
+        const bool spatial = i == radius;
+        const float* const prev = a.ref[i].p[0];
+        const float* const next = a.ref[2 * radius - i].p[0];
+        for (int oy = -amax; oy <= (spatial ? 0 : amax); ++oy) {
+            for (int ox = -amax; ox <= (spatial && !oy ? -1 : amax); ++ox) {
+                // Every clamp(p - offset) lies in this fixed-size mirror tile.
+                const int qx0 = clampi(x0 - ox, 0, w - 32), qy0 = clampi(y0 - oy, 0, h - 32);
+#pragma unroll
+                for (int e = tid; e < side * side; e += nt) {
+                    const int y = e / side, x = e % side;
+                    const int px = clampi(x0 + x - S, 0, w - 1), py = clampi(y0 + y - S, 0, h - 1);
+                    const int qx = clampi(qx0 + x - S, 0, w - 1), qy = clampi(qy0 + y - S, 0, h - 1);
+                    const int prev_at = clampi(py + oy, 0, h - 1) * w + clampi(px + ox, 0, w - 1);
+                    const int ctr_at = clampi(qy + oy, 0, h - 1) * w + clampi(qx + ox, 0, w - 1);
+                    const float b = center[py * w + px] - prev[prev_at];
+                    const float f = next[qy * w + qx] - center[ctr_at];
+                    dm[y * dp + x] = 3.f * b * b;
+                    dm[area + y * dp + x] = 3.f * f * f;
+                }
+                __syncthreads();
+                for (int e = tid; e < 2 * hsize / 4; e += nt) {
+                    const float4* input = reinterpret_cast<const float4*>(dm) + (e / 8) * (dp / 4) + e % 8;
+                    reinterpret_cast<float4*>(hs)[e] = horizontal_four<S>(input);
+                }
+                __syncthreads();
+                const int qx = clampi(x0 + lane - ox, 0, w - 1);
+                const int px = clampi(x0 + lane + ox, 0, w - 1);
+                float weights[2][PIX];
+#pragma unroll
+                for (int dir = 0; dir < 2; ++dir) {
+                    if (dir == 1) {
+                        // Clamping can repeat rows. The requested rows
+                        // still fit in one window of PIX consecutive sums.
+                        const int begin = clampi(y0 + row - oy - qy0, 0, 32 - PIX);
+                        float taps_y[2 * S + PIX], candidates[PIX];
+#pragma unroll
+                        for (int j = 0; j < 2 * S + PIX; ++j)
+                            taps_y[j] = hs[hsize + (begin + j) * 32 + qx - qx0];
+#pragma unroll
+                        for (int k = 0; k < PIX; ++k) {
+                            float box = 0.f;
+#pragma unroll
+                            for (int j = 0; j < taps; ++j) box += taps_y[j + k];
+                            candidates[k] = Flexible ? weight_of(a.weight_mode, box, a.h2_inv_norm)
+                                                     : fast_exp(-box * a.h2_inv_norm);
+                        }
+#pragma unroll
+                        for (int k = 0; k < PIX; ++k) {
+                            const int idx = clampi(y0 + row + k - oy, 0, h - 1) - qy0 - begin;
+                            float found = candidates[0];
+#pragma unroll
+                            for (int j = 1; j < PIX; ++j) if (idx == j) found = candidates[j];
+                            weights[dir][k] = found;
+                        }
+                        continue;
+                    }
+                    float sum_y[2 * S + PIX];
+#pragma unroll
+                    for (int j = 0; j < 2 * S + PIX; ++j) sum_y[j] = hs[(row + j) * 32 + lane];
+#pragma unroll
+                    for (int k = 0; k < PIX; ++k) {
+                        float box = 0.f;
+#pragma unroll
+                        for (int j = 0; j < taps; ++j) box += sum_y[k + j];
+                        weights[dir][k] = Flexible ? weight_of(a.weight_mode, box, a.h2_inv_norm)
+                                                   : fast_exp(-box * a.h2_inv_norm);
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < PIX; ++k) {
+                    const int py = clampi(y0 + row + k + oy, 0, h - 1);
+                    const int qy = clampi(y0 + row + k - oy, 0, h - 1);
+                    const float u = weights[0][k], v = weights[1][k];
+                    high[k] = fmaxf(fmaxf(u, v), high[k]);
+                    sum[k] += __fmaf_rn(u, a.src[i].p[0][py * w + px],
+                                       __fmul_rn(v, a.src[2 * radius - i].p[0][qy * w + qx]));
+                    den[k] += u + v;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < PIX; ++k) {
+        if (x0 + lane >= w || y0 + row + k >= h) continue;
+        const int at = (y0 + row + k) * w + x0 + lane;
+        const float wc = a.wref * high[k];
+        a.out[0][at] = (wc * a.src[radius].p[0][at] + sum[k]) / (wc + den[k]);
+    }
+}
+
 // The two ordered shifts at an interior pixel use the identical set of center taps.
 // For a = (ox, oy), p - a remains in the image over the entire patch. Rebase
 // D(next(p-a), center(p)) on p, so neither a shifted weight table nor a
 // separate pass for the symmetric displacement is needed.
-template <int S, bool Stage>
+template <int S, bool Stage, bool Flexible>
 __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a) {
     constexpr int PIX = 4;
     const int reach = a.a + S;
-    // The mirrored patch on the border clamps before applying o. Keep the
-    // original tile there, including the order of the two clamped distances.
+    // Outside the full interior, both directions must clamp the patch
+    // coordinate first, then apply and clamp the displacement.
     if (!blockIdx.x || !blockIdx.y || (int(blockIdx.x) + 1) * 32 + reach > a.width ||
         (int(blockIdx.y) + 1) * 32 + reach > a.height) {
-        tile_body<32, 32, PIX, S, false, false, NlmTileMode::Generic, 0, 2, true>(a);
+        paired_border<S, Flexible>(a);
         return;
     }
     constexpr int nt = 1024 / PIX, side = 32 + 2 * S, dp = map_pitch(side);
@@ -795,7 +907,7 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
     const int amax = a.a, w = a.width, radius = a.d;
     const int iw = 32 + 2 * reach, len = iw * iw;
     const int base = (y0 - S) * w + x0 - S, first = (y0 - reach) * w + x0 - reach;
-    const float* const center = a.src[radius].p[0];
+    const float* const center = Flexible ? a.ref[radius].p[0] : a.src[radius].p[0];
     float cached[count];
 #pragma unroll
     for (int j = 0; j < count; ++j) {
@@ -808,8 +920,14 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
     if constexpr (dp > side) {
         if (tid < 2 * side) dm[tid * dp + side] = dm[tid * dp + side + 1] = 0.f;
     }
-    for (int i = 0; i < radius; ++i) {
-        const float *prev = a.src[i].p[0], *next = a.src[2 * radius - i].p[0];
+    // Pair the center frame with itself last. On an interior tile the
+    // mirrored weight at p - offset has exactly the same ordered taps as
+    // the forward map below. Visit only the negative half of the spatial
+    // offsets, excluding zero, as each iteration contributes both signs.
+    for (int i = 0; i <= radius; ++i) {
+        const bool spatial = i == radius;
+        const float* const prev = Flexible ? a.ref[i].p[0] : a.src[i].p[0];
+        const float* const next = Flexible ? a.ref[2 * radius - i].p[0] : a.src[2 * radius - i].p[0];
         if constexpr (Stage) {
             for (int e = tid; e < len; e += nt) {
                 int y = element_row(e, 1.f / float(iw)), at = first + e + y * (w - iw);
@@ -822,8 +940,8 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
         const float* const fwd = Stage ? images + len : next;
         const int stride = Stage ? iw : w;
         const int top = Stage ? (reach - S) * (stride + 1) : base;
-        for (int oy = -amax; oy <= amax; ++oy) {
-            for (int ox = -amax; ox <= amax; ++ox) {
+        for (int oy = -amax; oy <= (spatial ? 0 : amax); ++oy) {
+            for (int ox = -amax; ox <= (spatial && oy == 0 ? -1 : amax); ++ox) {
                 const int shift = oy * stride + ox;
 #pragma unroll
                 for (int j = 0; j < count; ++j) {
@@ -852,7 +970,8 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
                         float box = 0.f;
 #pragma unroll
                         for (int j = 0; j < taps; j++) box += val[k + j];
-                        weights[dir][k] = fast_exp(-box * a.h2_inv_norm);
+                        weights[dir][k] = Flexible ? weight_of(a.weight_mode, box, a.h2_inv_norm)
+                                                   : fast_exp(-box * a.h2_inv_norm);
                     }
                 }
 #pragma unroll
@@ -860,7 +979,14 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
                     const float u = weights[0][k], v = weights[1][k];
                     const int here = top + (S + row + k) * stride + S + lane;
                     highest[k] = fmaxf(fmaxf(u, v), highest[k]);
-                    sum[k] += __fmaf_rn(u, bwd[here + shift], __fmul_rn(v, fwd[here - shift]));
+                    if constexpr (Flexible) {
+                        const int at = (y0 + row + k) * w + x0 + lane;
+                        const int offset = oy * w + ox;
+                        const float l = a.src[i].p[0][at + offset], r = a.src[2 * radius - i].p[0][at - offset];
+                        sum[k] += __fmaf_rn(u, l, __fmul_rn(v, r));
+                    } else {
+                        sum[k] += __fmaf_rn(u, bwd[here + shift], __fmul_rn(v, fwd[here - shift]));
+                    }
                     den[k] += u + v;
                 }
                 // dm and hs are disjoint. The next dm -> hs barrier protects
@@ -870,32 +996,11 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
         // The previous pair is still needed by other warps until here.
         __syncthreads();
     }
-    // The preceding pair filled both padded maps and both row-sum planes.
-    // Their contiguous range covers the padded spatial distance map.
-    float* const spatialHs = dm + (map_pitch(32 + amax) + map_pitch(2 * S)) * (32 + amax + 2 * S);
-    float* const wt = spatialHs + map_pitch(32 + amax) * (32 + amax + 2 * S);
-    const auto& planes = a.src[radius];
-    for (int oy = -amax; oy <= 0; oy++)
-        for (int ox = -amax; ox <= amax; ox++) {
-            if (oy == 0 && ox >= 0) break;
-            const int x = x0 - max(0, ox), rw = 32 + abs(ox);
-            tile_weights<nt, S, false, NlmTileMode::Generic>(
-                dm, spatialHs, wt, nullptr, nullptr, planes, planes, NlmDistance::Luma, ox, oy, S, NlmWeight::Welsch,
-                a.h2_inv_norm, w, a.height, x, y0, x + rw - 1, y0 + 31 - oy, tid, true, w, 0, 0);
-#pragma unroll
-            for (int k = 0; k < PIX; k++) {
-                const int at = (y0 + row + k) * w + x0 + lane, p = (row + k) * rw + lane + x0 - x;
-                const float u = wt[p], v = wt[p - oy * rw - ox];
-                highest[k] = fmaxf(fmaxf(u, v), highest[k]);
-                sum[k] += __fmaf_rn(u, center[at + oy * w + ox], __fmul_rn(v, center[at - oy * w - ox]));
-                den[k] += u + v;
-            }
-        }
 #pragma unroll
     for (int k = 0; k < PIX; k++) {
         int at = (y0 + row + k) * w + x0 + lane;
         float wc = a.wref * highest[k];
-        a.out[0][at] = (wc * center[at] + sum[k]) / (wc + den[k]);
+        a.out[0][at] = (wc * a.src[radius].p[0][at] + sum[k]) / (wc + den[k]);
     }
 }
 
@@ -916,20 +1021,27 @@ bool try_luma_tile_s(const NlmTileArgs& a, cudaStream_t stream) {
     const int stage = pair + 2 * iw * iw;
     const long long spatial = tile_floats(32, 32, a.a, S);
     const dim3 grid((a.width + 31) / 32, (a.height + 31) / 32);
+    // Keep the unguided Welsch kernel independent. A separate guide
+    // supplies distances only. Accumulate the original source samples.
+    const bool flexible = a.weight_mode != NlmWeight::Welsch || a.src[0].p[0] != a.ref[0].p[0];
+    const auto bytes = [spatial](int size) { return (size > spatial ? size : spatial) * sizeof(float); };
     if (stage * sizeof(float) <= kTileSharedBytes) {
-        temporal_luma_tile<S, true><<<grid, 256, (stage > spatial ? stage : spatial) * sizeof(float), stream>>>(a);
+        if (flexible)
+            temporal_luma_tile<S, true, true><<<grid, 256, bytes(stage), stream>>>(a);
+        else
+            temporal_luma_tile<S, true, false><<<grid, 256, bytes(stage), stream>>>(a);
     } else {
-        temporal_luma_tile<S, false><<<grid, 256, (pair > spatial ? pair : spatial) * sizeof(float), stream>>>(a);
+        if (flexible)
+            temporal_luma_tile<S, false, true><<<grid, 256, bytes(pair), stream>>>(a);
+        else
+            temporal_luma_tile<S, false, false><<<grid, 256, bytes(pair), stream>>>(a);
     }
     NSS_CUDA_CHECK_LAUNCH();
     return true;
 }
 bool try_luma_tile(const NlmTileArgs& a, cudaStream_t stream) {
-    if (a.mode != NlmTileMode::Generic || a.channels != 1 || a.distance != NlmDistance::Luma ||
-        a.weight_mode != NlmWeight::Welsch)
-        return false;
-    for (int i = 0; i <= 2 * a.d; i++)
-        if (a.src[i].p[0] != a.ref[i].p[0]) return false;
+    if (a.mode != NlmTileMode::Generic || a.channels != 1 || a.distance != NlmDistance::Luma) return false;
+    if (a.d == 0 && (a.weight_mode != NlmWeight::Welsch || a.src[0].p[0] != a.ref[0].p[0])) return false;
     switch (a.s) {
         case 1:
             return try_luma_tile_s<1>(a, stream);
@@ -947,6 +1059,14 @@ bool try_luma_tile(const NlmTileArgs& a, cudaStream_t stream) {
             return try_luma_tile_s<7>(a, stream);
         case 8:
             return try_luma_tile_s<8>(a, stream);
+        case 9:
+            return try_luma_tile_s<9>(a, stream);
+        case 10:
+            return try_luma_tile_s<10>(a, stream);
+        case 11:
+            return try_luma_tile_s<11>(a, stream);
+        case 12:
+            return try_luma_tile_s<12>(a, stream);
 
         default:
             return false;
@@ -1031,10 +1151,10 @@ bool nlm_tile_supported(int d, int a, int s) {
 }
 
 bool nlm_paired_luma(int width, int height, int a, int s) {
-    // The image needs at least one full interior tile and the generic
-    // border must fit in the standard 48 KiB shared-memory allocation.
+    // Preserve the tile planner and the 48 KiB admission bound. The
+    // paired path needs at least one full interior tile.
     const int reach = a + s;
-    return s >= 1 && s <= kTileFixedS && reach <= 32 && width >= 64 + reach && height >= 64 + reach &&
+    return s >= 1 && s <= kLumaMaxS && reach <= 32 && width >= 64 + reach && height >= 64 + reach &&
            nlm_tile_supported(1, a, s);
 }
 

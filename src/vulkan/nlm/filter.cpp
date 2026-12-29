@@ -791,12 +791,34 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                // Float offsets into the cache are 32-bit (the plane path's into
                // its three frames are too: fine up to planes of 2^30 / 3 floats).
                cache_bytes / sizeof(float) * (window + slots + 1) < (1ull << 32);
+    const long long pair_maps = 2LL * (map_pitch(kTileWidth + 2 * d->s) + kTileWidth) * (d->tile_height + 2 * d->s);
+    const long long pair_images = 2LL * (kTileWidth + 2LL * (d->a + d->s)) * (d->tile_height + 2LL * (d->a + d->s));
+    const bool luma_tile = d->nc == 1 && d->channels == nss::ChannelMode::Y && d->tile_height == kTileHeight &&
+                           std::max(shared_maps, pair_maps) * static_cast<long long>(sizeof(float)) <= tile_shared;
+    const bool original_pair = !d->rclip && d->weight == nss::NlmWeight::Welsch &&
+                               d->d >= 2 && d->s >= 2 && d->s <= 4;
+    const int reach = d->a + d->s;
+    // Small spatial patches still favor the original tile. At s=2,3
+    // direct loads let several blocks fit where a staged pair fits once.
+    const bool direct_pair = (d->s == 2 || d->s == 3) && d->a <= 8;
+    const bool spatial_pair = d->s >= 8 || d->s == 5 || (direct_pair && (d->s == 3 || d->a >= 3));
+    const bool temporal_pair = d->d >= 2 || d->s >= 5 || d->s == 3 ||
+                               (d->s == 2 && d->a >= 3 && d->a <= 8) ||
+                               (d->s == 4 && (d->a <= 2 || d->width >= 1280));
+    const bool native_pair = d->device->caps().vendor_id == 0x10de && d->s >= 1 && d->s <= 12 &&
+                             d->width >= 64 + reach && d->height >= 64 + reach && reach <= 32 &&
+                             (d->d == 0 ? spatial_pair : temporal_pair);
+    const bool paired = luma_tile && (original_pair || native_pair);
+    // The paired kernel already computes both directions in the same
+    // pass. Full-frame maps here duplicate the work and dominate memory.
+    const bool skip_maps = luma_tile && native_pair;
+    if (skip_maps) maps_per_set.fill(0);
     if (d->tiles) {
         cached = window + slots;
         // Keep one save destination beyond the live frames for each gap.
         // Under a user limit RGB can reuse a prefix of the last bank's
         // offsets. Uncached offsets are computed in the original order.
-        if (reuse) {
+        if (reuse && !skip_maps) {
             const auto base = tile_bytes();
             const auto room = std::min<std::size_t>(limit > base ? limit - base : 0,
                                                      d->device->caps().device_local_bytes / 4);
@@ -850,16 +872,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         // memory (RTX 5080, 1080p, d 0 to 2, a 1 to 4: 1.17-1.67x at s 0 to 3;
         // from s 4, 0.83-0.99x, the defaults among them). The generic CUDA tile
         // keeps them in shared memory at every s when they fit.
-        // Select only after the original tile/plane and memory plan are final.
-        // Reuse its cache allocation and preserve every plane-path fallback.
-        const long long pair_maps = 2LL * (map_pitch(kTileWidth + 2 * d->s) + kTileWidth) * (d->tile_height + 2 * d->s);
-        const long long pair_images = 2LL * (kTileWidth + 2LL * (d->a + d->s)) * (d->tile_height + 2LL * (d->a + d->s));
-        const bool paired = !d->rclip && d->nc == 1 && d->channels == nss::ChannelMode::Y &&
-                            d->weight == nss::NlmWeight::Welsch && d->d >= 2 && d->s >= 2 && d->s <= 4 &&
-                            d->tile_height == kTileHeight &&
-                            std::max(shared_maps, pair_maps) * static_cast<long long>(sizeof(float)) <= tile_shared;
         const bool pair_stage =
-            paired &&
+            paired && !d->rclip && !(native_pair && direct_pair) &&
             std::max(shared_maps, pair_maps + pair_images) * static_cast<long long>(sizeof(float)) <= tile_shared;
         const long long paired_shared = std::max(shared_maps, pair_maps + (pair_stage ? pair_images : 0));
         const bool windows = !compact && !spatial && d->s >= kTileWindowMinS &&
@@ -875,6 +889,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                                                "_i" + (windows ? "1" : "0");
         std::vector<std::uint32_t> spec = constants(*d);
         spec.push_back(static_cast<std::uint32_t>(paired ? paired_shared : windows ? shared_all : shared_maps));
+        if (paired) spec.push_back(skip_maps ? 1u : 0u);
         if (partial_gap) {
             spec.push_back(partial_gap);
             spec.push_back(static_cast<std::uint32_t>(maps_per_set[partial_gap - 1]));

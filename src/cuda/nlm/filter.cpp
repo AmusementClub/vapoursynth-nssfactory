@@ -845,9 +845,10 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     const std::size_t span = static_cast<std::size_t>(2 * d->a + 1);
     const bool common_uv = uv && !d->rclip && d->a == 2 && d->s == 4 && d->weight == nss::NlmWeight::Welsch;
     const bool resident_uv = d->gpu && common_uv && d->d <= 1;
-    // Paired UV computes both directions together without frame-sized maps.
-    const bool paired_luma = d->distance == NlmDistance::Luma && !d->rclip && d->weight == nss::NlmWeight::Welsch &&
-                             nlm_paired_luma(d->width, d->height, d->a, d->s);
+    // Paired luma and resident UV compute both directions together.
+    // Caching a frame of weights per offset duplicates the luma work.
+    const bool paired_luma =
+        d->distance == NlmDistance::Luma && nlm_paired_luma(d->width, d->height, d->a, d->s);
     const bool reuse_weights = d->d == 1 && !resident_uv && !paired_luma;
     const auto plan_tiles = [&](std::size_t n) {
         streams = n;

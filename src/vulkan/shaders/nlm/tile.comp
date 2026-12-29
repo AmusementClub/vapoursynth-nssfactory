@@ -62,6 +62,12 @@ layout(constant_id = 1) const int WEIGHT = 0;    // 0 Welsch, 1-3 Bisquare A, B,
 layout(constant_id = 2) const int CHANNELS = 1;
 layout(constant_id = 3) const int SHARED_FLOATS = 1;
 
+#if PAIRED_LUMA
+layout(constant_id = 4) const int NO_WEIGHT_MAPS = 0;
+#else
+#define NO_WEIGHT_MAPS 0
+#endif
+
 #ifdef PARTIAL_MAPS
 layout(constant_id = 4) const int PARTIAL_GAP = 0;
 layout(constant_id = 5) const int CACHED_OFFSETS = 0;
@@ -430,7 +436,8 @@ void main() {
     const int span = 2 * a + 1;
     // Whether every pixel the tile reads (halo a + s, neighbours a further) is inside the image.
     const int reach = 2 * a + s;
-    const bool interior = x0 >= reach && y0 >= reach && x0 + TW + reach <= width && y0 + TH + reach <= height;
+    const int halo = PAIRED_LUMA != 0 ? a + s : reach;
+    const bool interior = x0 >= halo && y0 >= halo && x0 + TW + halo <= width && y0 + TH + halo <= height;
     const int frame_plane = width * height;
     const int radius = SPATIAL_A2 != 0 ? 0 : pc.d;
     const uint center_ref = frame_base(radius) + pc.ref_offset;
@@ -461,13 +468,15 @@ void main() {
     }
 #endif
 #if PAIRED_LUMA
-    if (interior) paired_temporal(tid, x0, y0, sum0, weight, max_weight);
+    if (interior) paired_luma(tid, x0, y0, sum0, weight, max_weight);
+    else if (NO_WEIGHT_MAPS != 0) paired_border(tid, x0, y0, sum0, weight, max_weight);
 #endif
     // F16 benefits from compiling the spatial offsets separately. Keep the
     // U16 and planar variants in one loop to limit shader size.
 #if !SPATIAL_A2
 #define SPATIAL_ONLY 0
-    for (int i = PAIRED_LUMA != 0 && interior ? 0 : -pc.d; i <= (HALF_UV != 0 ? -1 : 0); ++i) {
+    // Paired interior tiles already consumed the spatial layer (i = 0).
+    for (int i = PAIRED_LUMA != 0 && (NO_WEIGHT_MAPS != 0 || interior) ? 1 : -pc.d; i <= (HALF_UV != 0 ? -1 : 0); ++i) {
         const bool spatial = HALF_UV == 0 && i == 0;
 #include "nlm/layer.glsl"
     }

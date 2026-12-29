@@ -76,8 +76,8 @@ foreach(_nss_s RANGE -1 8)
                       DEFINES S=${_nss_s} IMG=${_nss_img})
   endforeach()
 endforeach()
-# Paired temporal luma, direct or two-neighbour LDS staging. Wave-size neutral.
-foreach(_nss_s RANGE 2 4)
+# Paired luma, direct or two-neighbour LDS staging. Wave-size neutral.
+foreach(_nss_s RANGE 1 12)
   foreach(_nss_stage 0 1)
     nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_pairs_s${_nss_s}_stage${_nss_stage} nlm/tile.comp
                       DEFINES S=${_nss_s} IMG=0 PAIRED_LUMA=1 PAIR_STAGE=${_nss_stage})

@@ -161,6 +161,10 @@ def main():
               ("d2 rclip", long_gray, dict(d=2, rclip=make_clip(core, vs.GRAYS, 53, 47, 23, length=24))),
               ("rgb d1", long_rgb, {}), ("d3 s30", long_gray, dict(d=3, a=1, s=30)),
               ("d1 wmode2", long_gray, dict(wmode=2, h=20.0))]
+    # One dispatch uses paired spatial offsets on the interior and
+    # separately clamped offsets at the edges. A non-unit center weight
+    # makes a missing or duplicated center contribution easier to detect.
+    orders.append(("paired luma order", luma, dict(d=1, a=2, s=4, h=9.0, wref=0.5)))
     for label, clip, kw in ([orders[0]] if args.quick else orders):
         cpu = core.nss.NLM(clip, **kw)
         expected = [frame_planes(core.nss_cuda.NLM(clip, **kw), n) for n in range(clip.num_frames)]
