@@ -25,8 +25,14 @@ def cases(quick):
     for s, a, d in itertools.product((8, 9, 10, 12), (2, 6, 10), (1, 2)):
         yield "NLM", 163, 131, dict(a=a, s=s, d=d)
         yield "NLM", 163, 131, dict(a=a, s=s, d=d, rclip=True)
-    for step, search, radius in itertools.product((2, 3, 4, 8), (4, 10, 16), (0, 1)):
+    for step, search, radius in itertools.product((2, 3, 4, 5, 8), (4, 10, 16), (0, 1)):
         kw = dict(block_size=8, group_size=32, block_step=step, bm_range=search, radius=radius)
+        yield "BM3D", 87, 73, dict(kw, ref=True)
+        yield "BM3D", 87, 73, dict(kw, final=1)
+    # Non-integral sigma values expose a change of contraction site in
+    # the first Wiener denominator. Check separate guides and both stages.
+    for (block, group), sigma, radius in itertools.product(((8, 16), (16, 8), (16, 16)), (2.4, 7.25), (0, 1)):
+        kw = dict(block_size=block, group_size=group, block_step=4, bm_range=9, sigma=sigma, radius=radius)
         yield "BM3D", 87, 73, dict(kw, ref=True)
         yield "BM3D", 87, 73, dict(kw, final=1)
     for block, group in ((8, 16), (8, 32), (16, 16), (16, 32)):

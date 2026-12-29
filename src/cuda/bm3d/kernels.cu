@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cuda/bm3d/kernels.hpp"
+#include "cuda/bm3d/schedule.hpp"
 #include "cuda/common/predictive.cuh"
 #include "cuda/bm3d/dct_codelets.cuh"
 #include "cuda/common/fixed_accumulate.cuh"
@@ -930,14 +931,16 @@ constexpr int kWienerMinBlocks = 12;
 #endif
 
 // Even a minimum of one can change allocation for unrelated layouts.
-template <int B, int G, bool Wiener, bool Fused, bool WarpOrder>
+template <int B, int G, bool Wiener, bool Fused, bool WarpOrder, bool DenseTuring = false>
 __global__ void __launch_bounds__(CooperativeLayout<B, G, Wiener, WarpOrder>::kThreads,
                                   CooperativeLayout<B, G, Wiener, WarpOrder>::kLocalGains &&
                                           CooperativeLayout<B, G, Wiener, WarpOrder>::kThreads == 64
-                                      ? kWienerMinBlocks : 0)
+                                      ? (DenseTuring ? 8 : kWienerMinBlocks) : 0)
     cooperative_groups_kernel(Bm3dGroupArgs args) {
     static_assert(!Wiener || !WarpOrder, "warp Wiener keeps its original contraction boundaries");
     using Layout = CooperativeLayout<B, G, Wiener, WarpOrder>;
+    static_assert(!DenseTuring || (B == 8 && G == 32 && Wiener && Fused && !WarpOrder &&
+                                   Layout::kLocalGains && Layout::kThreads == 64 && Layout::kGroups == 1));
     __shared__ float tile[Layout::kGroups * Layout::kStorage];
     float weights[Layout::kGroups];
     constexpr bool kGainLane = Layout::kLocalGains;
@@ -1119,7 +1122,7 @@ __global__ void __launch_bounds__(CooperativeLayout<B, G, Wiener, WarpOrder>::kT
     }
 }
 
-#if defined(NSS_CUDA_BM3D_SM120_WIENER)
+#if defined(NSS_CUDA_BM3D_SM120_WIENER) || defined(NSS_CUDA_BM3D_SM75_WIENER)
 // Preserve the warp Wiener's column, Haar, row order and the serial
 // sum of squared gains in each row. One CTA now handles one group.
 template <int B, int G, class Layout, bool Reference>
@@ -1151,9 +1154,13 @@ __global__ void __launch_bounds__(B * G) wiener_coop_kernel(Bm3dGroupArgs a) {
 #pragma unroll
     for (int x = 0; x < B; ++x) {
         const float q = __fmul_rn(v[x], v[x]);
-        // In the admitted B16/G16 warp image the first denominator
-        // per row contracts sigma*sigma + q. All later coefficients use sig2.
+        // Only the SM120 B16/G16 warp contracts the first denominator
+        // in each row. SM75 rounds the product before every addition.
+#if __CUDA_ARCH__ == 750
+        const float divisor = __fadd_rn(q, sig2);
+#else
         const float divisor = B == 16 && G == 16 && patch == 0 && x == 0 ? fmaf(a.sigma, a.sigma, q) : q + sig2;
+#endif
         const float w = tid == 0 && x == 0 ? 1.f : divisor > 0.f ? q / divisor : 0.f;
         gains[x] = w;
         transposed[(patch * B + x) * B + row] = w;
@@ -1202,14 +1209,21 @@ __global__ void __launch_bounds__(B * G) wiener_coop_kernel(Bm3dGroupArgs a) {
 #endif
 
 template <int B, int G, bool Wiener>
-bool launch_cooperative_stage(Bm3dGroupArgs args, cudaStream_t stream) {
-#if defined(NSS_CUDA_BM3D_SM120_WIENER)
+bool launch_cooperative_stage(Bm3dGroupArgs args, cudaStream_t stream, bool sm75) {
+#if defined(NSS_CUDA_BM3D_SM120_WIENER) || defined(NSS_CUDA_BM3D_SM75_WIENER)
     if constexpr (Wiener && ((B == 16 && (G == 8 || G == 16)) || (B == 8 && G == 16))) {
         if (args.fused.num) {
             // A fat binary can still be running an older cubin or its PTX.
             cudaFuncAttributes image{};
             NSS_CUDA_CHECK(cudaFuncGetAttributes(&image, (wiener_coop_kernel<B, G>)));
-            if (image.ptxVersion == 120 && image.binaryVersion == 120) {
+            bool admitted = false;
+#if defined(NSS_CUDA_BM3D_SM75_WIENER)
+            admitted = sm75 && image.ptxVersion == 75 && image.binaryVersion == 75;
+#endif
+#if defined(NSS_CUDA_BM3D_SM120_WIENER)
+            admitted |= image.ptxVersion == 120 && image.binaryVersion == 120;
+#endif
+            if (admitted) {
                 wiener_coop_kernel<B, G><<<args.batch, B * G, 0, stream>>>(args);
                 NSS_CUDA_CHECK_LAUNCH();
                 return true;
@@ -1236,12 +1250,12 @@ bool launch_cooperative_stage(Bm3dGroupArgs args, cudaStream_t stream) {
 }
 
 template <int B>
-bool launch_cooperative_group(Bm3dGroupArgs args, cudaStream_t stream) {
+bool launch_cooperative_group(Bm3dGroupArgs args, cudaStream_t stream, bool sm75) {
     switch (args.group) {
-#define NSS_COOPERATIVE_GROUP(G)                                             \
-    case G:                                                                  \
-        return args.ref ? launch_cooperative_stage<B, G, true>(args, stream) \
-                        : launch_cooperative_stage<B, G, false>(args, stream)
+#define NSS_COOPERATIVE_GROUP(G)                                                   \
+    case G:                                                                        \
+        return args.ref ? launch_cooperative_stage<B, G, true>(args, stream, sm75) \
+                        : launch_cooperative_stage<B, G, false>(args, stream, sm75)
         NSS_COOPERATIVE_GROUP(1);
         NSS_COOPERATIVE_GROUP(2);
         NSS_COOPERATIVE_GROUP(4);
@@ -1255,18 +1269,18 @@ bool launch_cooperative_group(Bm3dGroupArgs args, cudaStream_t stream) {
     }
 }
 
-bool launch_cooperative(Bm3dGroupArgs args, cudaStream_t stream) {
+bool launch_cooperative(Bm3dGroupArgs args, cudaStream_t stream, bool sm75) {
     switch (args.block) {
         case 4:
-            return launch_cooperative_group<4>(args, stream);
+            return launch_cooperative_group<4>(args, stream, sm75);
         case 8:
-            return launch_cooperative_group<8>(args, stream);
+            return launch_cooperative_group<8>(args, stream, sm75);
         case 12:
-            return launch_cooperative_group<12>(args, stream);
+            return launch_cooperative_group<12>(args, stream, sm75);
         case 16:
-            return launch_cooperative_group<16>(args, stream);
+            return launch_cooperative_group<16>(args, stream, sm75);
         case 32:
-            return launch_cooperative_group<32>(args, stream);
+            return launch_cooperative_group<32>(args, stream, sm75);
         default:
             return false;
     }
@@ -1320,13 +1334,24 @@ void bm3d_predict_groups(const Bm3dGroupArgs& a, TemporalWindow window, RasterGr
     NSS_CUDA_CHECK_LAUNCH();
 }
 
-void bm3d_filter_groups(const Bm3dGroupArgs& args, int step, cudaStream_t stream) {
+void bm3d_filter_groups(const Bm3dGroupArgs& args, int step, cudaStream_t stream, bool sm75) {
     if (args.batch <= 0) return;
+#if defined(NSS_CUDA_BM3D_SM75_WIENER)
+    if (sm75 && args.ref && args.fused.num && dense_wiener_8x32(args.block, args.group, step)) {
+        cudaFuncAttributes image{};
+        NSS_CUDA_CHECK(cudaFuncGetAttributes(&image, (cooperative_groups_kernel<8, 32, true, true, false, true>)));
+        if (image.ptxVersion == 75 && image.binaryVersion == 75) {
+            cooperative_groups_kernel<8, 32, true, true, false, true><<<args.batch, 64, 0, stream>>>(args);
+            NSS_CUDA_CHECK_LAUNCH();
+            return;
+        }
+    }
+#endif
     // At 128 samples per warp lane, dense Basic grids still favor the
     // warp kernel. Wider steps and larger groups benefit from cooperation.
     const bool dense_basic = !args.ref && args.block * args.group == 128 && step <= 4 &&
                              warp_serves(args.block, args.group, false);
-    if (!dense_basic && launch_cooperative(args, stream)) return;
+    if (!dense_basic && launch_cooperative(args, stream, sm75)) return;
     if (!launch_warps(args, stream) && !launch_shapes(args, stream)) {
         throw std::logic_error("nss_cuda: unsupported BM3D block or group size");
     }

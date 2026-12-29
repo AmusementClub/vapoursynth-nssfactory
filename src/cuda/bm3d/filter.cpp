@@ -6,12 +6,14 @@
 // clip: it drives matching and supplies the Wiener reference cube.
 #include "cuda/common/format_filter.hpp"
 #include "cuda/bm3d/kernels.hpp"
+#include "cuda/bm3d/schedule.hpp"
 #include "cuda/common/group_driver.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "frontend/bm3d_args.hpp"
 #include "frontend/temporal_args.hpp"
 #include "frontend/validate.hpp"
 
+#include <cstdlib>
 #include <string>
 
 namespace nss_cuda {
@@ -93,7 +95,14 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     // One plane, or with chroma each filtered plane of the unit in turn: its
     // own sigma (l.plane[c] is planes[c]), values, patch records and sums.
-    config.launch = [](const GroupLaunch& l) {
+    const auto forced = [](const char* key) {
+        const char* value = std::getenv(key);
+        return value && value[0] == '1';
+    };
+    const bool sm75 = bm3d_turing(config.device.cc_major, config.device.cc_minor,
+                                  config.device.support == Support::native,
+                                  forced("CUDA_FORCE_PTX_JIT") || forced("CUDA_FORCE_JIT"));
+    config.launch = [sm75](const GroupLaunch& l) {
         Bm3dGroupArgs args{};
         args.src = l.src;
         args.ref = l.guide;
@@ -120,7 +129,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
             if (l.prediction) {
                 bm3d_predict_groups(args, *l.prediction, l.plane->grid, l.ref_begin, l.plane->height, l.stream);
             } else {
-                bm3d_filter_groups(args, l.plane->step, l.stream);
+                bm3d_filter_groups(args, l.plane->step, l.stream, sm75);
             }
         }
     };

@@ -164,14 +164,20 @@ endfunction()
 nss_cuda_spill_targets(bm3d/kernels.cu NSS_CUDA_BM3D_SPILL_ARCHS)
 nss_cuda_spill_targets(nlm/kernels.cu NSS_CUDA_NLM_SPILL_ARCHS)
 
-# Capture the warp Wiener's compiler-specific rounding only for the tested
-# native image. A compute_120 PTX image would be indistinguishable from it
-# via cudaFuncAttributes after JIT on sm_120.
+# The warp Wiener's contraction sites are specific to the tested compiler,
+# build type and native image. Keep the default compute_75 fallback. SM75
+# scheduling uses separate entry points selected on the host, never a
+# change to the launch bounds of an existing PTX kernel.
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_EQUAL 13.3.73 AND
-   CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
-   "120" IN_LIST NSS_CUDA_CUBIN_ARCHS AND NOT "120" IN_LIST NSS_CUDA_PTX_ARCHS)
-  set_property(SOURCE bm3d/kernels.cu APPEND PROPERTY COMPILE_DEFINITIONS
-    "$<$<CONFIG:Release>:NSS_CUDA_BM3D_SM120_WIENER=1>")
+   CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  if("75" IN_LIST NSS_CUDA_CUBIN_ARCHS)
+    set_property(SOURCE bm3d/kernels.cu APPEND PROPERTY COMPILE_DEFINITIONS
+      "$<$<CONFIG:Release>:NSS_CUDA_BM3D_SM75_WIENER=1>")
+  endif()
+  if("120" IN_LIST NSS_CUDA_CUBIN_ARCHS AND NOT "120" IN_LIST NSS_CUDA_PTX_ARCHS)
+    set_property(SOURCE bm3d/kernels.cu APPEND PROPERTY COMPILE_DEFINITIONS
+      "$<$<CONFIG:Release>:NSS_CUDA_BM3D_SM120_WIENER=1>")
+  endif()
 endif()
 
 # Host-side runtime (plain C++) shared by every filter.
