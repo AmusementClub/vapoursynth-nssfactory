@@ -2,15 +2,17 @@
 #include "cuda/common/aggregate.hpp"
 #include "cuda/runtime/error.hpp"
 
+#include <cub/block/block_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace nss_cuda {
 namespace {
 
-// Tiles are 16x16 for blocks up to 16 (one pixel per thread) and 32x32 above;
+// Sorted bins are 16x16 for blocks up to 16 (one pixel per thread) and 32x32 above;
 // with fine tiles, 8x8 for blocks up to 8, and with micro tiles 4x4 for
 // blocks up to 4. A block <= tile + 1 spans at most
 // 2x2 tiles, and the smaller the tile, the fewer entries of its bin miss a
@@ -174,6 +176,148 @@ tile_reduce_kernel(const float* values, const AggregatePatch* patches, const int
             tnum[static_cast<long long>(py) * target.pitch + px] = num[k];
             tden[static_cast<long long>(py) * target.pitch + px] = den[k];
         }
+    }
+}
+
+// Spatial B16 bands. One warp covers an 8x4 rectangle. The same inner
+// reduction consumes either sorted global IDs or compact per-block IDs.
+// The caller clears both planes before the first band, so empty bins can
+// leave the output untouched.
+template <int Width, int Height, int Ahead, class Index>
+__device__ __forceinline__ void reduce_band16(const float* values, const AggregatePatch* patches,
+                                              const Index* ids, int count, int left, int top,
+                                              AggregateTarget target) {
+    constexpr int threads = Width * Height;
+    static_assert(Width <= 16 && Height <= 16 && Width % 8 == 0 && Height % 4 == 0 && threads % Ahead == 0);
+    if (count == 0) return;
+    __shared__ int base[threads];
+    __shared__ unsigned origin[threads];
+    __shared__ float weight[threads];
+    const int tid = threadIdx.x, warp = tid / 32;
+    const int col = (warp % (Width / 8)) * 8 + tid % 8;
+    const int row = (warp / (Width / 8)) * 4 + (tid % 32) / 8;
+    const int px = left + col, py = top + row;
+    const bool valid = px < target.width && py < target.height;
+    const long long pixel = static_cast<long long>(py) * target.pitch + px;
+    float num = valid ? target.num[pixel] : 0.f;
+    float den = valid ? target.den[pixel] : 0.f;
+
+    // An intersecting patch starts within 15 pixels of the tile origin.
+    // Bias both offsets by 16 and add this thread's pixel. Each byte is
+    // in [1, 46] without a carry. Bit 4 is set exactly for [16, 31].
+    const unsigned local = static_cast<unsigned>(row * 256 + col);
+    for (int chunk = 0; chunk < count; chunk += threads) {
+        const int n = min(threads, count - chunk);
+        __syncthreads();
+        if (tid < n) {
+            const int id = ids[chunk + tid];
+            const AggregatePatch patch = patches[id];
+            const int dx = left - patch.x, dy = top - patch.y;
+            base[tid] = id * 256 + dy * 16 + dx;
+            origin[tid] = static_cast<unsigned>((dy + 16) * 256 + dx + 16);
+            weight[tid] = patch.weight;
+        } else {
+            // A zero origin misses for every pixel and pads the final run.
+            base[tid] = 0;
+            origin[tid] = 0;
+            weight[tid] = 0.f;
+        }
+        __syncthreads();
+        for (int e = 0; e < n; e += Ahead) {
+            float w[Ahead], v[Ahead];
+            bool hit[Ahead];
+#pragma unroll
+            for (int i = 0; i < Ahead; ++i) {
+                hit[i] = ((origin[e + i] + local) & 0x1010u) == 0x1010u;
+                w[i] = weight[e + i];
+                v[i] = hit[i] ? __ldcs(&values[base[e + i] + row * 16 + col]) : 0.f;
+            }
+#pragma unroll
+            for (int i = 0; i < Ahead; ++i) {
+                if (hit[i]) {
+                    num = fmaf(w[i], v[i], num);
+                    den += w[i];
+                }
+            }
+        }
+    }
+    if (valid) {
+        target.num[pixel] = num;
+        target.den[pixel] = den;
+    }
+}
+
+__global__ void __launch_bounds__(kTileThreads)
+band16_kernel(const float* values, const AggregatePatch* patches, const int* ids, const int* begin, const int* end,
+              int tiles_x, int tile_y0, AggregateTarget target) {
+    const int tx = blockIdx.x, ty = tile_y0 + static_cast<int>(blockIdx.y);
+    const int bin = ty * tiles_x + tx, first = begin[bin];
+    if (first >= end[bin]) return;
+    reduce_band16<16, 16, 16>(values, patches, ids + first, end[bin] - first, tx * 16, ty * 16, target);
+}
+
+// A reference owns 32 consecutive patch IDs. Ballots give the patch
+// order within each reference. A block scan preserves the reference
+// order, including the clamped last row and column and partial batches.
+template <int Step, int Width, int Height, int Ahead>
+__global__ void __launch_bounds__(Width * Height)
+band16_kernel_local(const float* values, const AggregatePatch* patches, AggregateGrid raster,
+                    int count, int tile_y0, AggregateTarget target) {
+    static_assert((Step == 4 || Step == 8) && Width <= 16 && Height <= 16);
+    constexpr int threads = Width * Height, warps = threads / 32;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int left = static_cast<int>(blockIdx.x) * Width;
+    const int top = (tile_y0 + static_cast<int>(blockIdx.y)) * Height;
+    // Include a last reference clamped back by at most Step-1. There are
+    // at most 64/Step columns for a search radius no larger than 16.
+    const int halo = 15 + raster.range;
+    const int nx = raster.columns;
+    const int x0 = max(0, (left - halo + Step - 1) / Step);
+    const int x1 = min(nx - 1, (left + Width - 1 + raster.range + Step - 1) / Step);
+    const int y0 = max(raster.first / nx, (top - halo + Step - 1) / Step);
+    const int y1 = min((raster.first + (count - 1)) / nx, (top + Height - 1 + raster.range + Step - 1) / Step);
+    constexpr int span = 64 / Step;
+    const int refs = (y1 - y0 + 1) * span;
+    using Scan = cub::BlockScan<int, threads, cub::BLOCK_SCAN_WARP_SCANS>;
+    __shared__ typename Scan::TempStorage temp;
+    __shared__ unsigned mask[threads];
+    __shared__ int first_id[threads], prefix[threads];
+    __shared__ unsigned short selected[threads * 32];
+    // Consume a bounded prefix before reusing its storage. The same
+    // lane owns each pixel throughout the successive reductions.
+    for (int start = 0; start < refs; start += threads) {
+        const int length = min(threads, refs - start);
+        __syncthreads();
+        for (int i = warp; i < length; i += warps) {
+            const int x = x0 + (start + i) % span, y = y0 + (start + i) / span;
+            // A padded column can lie beyond the last raster index.
+            const int ref = (y * nx - raster.first) + x;
+            bool hit = false;
+            if (x <= x1 && static_cast<unsigned>(ref) < static_cast<unsigned>(count)) {
+                const AggregatePatch p = patches[ref * 32 + lane];
+                hit = p.slice >= 0 && static_cast<unsigned>(left + Width - 1 - p.x) < Width + 15 &&
+                      static_cast<unsigned>(top + Height - 1 - p.y) < Height + 15;
+            }
+            const unsigned hits = __ballot_sync(0xffffffffu, hit);
+            if (lane == 0) {
+                mask[i] = hits;
+                first_id[i] = hits ? ref * 32 : 0;
+            }
+        }
+        __syncthreads();
+        int offset, total;
+        Scan(temp).ExclusiveSum(tid < length ? __popc(mask[tid]) : 0, offset, total);
+        if (tid < length) prefix[tid] = offset;
+        __syncthreads();
+        for (int i = warp; i < length; i += warps) {
+            const unsigned hits = mask[i];
+            if (hits & (1u << lane)) {
+                const int at = prefix[i] + __popc(hits & ((1u << lane) - 1));
+                selected[at] = static_cast<unsigned short>(first_id[i] + lane);
+            }
+        }
+        // reduce_band16 synchronizes before consuming the first chunk.
+        reduce_band16<Width, Height, Ahead>(values, patches, selected, total, left, top, target);
     }
 }
 
@@ -438,7 +582,8 @@ OrderedAggregator::OrderedAggregator(int max_width, int max_height, int max_slic
 
 void OrderedAggregator::run(const float* values, const AggregatePatch* patches, int npatch, int block,
                             const AggregateTarget& target, cudaStream_t stream, bool accumulate,
-                            const float* pixel_den, int den_group, int row_first, int row_last, bool specialize_band) {
+                            const float* pixel_den, int den_group, int row_first, int row_last, bool specialize_band,
+                            AggregateGrid raster) {
     const int tile = tile_for(block, fine_tiles_, micro_tiles_);
     const int tiles_x = (target.width + tile - 1) / tile;
     const int tiles_y = (target.height + tile - 1) / tile;
@@ -462,8 +607,32 @@ void OrderedAggregator::run(const float* values, const AggregatePatch* patches, 
         }
         accumulate = true;
     }
-    // Bins the kernels read: the band's rows of every slice (in between, rows
-    // no key reaches).
+    const int band_rows = tile_y1 - tile_y0 + 1;
+    const dim3 grid(tiles_x, band_rows, target.slices);
+    const bool band16 = tile == kSmallTile && block == 16 && !pixel_den && band && specialize_band &&
+                        target.slices == 1 && npatch < (1 << 23);
+    // IDs in the local lists are relative to this batch. Larger or
+    // non-spatial batches retain the stable global sort.
+    constexpr int width = 16, height = 8, ahead = 16;
+    if (band16 && raster.group == 32 && npatch > 0 && npatch <= (1 << 16) && npatch % 32 == 0 &&
+        raster.first >= 0 && raster.first <= std::numeric_limits<int>::max() - (npatch / 32 - 1) &&
+        raster.columns > 0 && (raster.step == 4 || raster.step == 8) && raster.range >= 0 && raster.range <= 16 &&
+        target.width <= (1 << 20) && target.height <= (1 << 20) &&
+        row_first >= 0 && row_last >= row_first && row_last < target.height &&
+        row_last / height - row_first / height < 65535) {
+        const int top = row_first / height;
+        const dim3 local((target.width + width - 1) / width, row_last / height - top + 1);
+        if (raster.step == 4)
+            band16_kernel_local<4, width, height, ahead><<<local, width * height, 0, stream>>>(
+                values, patches, raster, npatch / 32, top, target);
+        else
+            band16_kernel_local<8, width, height, ahead><<<local, width * height, 0, stream>>>(
+                values, patches, raster, npatch / 32, top, target);
+        NSS_CUDA_CHECK_LAUNCH();
+        return;
+    }
+    // Bins the kernels read: the band's rows of every slice (in between,
+    // rows no key reaches).
     const std::size_t bin_first = static_cast<std::size_t>(tile_y0) * tiles_x;
     const std::size_t bin_count =
         (static_cast<std::size_t>(target.slices - 1) * tiles_y + tile_y1 + 1) * tiles_x - bin_first;
@@ -484,8 +653,6 @@ void OrderedAggregator::run(const float* values, const AggregatePatch* patches, 
                                                                      bin_begin_.as<int>(), bin_end_.as<int>());
         NSS_CUDA_CHECK_LAUNCH();
     }
-    const int band_rows = tile_y1 - tile_y0 + 1;
-    const dim3 grid(tiles_x, band_rows, target.slices);
     // Same sums from either kernel; the stream kernel's larger blocks pay
     // where the tiles hold several chunks on average.
     const std::size_t run_bins = static_cast<std::size_t>(tiles_x) * band_rows * target.slices;
@@ -513,10 +680,11 @@ void OrderedAggregator::run(const float* values, const AggregatePatch* patches, 
         tile_reduce_kernel<kSmallTile, 12><<<grid, kTileThreads, 0, stream>>>(
             values, patches, ids_out_.as<int>(), bin_begin_.as<int>(), bin_end_.as<int>(), block, tiles_x, tiles_y,
             tile_y0, target, accumulate, pixel_den, den_group);
-    } else if (tile == kSmallTile && block == 16 && !pixel_den && band && specialize_band) {
-        tile_reduce_kernel<kSmallTile, 16><<<grid, kTileThreads, 0, stream>>>(
-            values, patches, ids_out_.as<int>(), bin_begin_.as<int>(), bin_end_.as<int>(), block, tiles_x, tiles_y,
-            tile_y0, target, accumulate, pixel_den, den_group);
+    } else if (band16) {
+        // Leave room for both the tile origin and pixel in the signed
+        // 32-bit offset. The generic path below uses 64-bit offsets.
+        band16_kernel<<<grid, kTileThreads, 0, stream>>>(values, patches, ids_out_.as<int>(), bin_begin_.as<int>(),
+                                                        bin_end_.as<int>(), tiles_x, tile_y0, target);
     } else if (tile == kSmallTile) {
         tile_reduce_kernel<kSmallTile><<<grid, kTileThreads, 0, stream>>>(
             values, patches, ids_out_.as<int>(), bin_begin_.as<int>(), bin_end_.as<int>(), block, tiles_x, tiles_y,

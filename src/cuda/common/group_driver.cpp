@@ -866,6 +866,11 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
                         !(tensor_ok && geometry.lo() >= kSquareTensorRadius);
     const bool tensor = !column && !square && tensor_ok;
     if (tensor) spatial_match_prepare(match_plane, geometry, s.match_scratch.get(), stream);
+    // The raster describes spatial matches only. Keep the matcher's
+    // original batch and kernel choice, including its SSD rounding.
+    const bool spatial16 = !radius && d.ntemp == 1 && d.model == nss::Model::BM3D && d.channels == 1 && !p.fused &&
+                           p.block == 16 && p.group == 32 && (p.grid.step == 4 || p.grid.step == 8) &&
+                           p.range >= 0 && p.range <= 16;
     for (int begin = 0; begin < p.grid.count(); begin += p.batch) {
         const int count = std::min(p.batch, p.grid.count() - begin);
         bool seeded = false;
@@ -904,47 +909,59 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
                               s.counts.as<int>(), stream, tensor ? s.match_scratch.get() : nullptr);
             }
         }
-        GroupLaunch launch{};
-        launch.prediction = seeded ? &window : nullptr;
-        launch.ref_begin = begin;
-        launch.src = frames ? frames : s.src_ptrs.as<const float*>();
-        launch.guide = p.wiener ? s.ref_ptrs.as<const float*>() : nullptr;
-        launch.pitch = p.width;
-        launch.matches = s.matches.as<DeviceMatch>();
-        launch.counts = s.counts.as<int>();
-        launch.batch = count;
-        launch.plane = &p;
-        launch.channels = d.channels;
-        launch.channel_step = geometry.channel_step;
-        launch.values = p.fused ? nullptr : s.values.as<float>();
-        launch.scratch = s.scratch.as<float>();
-        launch.patches = p.fused ? nullptr : s.patches.as<AggregatePatch>();
-        launch.channel_active = active;
-        if (p.fused) launch.fused = fixed;
-        launch.stream = stream;
-        {
-            NSS_CUDA_RANGE("group.filter");
-            d.launch(launch);
-        }
-        if (p.fused) continue;
-        NSS_CUDA_RANGE("group.aggregate");
-        const std::size_t channel_values = static_cast<std::size_t>(count) * p.group * p.block * p.block;
-        for (int c = 0; c < d.channels; ++c) {
-            const AggregateTarget target{s.num.as<float>() + c * d.ntemp * p.floats,
-                                         s.den.as<float>() + c * d.ntemp * p.floats,
-                                         p.width, p.height, p.width, d.ntemp, p.floats};
-            if (d.shared_match && !active[c]) continue;
-            const AggregatePatch* patches =
-                s.patches.as<AggregatePatch>() + (d.shared_match ? static_cast<std::size_t>(c) * count * p.group : 0);
-            // Predictive matches can leave this spatial search band.
-            // RasterGrid::y also accounts for the final clamped row.
-            int first = 0, last = -1;
-            if (!radius && count < p.grid.count() && d.model == nss::Model::BM3D) {
-                first = std::max(0, p.grid.y(begin) - p.range);
-                last = std::min(p.height - 1, p.grid.y(begin + count - 1) + p.block - 1 + p.range);
+        // Keep the filtered patches close to their aggregation pass.
+        // Each sub-batch starts at slot zero in values and patches, but
+        // reads its own consecutive range of the completed matches.
+        constexpr int kBandRefs = 1664;
+        const int parts = spatial16 ? 1 + (count - 1) / kBandRefs : 1;
+        const int batch = 1 + (count - 1) / parts;
+        for (int skip = 0; skip < count; skip += batch) {
+            const int start = begin + skip;
+            const int size = std::min(count - skip, batch);
+            GroupLaunch launch{};
+            launch.prediction = seeded ? &window : nullptr;
+            launch.ref_begin = start;
+            launch.src = frames ? frames : s.src_ptrs.as<const float*>();
+            launch.guide = p.wiener ? s.ref_ptrs.as<const float*>() : nullptr;
+            launch.pitch = p.width;
+            launch.matches = s.matches.as<DeviceMatch>() + static_cast<std::size_t>(skip) * p.group;
+            launch.counts = s.counts.as<int>() + skip;
+            launch.batch = size;
+            launch.plane = &p;
+            launch.channels = d.channels;
+            launch.channel_step = geometry.channel_step;
+            launch.values = p.fused ? nullptr : s.values.as<float>();
+            launch.scratch = s.scratch.as<float>();
+            launch.patches = p.fused ? nullptr : s.patches.as<AggregatePatch>();
+            launch.channel_active = active;
+            if (p.fused) launch.fused = fixed;
+            launch.stream = stream;
+            {
+                NSS_CUDA_RANGE("group.filter");
+                d.launch(launch);
             }
-            s.aggregator->run(s.values.as<float>() + c * channel_values, patches, count * p.group, p.block, target, stream,
-                              begin > 0, nullptr, 1, first, last, last >= 0);
+            if (p.fused) continue;
+            NSS_CUDA_RANGE("group.aggregate");
+            const std::size_t channel_values = static_cast<std::size_t>(size) * p.group * p.block * p.block;
+            for (int c = 0; c < d.channels; ++c) {
+                const AggregateTarget target{s.num.as<float>() + c * d.ntemp * p.floats,
+                                             s.den.as<float>() + c * d.ntemp * p.floats,
+                                             p.width, p.height, p.width, d.ntemp, p.floats};
+                if (d.shared_match && !active[c]) continue;
+                const AggregatePatch* patches =
+                    s.patches.as<AggregatePatch>() + (d.shared_match ? static_cast<std::size_t>(c) * size * p.group : 0);
+                // Predictive matches can leave this spatial search band.
+                // RasterGrid::y also accounts for the final clamped row.
+                int first = 0, last = -1;
+                if (!radius && size < p.grid.count() && d.model == nss::Model::BM3D) {
+                    first = std::max(0, p.grid.y(start) - p.range);
+                    last = std::min(p.height - 1, p.grid.y(start + size - 1) + p.block - 1 + p.range);
+                }
+                const AggregateGrid raster = spatial16 ? AggregateGrid{start, p.grid.nx, p.grid.step, p.range, p.group}
+                                                       : AggregateGrid{};
+                s.aggregator->run(s.values.as<float>() + c * channel_values, patches, size * p.group, p.block, target, stream,
+                                  start > 0, nullptr, 1, first, last, last >= 0, raster);
+            }
         }
     }
 }

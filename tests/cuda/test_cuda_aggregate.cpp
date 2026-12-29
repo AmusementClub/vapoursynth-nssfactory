@@ -65,8 +65,11 @@ struct Device {
     }
 };
 
-int correctness(int block, int slices, bool batched) {
-    Load load = make_load(181, 97, block, std::max(1, block / 2), 8, 9, slices, 11u + block);
+int correctness(int block, int slices, bool batched, bool bands = false) {
+    // A dense raster spans all 31 x 31 relative origins of two intersecting
+    // 16 x 16 squares. Interior bins need several chunks, edge bins a tail.
+    Load load = bands ? make_load(47, 81, block, 1, 1, 0, slices, 17u)
+                      : make_load(181, 97, block, std::max(1, block / 2), 8, 9, slices, 11u + block);
     if (batched) {
         for (std::size_t p = 3; p < load.patches.size(); p += 7) load.patches[p].slice = -1;  // empty slots
     }
@@ -88,10 +91,13 @@ int correctness(int block, int slices, bool batched) {
     nss_cuda::OrderedAggregator ordered(load.width, load.height, slices, load.patches.size(), nullptr, batched);
     if (batched) {  // two batches in patch-id order: overwrite, then accumulate
         const int half = static_cast<int>(load.patches.size() / 2);
-        ordered.run(dev.values.as<float>(), dev.patches.as<nss_cuda::AggregatePatch>(), half, block, dev.target, nullptr);
+        const int last = bands ? load.patches[half - 1].y + block - 1 : -1;
+        const int first = bands ? load.patches[half].y : 0;
+        ordered.run(dev.values.as<float>(), dev.patches.as<nss_cuda::AggregatePatch>(), half, block, dev.target,
+                    nullptr, false, nullptr, 1, 0, last, bands);
         ordered.run(dev.values.as<float>() + static_cast<std::size_t>(half) * block * block,
                     dev.patches.as<nss_cuda::AggregatePatch>() + half, static_cast<int>(load.patches.size()) - half,
-                    block, dev.target, nullptr, true);
+                    block, dev.target, nullptr, true, nullptr, 1, first, load.height - 1, bands);
     } else {
         ordered.run(dev.values.as<float>(), dev.patches.as<nss_cuda::AggregatePatch>(),
                     static_cast<int>(load.patches.size()), block, dev.target, nullptr);
@@ -104,7 +110,7 @@ int correctness(int block, int slices, bool batched) {
     if (std::memcmp(num1.data(), num.data(), num.size() * sizeof(float)) ||
         std::memcmp(den1.data(), den.data(), den.size() * sizeof(float))) {
         std::printf("FAIL: ordered aggregation b%d s%d%s differs from the patch-order host reference\n", block, slices,
-                    batched ? " batched" : "");
+                    bands ? " banded" : batched ? " batched" : "");
         ++failures;
     }
     if (!batched && std::memcmp(num1.data(), num2.data(), num.size() * sizeof(float))) {
@@ -125,6 +131,53 @@ int correctness(int block, int slices, bool batched) {
         ++failures;
     }
     return failures;
+}
+
+// Compare the bounded index with the stable sort on the same patch IDs.
+// Both the final reference and the final tile are clipped on each axis.
+int check_spatial_grid(int step, int range, int dense_batch = 0) {
+    constexpr int block = 16, group = 32;
+    const int width = dense_batch ? 111 : 83, height = dense_batch ? 365 : 157;
+    const int columns = 1 + (width - block + step - 1) / step;
+    Load load = make_load(width, height, block, step, group, range, 1, 95u + range);
+    const int refs = static_cast<int>(load.patches.size()) / group;
+    for (int i = 0; i < refs * group; ++i) {
+        if (dense_batch) {
+            // Fill a complete segment of the local list, including the
+            // clamped right edge. The tile at (64,64) needs another pass.
+            const int x = std::min(width - block, (i / group % columns) * step);
+            const int y = std::min(height - block, (i / group / columns) * step);
+            load.patches[i].x = std::clamp(64, x - range, x + range);
+            load.patches[i].y = std::clamp(64, y - range, y + range);
+        } else if (i / group % 13 == 0 || i % 7 == 4) {
+            // Include an entirely empty first batch and scattered holes.
+            load.patches[i].slice = -1;
+        }
+    }
+    Device dev(load);
+    nss_cuda::OrderedAggregator ordered(width, height, 1, load.patches.size(), nullptr, true);
+    ordered.run(dev.values.as<float>(), dev.patches.as<nss_cuda::AggregatePatch>(), refs * group, block,
+                dev.target, nullptr);
+    const auto num = dev.fetch(dev.num), den = dev.fetch(dev.den);
+    const auto row = [=](int id) { return std::min(height - block, (id / columns) * step); };
+    for (int first = 0; first < refs;) {
+        const int count = std::min(dense_batch ? dense_batch : first == 0 ? 1 : 3 * columns + 1, refs - first);
+        const int low = std::max(0, row(first) - range);
+        const int high = std::min(height - 1, row(first + count - 1) + block - 1 + range);
+        const nss_cuda::AggregateGrid grid{first, columns, step, range, group};
+        ordered.run(dev.values.as<float>() + first * group * block * block,
+                    dev.patches.as<nss_cuda::AggregatePatch>() + first * group,
+                    count * group, block, dev.target, nullptr, first != 0, nullptr, 1, low, high, true, grid);
+        first += count;
+    }
+    const auto next_num = dev.fetch(dev.num), next_den = dev.fetch(dev.den);
+    if (std::memcmp(num.data(), next_num.data(), dev.num.bytes()) ||
+        std::memcmp(den.data(), next_den.data(), dev.den.bytes())) {
+        std::printf("FAIL: spatial B16 index step %d range %d batch %d differs from stable sort\n",
+                    step, range, dense_batch);
+        return 1;
+    }
+    return 0;
 }
 
 // The fused B8 finish takes no scratch and must support in-place fallback
@@ -216,6 +269,12 @@ int main(int argc, char** argv) {
         return 0;
     }
     int failures = check_fixed8(8, 8) + check_fixed8(67, 35);
+    failures += correctness(16, 1, true, true);
+    for (const int step : {4, 8})
+        for (const int range : {0, 9, 16, 17}) failures += check_spatial_grid(step, range);
+    // Highest 16-bit patch ID and the first batch beyond the local path.
+    failures += check_spatial_grid(4, 16, 2048);
+    failures += check_spatial_grid(4, 16, 2049);
     for (const int block : {1, 4, 8, 12, 16, 32}) {
         for (const int slices : {1, 3}) {
             failures += correctness(block, slices, false);

@@ -138,6 +138,16 @@ set_source_files_properties(${NSS_CUDA_IEEE_SOURCES} PROPERTIES
 set_source_files_properties(${NSS_CUDA_EXACT_SOURCES} PROPERTIES
   COMPILE_OPTIONS "${NSS_CUDA_EXACT_OPTIONS}")
 
+# Capture the warp Wiener's compiler-specific rounding only for the tested
+# native image. A compute_120 PTX image would be indistinguishable from it
+# via cudaFuncAttributes after JIT on sm_120.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_EQUAL 13.3.73 AND
+   CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
+   "120" IN_LIST NSS_CUDA_CUBIN_ARCHS AND NOT "120" IN_LIST NSS_CUDA_PTX_ARCHS)
+  set_property(SOURCE bm3d/kernels.cu APPEND PROPERTY COMPILE_DEFINITIONS
+    "$<$<CONFIG:Release>:NSS_CUDA_BM3D_SM120_WIENER=1>")
+endif()
+
 # Host-side runtime (plain C++) shared by every filter.
 set(NSS_CUDA_RUNTIME_SOURCES
   runtime/context.cpp

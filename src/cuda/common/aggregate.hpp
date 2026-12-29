@@ -3,7 +3,7 @@
 // covered pixel, as nss::unpack_patch), optionally into 2R+1 temporal slices.
 //
 // OrderedAggregator is deterministic (the same sums from run to run): patches are binned per output
-// tile with a stable radix sort keyed by tile, so each tile sums its patches
+// tile by a stable radix sort or a bounded raster scan, so each tile sums
 // in patch-id order. Callers number patches in the CPU commit order (raster
 // reference index, then group position), which then is also the CPU's
 // per-pixel accumulation order. FixedTarget is the other deterministic
@@ -38,6 +38,17 @@ struct AggregateTarget {
     std::size_t slice_step;  // floats between slices of num (and of den)
 };
 
+// Optional description of a spatial batch. Reference i occupies group
+// consecutive slots, starting with global reference number first. Every
+// valid patch is within range of its clamped reference on the raster.
+struct AggregateGrid {
+    int first = 0;
+    int columns = 0;
+    int step = 0;
+    int range = 0;
+    int group = 0;
+};
+
 // Capacity-based: one instance serves every plane/geometry up to the
 // constructed maxima (target size and slices, patch count).
 class OrderedAggregator {
@@ -62,10 +73,11 @@ public:
     // patches of one group, as NLH's pixel matrices).
     // [row_first, row_last]: pixel rows that every patch lies within, when the
     // caller knows them (row_last < 0: the whole target). Only the tiles of
-    // those rows are run; the sums are the same.
+    // those rows are run; the sums are the same. For B16/G32 spatial
+    // bands the grid can give the same patch order without a radix sort.
     void run(const float* values, const AggregatePatch* patches, int npatch, int block, const AggregateTarget& target,
              cudaStream_t stream, bool accumulate = false, const float* pixel_den = nullptr, int den_group = 1,
-             int row_first = 0, int row_last = -1, bool specialize_band = false);
+             int row_first = 0, int row_last = -1, bool specialize_band = false, AggregateGrid raster = {});
     // Device bytes per patch of capacity (sort keys/ids, CUB alternate buffers).
     static constexpr std::size_t kBytesPerPatch = 4 * (4 * sizeof(unsigned) + 4 * sizeof(int));
 
