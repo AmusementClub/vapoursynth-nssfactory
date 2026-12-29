@@ -77,6 +77,10 @@ foreach(_nss_s RANGE -1 8)
   endforeach()
 endforeach()
 # Paired luma, direct or two-neighbour LDS staging. Wave-size neutral.
+foreach(_nss_s 8 12)
+  nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_pairs_s${_nss_s}_linear nlm/tile.comp
+                    DEFINES S=${_nss_s} IMG=0 PAIRED_LUMA=1 PAIR_STAGE=0 PAIR_LINEAR=1)
+endforeach()
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_pairs_s8_rows nlm/tile.comp
                   DEFINES S=8 IMG=0 PAIRED_LUMA=1 PAIR_STAGE=0 PAIR_WIDE=1)
 foreach(_nss_s RANGE 1 12)
@@ -393,6 +397,10 @@ foreach(_nss_q 2 3 4)
   foreach(_nss_k 7 11 15 19 23 27 31)
     nss_vk_add_shader(NSS_VK_SPIRV_SOURCES pnlm_match_q${_nss_q}_k${_nss_k}_m1 pnlm/match.comp LIGHT
                       DEFINES Q=${_nss_q} K=${_nss_k} MODE=1 WARP_L=${_nss_l} WARP_EMULATED=0)
+    if((_nss_q EQUAL 2 AND (_nss_k EQUAL 23 OR _nss_k EQUAL 27)) OR (_nss_q EQUAL 3 AND _nss_k EQUAL 23))
+      nss_vk_add_shader(NSS_VK_SPIRV_SOURCES pnlm_match_q${_nss_q}_k${_nss_k}_m1_single pnlm/match.comp LIGHT
+                        DEFINES Q=${_nss_q} K=${_nss_k} MODE=1 WARP_L=${_nss_l} WARP_EMULATED=0 SINGLE_TURN=1)
+    endif()
   endforeach()
   foreach(_nss_emu 0 1)
     if(_nss_emu)

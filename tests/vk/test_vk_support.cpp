@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // D22/D23 support classification (as amended 2026-10-24) on synthetic device
 // capabilities; needs no Vulkan device or loader.
+#include "gpuhost/nlm_schedule.hpp"
 #include "vulkan/common/gram_subgroup.hpp"
+#include "vulkan/common/pnlm_match.hpp"
 #include "vulkan/runtime/device.hpp"
 
 #include <cstdio>
@@ -52,6 +54,19 @@ nss_vk::DeviceCaps device(std::uint32_t min_size, std::uint32_t max_size, std::u
 
 int main() {
     using nss_vk::Support;
+    using nss::gpuhost::nlm_linear_pairs;
+    for (int s = 1; s <= 12; ++s) {
+        expect(nlm_linear_pairs(true, s, 2, true) == (s == 8 || s == 12), "SM75 direct NLM schedule");
+        expect(!nlm_linear_pairs(false, s, 2, true) && !nlm_linear_pairs(true, s, 0, true) &&
+                   !nlm_linear_pairs(true, s, 2, false),
+               "keep other devices, spatial patches and flexible NLM");
+    }
+    using nss_vk::pnlm_single_turn;
+    expect(pnlm_single_turn(true, 2, 23) && pnlm_single_turn(true, 2, 27) && pnlm_single_turn(true, 3, 23),
+           "SM75 single-turn PNLM matchers");
+    expect(!pnlm_single_turn(false, 2, 23) && !pnlm_single_turn(true, 2, 19) &&
+               !pnlm_single_turn(true, 2, 31) && !pnlm_single_turn(true, 3, 27) && !pnlm_single_turn(true, 4, 23),
+           "keep other PNLM matchers, including the center-first list");
     // RTX 5080 (NVIDIA 595): subgroup 32 only, 48 KiB.
     const auto nvidia = nss_vk::classify(device(32, 32, 48));
     expect(nvidia.support == Support::native && nvidia.native_lanes == 32 && nvidia.missing.empty(), "nvidia native");

@@ -24,6 +24,7 @@
 #include "frontend/ownership.hpp"
 #include "frontend/temporal.hpp"
 #include "frontend/validate.hpp"
+#include "gpuhost/nlm_schedule.hpp"
 #include "vulkan/common/window_cache.hpp"
 #include "vulkan/runtime/context.hpp"
 #include "vulkan/runtime/frame_memory.hpp"
@@ -877,7 +878,10 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
             std::max(shared_maps, pair_maps + pair_images) * static_cast<long long>(sizeof(float)) <= tile_shared;
         // The direct kernel can reuse its two padded maps when the
         // border path also skips full-frame weight maps (paired.glsl).
-        const bool reuse_rows = skip_maps && !pair_stage && (d->s >= 9 || (d->s == 8 && !d->rclip));
+        const bool direct = skip_maps && !pair_stage;
+        const bool linear = direct && nss::gpuhost::nlm_linear_pairs(d->device->caps().sm75, d->s, d->d,
+                                                                      !d->rclip && d->weight == nss::NlmWeight::Welsch);
+        const bool reuse_rows = direct && !linear && (d->s >= 9 || (d->s == 8 && !d->rclip));
         const int row_pitch = map_pitch(kTileWidth + 2 * d->s) + (d->s == 8 ? 4 : 0);
         const long long paired_shared = reuse_rows
             ? 2LL * row_pitch * (d->tile_height + 2 * d->s)
@@ -886,7 +890,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                              shared_all * static_cast<long long>(sizeof(float)) <= tile_shared;
         const int fixed = d->s <= kTileFixedS ? d->s : -1;
         const bool uint_uv = d->packed_uv && d->vi.format.sampleType == stInteger;
-        const std::string id = reuse_rows && d->s == 8 ? "nlm_pairs_s8_rows"
+        const std::string id = linear ? "nlm_pairs_s" + std::to_string(d->s) + "_linear"
+                               : reuse_rows && d->s == 8 ? "nlm_pairs_s8_rows"
                                : paired  ? "nlm_pairs_s" + std::to_string(d->s) + "_stage" + (pair_stage ? "1" : "0")
                                : spatial ? (compact ? "nlm_spatial_a2_s4_half" : "nlm_spatial_a2_s4")
                                : partial_gap ? "nlm_rgb28_partial"

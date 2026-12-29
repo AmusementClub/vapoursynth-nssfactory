@@ -49,7 +49,9 @@ target_include_directories(nss_vk_headers SYSTEM INTERFACE
   "${nss_volk_SOURCE_DIR}"
   "${nss_vma_SOURCE_DIR}/include")
 # volk declares every entry point; nothing may link the loader directly (D25).
-target_compile_definitions(nss_vk_headers INTERFACE VK_NO_PROTOTYPES)
+# The pinned SDK guards NVIDIA's compute capability properties behind
+# VK_ENABLE_BETA_EXTENSIONS. Keep volk and its consumers on the same headers.
+target_compile_definitions(nss_vk_headers INTERFACE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS)
 
 # volk.c is the only C source of the project (C is enabled in the root
 # CMakeLists.txt, the directory common to every user of nss_volk).

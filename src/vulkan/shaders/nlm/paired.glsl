@@ -6,7 +6,7 @@
 const bool kEarlySource = S == 3 || S == 4;
 
 int paired_index(int j, int tid) {
-#if PAIR_STAGE
+#if PAIR_STAGE || PAIR_LINEAR
     return tid + j * NT;
 #else
     if (HAS_GUIDE != 0 && !kEarlySource) return tid + j * NT;
@@ -23,12 +23,16 @@ int paired_index(int j, int tid) {
 // The two maps are consecutive. With wide direct tiles, one invocation
 // owns each row of either map. It can overwrite consumed samples from
 // left to right because the next window starts beyond the last store.
-#if !PAIR_STAGE && (S >= 9 || defined(PAIR_WIDE))
+#if !PAIR_STAGE && !PAIR_LINEAR && (S >= 9 || defined(PAIR_WIDE))
 const bool kReuseRows = true;
 #else
 const bool kReuseRows = false;
 #endif
+#if PAIR_LINEAR
+const int kRun = 4;
+#else
 const int kRun = kReuseRows ? (S == 9 || S == 10 ? TW : 16) : S > 8 ? 8 : 4;
+#endif
 
 int paired_pitch(int side) {
     // A 48-float pitch maps consecutive row owners to just two banks.
@@ -162,7 +166,11 @@ void paired_luma(int tid, int x0, int y0, inout float sums[PIX],
                     const float back = smem[images + here + shift];
                     const float front = smem[images + image_size + here - shift];
 #else
+#if PAIR_LINEAR
+                    const bool ready = false;
+#else
                     const bool ready = HAS_GUIDE == 0 || kEarlySource;
+#endif
                     const float back = ready ? left[k] : Floats(pc.frames).v[bwd + uint(at + shift)];
                     const float front = ready ? right[k] : Floats(pc.frames).v[fwd + uint(at - shift)];
 #endif
@@ -190,7 +198,7 @@ void paired_border(int tid, int x0, int y0, inout float sums[PIX],
     const int row = (tid / TW) * PIX, col = tid % TW;
     const int w = pc.width, h = pc.height, a = pc.a;
     const uint center = frame_base(pc.d) + pc.ref_offset;
-#if !PAIR_STAGE && (S >= 10 || defined(PAIR_WIDE))
+#if !PAIR_STAGE && !PAIR_LINEAR && (S >= 10 || defined(PAIR_WIDE))
     // Only the backward distance has a fixed center across all offsets.
     // Clamp even the unused lanes of the final partial row before loading.
     float anchors[items];
@@ -223,7 +231,7 @@ void paired_border(int tid, int x0, int y0, inout float sums[PIX],
                         const int ctr_at = clampi(qy + oy, 0, h - 1) * w + clampi(qx + ox, 0, w - 1);
                         const float back = Floats(pc.frames).v[bwd + pc.ref_offset + uint(prev_at)];
                         const float front = Floats(pc.frames).v[fwd + pc.ref_offset + uint(qy * w + qx)];
-#if !PAIR_STAGE && (S >= 10 || defined(PAIR_WIDE))
+#if !PAIR_STAGE && !PAIR_LINEAR && (S >= 10 || defined(PAIR_WIDE))
                         const float db = anchors[j] - back;
 #else
                         const float db = Floats(pc.frames).v[center + uint(py * w + px)] - back;
@@ -240,6 +248,7 @@ void paired_border(int tid, int x0, int y0, inout float sums[PIX],
                 float val[2 * S + PIX];
                 [[unroll]] for (int j = 0; j < 2 * S + PIX; ++j)
                     val[j] = smem[hs_pair + (row + j) * hp + col];
+#if !PAIR_LINEAR
                 // The mirrored rows can repeat at the image boundary. They
                 // fit in one window of PIX consecutive vertical sums.
                 const int begin = clampi(y0 + row - oy - qy0, 0, TH - PIX);
@@ -251,15 +260,27 @@ void paired_border(int tid, int x0, int y0, inout float sums[PIX],
                     [[unroll]] for (int j = 0; j < 2 * S + 1; ++j) last_sum += alt[k + j];
                     candidates[k] = weight_of(last_sum);
                 }
+#endif
                 [[unroll]] for (int k = 0; k < PIX; ++k) {
                     const int py = clampi(y0 + row + k + oy, 0, h - 1);
                     const int qy = clampi(y0 + row + k - oy, 0, h - 1);
+#if PAIR_LINEAR
+                    // Four rows per invocation, with a separate horizontal
+                    // map. Read each clamped row directly as in the interior.
+                    float first_sum = 0.0f, last_sum = 0.0f;
+                    [[unroll]] for (int j = 0; j < 2 * S + 1; ++j) {
+                        first_sum += val[k + j];
+                        last_sum += smem[hs_pair + hsize + (qy - qy0 + j) * TW + qx - qx0];
+                    }
+                    const float u = weight_of(first_sum), v = weight_of(last_sum);
+#else
                     float first_sum = 0.0f;
                     [[unroll]] for (int j = 0; j < 2 * S + 1; ++j) first_sum += val[k + j];
                     const float u = weight_of(first_sum);
                     float v = candidates[0];
                     [[unroll]] for (int j = 1; j < PIX; ++j)
                         if (qy - qy0 - begin == j) v = candidates[j];
+#endif
                     const float prev = Floats(pc.frames).v[bwd + uint(py * w + px)];
                     const float next_ = Floats(pc.frames).v[fwd + uint(qy * w + qx)];
                     weights[k] += u + v;

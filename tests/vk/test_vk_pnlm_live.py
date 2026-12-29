@@ -118,6 +118,10 @@ def main():
                      for b in (4, 6) for g in (16, 17, 24, 32)]
             extra.extend([dict(block_size=4, group_size=17, a=4, d=1),
                           dict(block_size=4, group_size=32, a=10, d=2)])
+            # Both edges of each SM75 single-turn matcher bucket and
+            # the adjacent capacity with center-first insertion.
+            extra.extend(dict(block_size=b, group_size=g, a=8, d=2)
+                         for b, g in ((4, 21), (4, 25), (4, 28), (4, 29), (6, 21), (6, 23), (6, 25)))
         for kw in settings + extra:
             kw = dict(kw, sigma=sig if sig is not None else sigma)
             cpu = core.nss.PNLM(src, **kw)

@@ -28,6 +28,7 @@ inline constexpr std::uint32_t kWarpLanes = 32;
 struct DeviceCaps {
     std::string name;
     std::uint32_t vendor_id = 0;
+    bool sm75 = false;  // Optional NVIDIA architecture hint, never a support requirement.
     VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     std::uint32_t api_version = 0;
     std::string driver_name;  // VkPhysicalDeviceDriverProperties

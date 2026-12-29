@@ -47,7 +47,10 @@
 #ifndef PAIR_STAGE
 #define PAIR_STAGE 0
 #endif
-#if PAIRED_LUMA && !PAIR_STAGE && S >= 8
+#ifndef PAIR_LINEAR
+#define PAIR_LINEAR 0
+#endif
+#if PAIRED_LUMA && !PAIR_STAGE && !PAIR_LINEAR && S >= 8
 // Longer vertical windows share more taps across eight adjacent rows.
 #define PIX 8
 #elif PAIRED_LUMA
@@ -427,7 +430,9 @@ void main() {
     const int s = S >= 0 ? S : pc.s;
 #if PAIRED_LUMA
     ivec2 tile = ivec2(gl_WorkGroupID.xy);
+#if !PAIR_LINEAR
     if (NO_WEIGHT_MAPS != 0) tile = scheduled_tile(tile, a + s);
+#endif
     const int x0 = tile.x * TW, y0 = tile.y * TH;
 #else
     const int x0 = int(gl_WorkGroupID.x) * TW, y0 = int(gl_WorkGroupID.y) * TH;

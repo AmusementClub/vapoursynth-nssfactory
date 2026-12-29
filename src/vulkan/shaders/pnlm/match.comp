@@ -36,7 +36,11 @@ layout(local_size_x = 256) in;
 
 // Short 4x4 patches can publish several complete turns of the row ring
 // per barrier. Keep the fused shader's shared-memory footprint unchanged.
+#ifdef SINGLE_TURN
+const int kSteps = Q;
+#else
 const int kSteps = Q == 2 && MODE == 1 && K >= 15 ? (K == 31 ? 3 : 2) * Q : Q;
+#endif
 shared float part[2][kSteps][SIDE][SIDE + 1];
 #if MODE == 2
 shared uint sxy[SLOTS][K + 1];
@@ -136,7 +140,11 @@ void main() {
                     const int dy = first + s;
                     if (dy <= a) {
                         const int at = min(max(y0 + dy + Q - 1, 0), last_row) * pitch;
+#ifdef SINGLE_TURN
+                        [[unroll]] for (int c = 0; c < Q; ++c) v[s][c] = plane.v[at + xs[c]];
+#else
                         [[unroll]] for (int c = 0; c < Q; ++c) v[s % Q][c] = plane.v[at + xs[c]];
+#endif
                         float cs[Q];
                         [[unroll]] for (int c = 0; c < Q; ++c) {
                             precise float sum = 0.0;
@@ -161,11 +169,18 @@ void main() {
                                                 (part[buf][s][ty + 1][tx] + part[buf][s][ty + 1][tx + 1]);
                             const uint64_t key = uint64_t(min(floatBitsToUint(sum), kInfinity)) << 32 |
                                                  uint64_t(pnlm_pos(t, yc, xc));
-                            // Insert from the high end. A key that cannot improve the last
-                            // slot of a sorted prefix cannot change any earlier slot either.
-                            // Keep the complete time and position tie-break throughout.
-                            const int span = K > 15 ? 16 : K == 15 && MODE == 1 ? 8 : K;
                             if (key < best[K - 1]) {
+#ifdef SINGLE_TURN
+                                // A plain descending loop avoids unrolling a one-segment
+                                // insertion into a much larger shader on Turing.
+                                [[unroll]] for (int i = K - 1; i > 0; --i) {
+                                    best[i] = key < best[i - 1] ? best[i - 1] : (key < best[i] ? key : best[i]);
+                                }
+                                best[0] = key < best[0] ? key : best[0];
+#else
+                                // A key that cannot improve the last slot of a sorted
+                                // prefix cannot change any earlier slot either.
+                                const int span = K > 15 ? 16 : K == 15 && MODE == 1 ? 8 : K;
                                 [[unroll]] for (int end = K; end > 0; end -= span) {
                                     if (end == K || key < best[end - 1]) {
                                         [[unroll]] for (int j = 0; j < span; ++j) {
@@ -177,6 +192,7 @@ void main() {
                                         }
                                     }
                                 }
+#endif
                             }
                         }
                     }

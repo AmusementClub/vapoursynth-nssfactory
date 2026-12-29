@@ -119,6 +119,11 @@ DeviceCaps query_caps(VkPhysicalDevice device) {
     // are classified unsupported by their version alone.
     const bool v13 = basic.apiVersion >= kRequiredApiVersion;
 
+    // Only query the optional property. No CUDA runtime or device extension
+    // enablement is needed. Subgroup and shared-memory sizes alone do not
+    // distinguish Turing from newer NVIDIA devices.
+    VkPhysicalDeviceCudaKernelLaunchPropertiesNV cuda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUDA_KERNEL_LAUNCH_PROPERTIES_NV};
+    const bool query_cuda = basic.vendorID == 0x10de && has_extension(VK_NV_CUDA_KERNEL_LAUNCH_EXTENSION_NAME);
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
     VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
                                             caps.external_memory_host ? &host : nullptr};
@@ -126,7 +131,12 @@ DeviceCaps query_caps(VkPhysicalDevice device) {
     VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, &p11};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13};
     if (v13) {
+        if (query_cuda) {
+            cuda.pNext = driver.pNext;
+            driver.pNext = &cuda;
+        }
         vkGetPhysicalDeviceProperties2(device, &properties);
+        caps.sm75 = cuda.computeCapabilityMajor == 7 && cuda.computeCapabilityMinor == 5;
     } else {
         properties.properties = basic;
     }

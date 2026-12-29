@@ -20,6 +20,7 @@
 #include "frontend/ownership.hpp"
 #include "frontend/pnlm_args.hpp"
 #include "frontend/validate.hpp"
+#include "vulkan/common/pnlm_match.hpp"
 #include "vulkan/common/window_cache.hpp"
 #include "vulkan/runtime/context.hpp"
 #include "vulkan/runtime/frame_memory.hpp"
@@ -551,7 +552,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         d->match = Pipeline(d->device, {"pnlm_match" + qs + "_k" + std::to_string(k) + "_m2" + layer,
                                         sizeof(MatchPush), width, {}});
     } else {
-        const char* suffix = short_list && k == 31 ? "_m1_center" : "_m1";
+        const bool single = !emulate && pnlm_single_turn(d->device->caps().sm75, q, k);
+        const char* suffix = single ? "_m1_single" : short_list && k == 31 ? "_m1_center" : "_m1";
         d->match = Pipeline(d->device, {"pnlm_match" + qs + "_k" + std::to_string(k) + suffix,
                                         sizeof(MatchPush), 0, {}});
         if (!emulate && q == 2 && k <= 11)
