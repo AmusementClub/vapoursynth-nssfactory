@@ -122,9 +122,11 @@ def main():
     luma = make_clip(core, vs.GRAYS, 195, 163, 73, length=7)
     cases.extend([
         ("luma interior spatial", luma, dict(d=0, a=10, s=3, h=10.0)),
+        ("luma narrow halo", luma, dict(d=1, a=3, s=1, h=8.0)),
         ("luma paired s2", luma, dict(d=2, a=4, s=2, h=10.0)),
         ("luma paired s3", luma, dict(d=2, a=7, s=3, h=8.0, wref=0.5)),
         ("luma paired s4", luma, dict(d=3, a=5, s=4, h=10.0)),
+        ("luma wide halo", luma, dict(d=2, a=4, s=11, h=8.0)),
         ("luma maps tail", luma, dict(d=1, a=4, s=3, wmode=2, h=12.0)),
     ])
     if args.quick:
@@ -135,7 +137,24 @@ def main():
     clipped = make_clip(core, vs.GRAYS, 104, 98, 74, length=5)
     cases.extend([
         ("clipped odd patch radius", clipped, dict(d=2, a=4, s=3, h=5.0)),
+        # At s=4, a=8 fits staging. The next radius loads directly and
+        # assigns four horizontal but eight vertical outputs per thread.
+        ("last staged s4", clipped, dict(d=1, a=8, s=4, h=8.0)),
+        ("first direct s4", clipped, dict(d=1, a=9, s=4, h=8.0, wref=0.5)),
+        ("clipped staged rows", clipped, dict(d=1, a=4, s=5, h=8.0)),
+        ("clipped direct rows with padding", clipped, dict(d=1, a=8, s=5, h=8.0)),
+        ("clipped wide guided rows", clipped, dict(d=2, a=5, s=7, h=10.0,
+                                                   rclip=make_clip(core, vs.GRAYS, 104, 98, 75, length=5))),
         ("clipped even patch radius", clipped, dict(d=1, a=10, s=8, h=5.0)),
+        ("clipped in-place padded rows", clipped, dict(d=2, a=4, s=9, h=6.0)),
+        ("clipped in-place full rows", clipped, dict(d=1, a=10, s=12, h=10.0)),
+        # At the paired planner's lower bound only the middle tile is interior.
+        ("single interior staged guide", make_clip(core, vs.GRAYS, 71, 71, 78, length=5),
+         dict(d=2, a=4, s=3, h=8.0, rclip=make_clip(core, vs.GRAYS, 71, 71, 79, length=5))),
+        ("single interior wide tile", make_clip(core, vs.GRAYS, 86, 86, 76, length=3),
+         dict(d=1, a=10, s=12, h=8.0)),
+        ("asymmetric border strips", make_clip(core, vs.GRAYS, 147, 129, 77, length=3),
+         dict(d=1, a=10, s=9, h=8.0)),
     ])
     failures, worst, count = [], float("inf"), 0
     for label, clip, kw in cases:

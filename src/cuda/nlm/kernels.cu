@@ -651,11 +651,12 @@ constexpr int kTileFixedS = 8;
 constexpr int kLumaMaxS = 12;
 
 // The spatial and temporal luma paths use the same FP32 order as tile_weights.
-// Four neighboring outputs reuse a contiguous 4 + 2*S row. Every input
-// pointer is on a four-float boundary. Padded elements are never reduced.
-template <int S>
-__device__ __forceinline__ float4 horizontal_four(const float4* input) {
-    constexpr int quads = (4 + 2 * S + 3) / 4;
+// Adjacent outputs reuse one contiguous run of taps. Both pointers
+// start on four-float boundaries. Padding is never included in a sum.
+template <int S, int Width>
+__device__ __forceinline__ void horizontal_run(const float4* input, float4* output) {
+    static_assert(Width == 4 || Width == 8 || Width == 16);
+    constexpr int quads = (Width + 2 * S + 3) / 4;
     float vals[4 * quads];
 #pragma unroll
     for (int j = 0; j < quads; j++) {
@@ -665,13 +666,15 @@ __device__ __forceinline__ float4 horizontal_four(const float4* input) {
         vals[4 * j + 2] = b.z;
         vals[4 * j + 3] = b.w;
     }
-    float sums[4] = {};
+    float sums[Width] = {};
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < Width; k++) {
 #pragma unroll
         for (int j = 0; j < 2 * S + 1; j++) sums[k] += vals[k + j];
     }
-    return make_float4(sums[0], sums[1], sums[2], sums[3]);
+#pragma unroll
+    for (int i = 0; i < Width; i += 4)
+        output[i / 4] = make_float4(sums[i], sums[i + 1], sums[i + 2], sums[i + 3]);
 }
 
 // A uniform strategy across radii. Reserve the smallest four-wide search
@@ -714,7 +717,7 @@ __global__ void __launch_bounds__(32 * TH / 2, 2) spatial_luma_tile(NlmTileArgs 
             __syncthreads();
             for (int e = tid; e < (rw / 4) * dh; e += nt) {
                 const float4* first = reinterpret_cast<const float4*>(dm + (e / (rw / 4)) * dp) + e % (rw / 4);
-                reinterpret_cast<float4*>(hs)[e] = horizontal_four<S>(first);
+                horizontal_run<S, 4>(first, reinterpret_cast<float4*>(hs) + e);
             }
             __syncthreads();
             for (int e = tid; e < rw * (rh / 4); e += nt) {
@@ -769,24 +772,80 @@ bool launch_spatial_luma(const NlmTileArgs& a, cudaStream_t stream) {
     return false;
 }
 
+// Use an odd number of vectors in wide direct rows to spread concurrent
+// row loads across banks. horizontal_run only reads through the vector
+// containing the last tap, never the extra vector of stride padding.
+template <int S, int PIX>
+__host__ __device__ constexpr int paired_pitch() {
+    constexpr int pitch = map_pitch(32 + 2 * S);
+    return PIX == 8 && S >= 8 && pitch % 8 == 0 ? pitch + 4 : pitch;
+}
+
+template <int S, int Width, int Pitch>
+__device__ __forceinline__ void paired_horizontal(const float* dm, float* hs, int e) {
+    constexpr int runs = 32 / Width, quads = Width / 4, pitch = Pitch / 4;
+    const float4* input = reinterpret_cast<const float4*>(dm) + (e / runs) * pitch + (e % runs) * quads;
+    horizontal_run<S, Width>(input, reinterpret_cast<float4*>(hs) + e * quads);
+}
+
+// Each thread owns its whole row and can replace the distance map in
+// place. The second half never reads the first sixteen outputs. Limit
+// the live tap vectors to one half at a time.
+template <int S, int Pitch>
+__device__ __forceinline__ void paired_wide_row(float* map, int tid) {
+    constexpr int side = 32 + 2 * S;
+    static_assert(2 * side <= 128);
+    if (tid < 2 * side) {
+        float4* row = reinterpret_cast<float4*>(map) + tid * (Pitch / 4);
+#pragma unroll 1
+        for (int x = 0; x < 8; x += 4) horizontal_run<S, 16>(row + x, row + x);
+    }
+}
+
+// Border tiles do extra work for every displacement. Give them the low
+// block IDs so the last few blocks of a small grid are not all borders.
+// This is only a permutation: no block depends on the order of execution.
+__device__ __forceinline__ int2 paired_tile(int width, int height, int reach) {
+    const int nx = static_cast<int>(gridDim.x), ny = static_cast<int>(gridDim.y);
+    const int x = static_cast<int>(blockIdx.x), y = static_cast<int>(blockIdx.y);
+    // The paired planner requires reach <= 32 and at least one full
+    // interior tile. Each axis has one leading and one or two trailing
+    // border tiles. The grid fits in int by the frontend's pixel limit.
+    const int inner_x = (width - reach) / 32 - 1, inner_y = (height - reach) / 32 - 1;
+    const int rows = ny - inner_y, columns = nx - inner_x;
+    if (y < rows) return make_int2(x, y == 0 ? 0 : y + inner_y);
+    // Top and bottom own the corners. Pack the remaining side columns,
+    // then enumerate the interior in row order.
+    int index = (y - rows) * nx + x;
+    if (index < columns * inner_y) {
+        const int col = index / inner_y;
+        return make_int2(col == 0 ? 0 : col + inner_x, 1 + index - col * inner_y);
+    }
+    index -= columns * inner_y;
+    return make_int2(1 + index % inner_x, 1 + index / inner_x);
+}
+
 // Translate the forward tile by the displacement, then clamp its
 // patch coordinate before the sample offset, just like tile_weights.
-template <int S, bool Flexible>
-__device__ __forceinline__ void paired_border(const NlmTileArgs& a) {
-    constexpr int PIX = 4;
-    constexpr int nt = 1024 / PIX, side = 32 + 2 * S, dp = map_pitch(side);
-    constexpr int taps = 2 * S + 1, area = dp * side, hsize = 32 * side;
+template <int S, bool Flexible, int PIX>
+__device__ __forceinline__ void paired_border(const NlmTileArgs& a, int2 tile) {
+    constexpr int nt = 1024 / PIX, side = 32 + 2 * S, dp = paired_pitch<S, PIX>();
+    static_assert(nt >= 2 * side, "one thread per padded row of each map");
+    constexpr bool reuse = PIX == 8 && S >= 9;
+    constexpr int horizontal = S <= 4 ? 4 : PIX;
+    constexpr int stride = reuse ? dp : 32;
+    constexpr int taps = 2 * S + 1, area = dp * side, hsize = stride * side;
     extern __shared__ __align__(16) float shared[];
     float* const dm = shared;
-    float* const hs = shared + 2 * area;
-    const int x0 = int(blockIdx.x) * 32, y0 = int(blockIdx.y) * 32;
+    float* const hs = reuse ? dm : shared + 2 * area;
+    const int x0 = tile.x * 32, y0 = tile.y * 32;
     const int tid = threadIdx.x, lane = tid % 32, row = (tid / 32) * PIX;
     const int amax = a.a, w = a.width, h = a.height, radius = a.d;
     const float* const center = a.ref[radius].p[0];
     float high[PIX], sum[PIX] = {}, den[PIX] = {};
 #pragma unroll
     for (int k = 0; k < PIX; ++k) high[k] = FLT_EPSILON;
-    if constexpr (dp > side) {
+    if constexpr (map_pitch(side) > side) {
         if (tid < 2 * side) dm[tid * dp + side] = dm[tid * dp + side + 1] = 0.f;
     }
     for (int i = 0; i <= radius; ++i) {
@@ -797,9 +856,7 @@ __device__ __forceinline__ void paired_border(const NlmTileArgs& a) {
             for (int ox = -amax; ox <= (spatial && !oy ? -1 : amax); ++ox) {
                 // Every clamp(p - offset) lies in this fixed-size mirror tile.
                 const int qx0 = clampi(x0 - ox, 0, w - 32), qy0 = clampi(y0 - oy, 0, h - 32);
-#pragma unroll
-                for (int e = tid; e < side * side; e += nt) {
-                    const int y = e / side, x = e % side;
+                const auto distance = [&](int x, int y) {
                     const int px = clampi(x0 + x - S, 0, w - 1), py = clampi(y0 + y - S, 0, h - 1);
                     const int qx = clampi(qx0 + x - S, 0, w - 1), qy = clampi(qy0 + y - S, 0, h - 1);
                     const int prev_at = clampi(py + oy, 0, h - 1) * w + clampi(px + ox, 0, w - 1);
@@ -808,11 +865,28 @@ __device__ __forceinline__ void paired_border(const NlmTileArgs& a) {
                     const float f = next[qy * w + qx] - center[ctr_at];
                     dm[y * dp + x] = 3.f * b * b;
                     dm[area + y * dp + x] = 3.f * f * f;
+                };
+                if constexpr (PIX == 8) {
+                    // Map half warps along a row. Two successive row visits
+                    // share the horizontal coordinates and their clamps.
+                    constexpr int cols = 16;
+#pragma unroll 2
+                    for (int y = tid / cols; y < side; y += nt / cols) {
+#pragma unroll
+                        for (int x = tid % cols; x < side; x += cols) {
+                            distance(x, y);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int e = tid; e < side * side; e += nt) distance(e % side, e / side);
                 }
                 __syncthreads();
-                for (int e = tid; e < 2 * hsize / 4; e += nt) {
-                    const float4* input = reinterpret_cast<const float4*>(dm) + (e / 8) * (dp / 4) + e % 8;
-                    reinterpret_cast<float4*>(hs)[e] = horizontal_four<S>(input);
+                if constexpr (reuse) {
+                    paired_wide_row<S, dp>(dm, tid);
+                } else {
+                    for (int e = tid; e < 2 * hsize / horizontal; e += nt)
+                        paired_horizontal<S, horizontal, dp>(dm, hs, e);
                 }
                 __syncthreads();
                 const int qx = clampi(x0 + lane - ox, 0, w - 1);
@@ -827,7 +901,7 @@ __device__ __forceinline__ void paired_border(const NlmTileArgs& a) {
                         float taps_y[2 * S + PIX], candidates[PIX];
 #pragma unroll
                         for (int j = 0; j < 2 * S + PIX; ++j)
-                            taps_y[j] = hs[hsize + (begin + j) * 32 + qx - qx0];
+                            taps_y[j] = hs[hsize + (begin + j) * stride + qx - qx0];
 #pragma unroll
                         for (int k = 0; k < PIX; ++k) {
                             float box = 0.f;
@@ -848,7 +922,7 @@ __device__ __forceinline__ void paired_border(const NlmTileArgs& a) {
                     }
                     float sum_y[2 * S + PIX];
 #pragma unroll
-                    for (int j = 0; j < 2 * S + PIX; ++j) sum_y[j] = hs[(row + j) * 32 + lane];
+                    for (int j = 0; j < 2 * S + PIX; ++j) sum_y[j] = hs[(row + j) * stride + lane];
 #pragma unroll
                     for (int k = 0; k < PIX; ++k) {
                         float box = 0.f;
@@ -868,6 +942,7 @@ __device__ __forceinline__ void paired_border(const NlmTileArgs& a) {
                                        __fmul_rn(v, a.src[2 * radius - i].p[0][qy * w + qx]));
                     den[k] += u + v;
                 }
+                if constexpr (reuse) __syncthreads();
             }
         }
     }
@@ -884,40 +959,56 @@ __device__ __forceinline__ void paired_border(const NlmTileArgs& a) {
 // For a = (ox, oy), p - a remains in the image over the entire patch. Rebase
 // D(next(p-a), center(p)) on p, so neither a shifted weight table nor a
 // separate pass for the symmetric displacement is needed.
-template <int S, bool Stage, bool Flexible>
-__global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a) {
-    constexpr int PIX = 4;
+template <int S, bool Stage, bool Flexible, int PIX = 4>
+__global__ void __launch_bounds__(1024 / PIX, PIX == 4 ? 2 : S == 9 ? 4 : 3) temporal_luma_tile(const NlmTileArgs a) {
+    static_assert(PIX == 4 || (PIX == 8 && !Stage && !Flexible));
     const int reach = a.a + S;
+    const int2 tile = paired_tile(a.width, a.height, reach);
     // Outside the full interior, both directions must clamp the patch
     // coordinate first, then apply and clamp the displacement.
-    if (!blockIdx.x || !blockIdx.y || (int(blockIdx.x) + 1) * 32 + reach > a.width ||
-        (int(blockIdx.y) + 1) * 32 + reach > a.height) {
-        paired_border<S, Flexible>(a);
+    if (!tile.x || !tile.y || (tile.x + 1) * 32 + reach > a.width || (tile.y + 1) * 32 + reach > a.height) {
+        paired_border<S, Flexible, PIX>(a, tile);
         return;
     }
-    constexpr int nt = 1024 / PIX, side = 32 + 2 * S, dp = map_pitch(side);
-    constexpr int taps = 2 * S + 1, area = dp * side, hsize = 32 * side;
+    constexpr int nt = 1024 / PIX, side = 32 + 2 * S, dp = paired_pitch<S, PIX>();
+    constexpr bool reuse = PIX == 8 && S >= 9;
+    constexpr int horizontal = S <= 4 ? 4 : PIX;
+    constexpr int hstride = reuse ? dp : 32;
+    constexpr int taps = 2 * S + 1, area = dp * side, hsize = hstride * side;
     constexpr int count = (side * side + nt - 1) / nt;
     extern __shared__ __align__(16) float shared[];
     float* const dm = shared;
-    float* const hs = shared + 2 * area;
+    float* const hs = reuse ? dm : shared + 2 * area;
     float* const images = hs + 2 * hsize;
-    const int x0 = (int(blockIdx.x)) * 32, y0 = (int(blockIdx.y)) * 32;
+    const int x0 = tile.x * 32, y0 = tile.y * 32;
     const int lane = threadIdx.x % 32, tid = threadIdx.x, row = (tid / 32) * PIX;
     const int amax = a.a, w = a.width, radius = a.d;
     const int iw = 32 + 2 * reach, len = iw * iw;
     const int base = (y0 - S) * w + x0 - S, first = (y0 - reach) * w + x0 - reach;
     const float* const center = Flexible ? a.ref[radius].p[0] : a.src[radius].p[0];
+    // For unguided Welsch, assign the 32 x 32 interior to the threads
+    // that will consume those samples in the weighted sum. Pack the halo
+    // after it as top/bottom rows, then left/right strips. With a guide
+    // the sum needs a separate source read, so keep the linear traversal.
+    const auto map_index = [&](int j) {
+        if constexpr (Flexible) return tid + j * nt;
+        if (j < PIX) return (row + S + j) * side + S + lane;
+        const int n = (j - PIX) * nt + tid;
+        if (n < 2 * S * side) return n < S * side ? n : n + 32 * side;
+        const int edge = n - 2 * S * side;
+        const int x = edge % (2 * S);
+        return (S + edge / (2 * S)) * side + x + (x < S ? 0 : 32);
+    };
     float cached[count];
 #pragma unroll
     for (int j = 0; j < count; ++j) {
-        const int e = tid + j * nt;
-        cached[j] = e < side * side ? center[base + (e / side) * w + (e % side)] : 0.f;
+        const int e = map_index(j);
+        cached[j] = tid + j * nt < side * side ? center[base + (e / side) * w + (e % side)] : 0.f;
     }
     float highest[PIX], sum[PIX] = {}, den[PIX] = {};
 #pragma unroll
     for (int k = 0; k < PIX; k++) highest[k] = FLT_EPSILON;
-    if constexpr (dp > side) {
+    if constexpr (map_pitch(side) > side) {
         if (tid < 2 * side) dm[tid * dp + side] = dm[tid * dp + side + 1] = 0.f;
     }
     // Pair the center frame with itself last. On an interior tile the
@@ -943,20 +1034,29 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
         for (int oy = -amax; oy <= (spatial ? 0 : amax); ++oy) {
             for (int ox = -amax; ox <= (spatial && oy == 0 ? -1 : amax); ++ox) {
                 const int shift = oy * stride + ox;
+                float left[PIX], right[PIX];
 #pragma unroll
                 for (int j = 0; j < count; ++j) {
-                    const int e = tid + j * nt;
-                    if (e < side * side) {
+                    if (tid + j * nt < side * side) {
+                        const int e = map_index(j);
                         const int y = e / side, x = e % side, idx = top + y * stride + x;
-                        float b = cached[j] - bwd[idx + shift], f = fwd[idx - shift] - cached[j];
+                        const float l = bwd[idx + shift], r = fwd[idx - shift];
+                        if (!Flexible && j < PIX) {
+                            left[j] = l;
+                            right[j] = r;
+                        }
+                        const float b = cached[j] - l, f = r - cached[j];
                         dm[y * dp + x] = 3.f * b * b;
                         dm[area + y * dp + x] = 3.f * f * f;
                     }
                 }
                 __syncthreads();
-                for (int e = tid; e < 2 * hsize / 4; e += nt) {
-                    const float4* input = reinterpret_cast<const float4*>(dm) + (e / 8) * (dp / 4) + e % 8;
-                    reinterpret_cast<float4*>(hs)[e] = horizontal_four<S>(input);
+                if constexpr (reuse) {
+                    paired_wide_row<S, dp>(dm, tid);
+                } else {
+#pragma unroll 2
+                    for (int e = tid; e < 2 * hsize / horizontal; e += nt)
+                        paired_horizontal<S, horizontal, dp>(dm, hs, e);
                 }
                 __syncthreads();
                 float weights[2][PIX];
@@ -964,7 +1064,7 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
                 for (int dir = 0; dir < 2; dir++) {
                     float val[2 * S + PIX];
 #pragma unroll
-                    for (int j = 0; j < 2 * S + PIX; j++) val[j] = hs[dir * hsize + (row + j) * 32 + lane];
+                    for (int j = 0; j < 2 * S + PIX; j++) val[j] = hs[dir * hsize + (row + j) * hstride + lane];
 #pragma unroll
                     for (int k = 0; k < PIX; k++) {
                         float box = 0.f;
@@ -977,7 +1077,6 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
 #pragma unroll
                 for (int k = 0; k < PIX; k++) {
                     const float u = weights[0][k], v = weights[1][k];
-                    const int here = top + (S + row + k) * stride + S + lane;
                     highest[k] = fmaxf(fmaxf(u, v), highest[k]);
                     if constexpr (Flexible) {
                         const int at = (y0 + row + k) * w + x0 + lane;
@@ -985,12 +1084,13 @@ __global__ void __launch_bounds__(256, 2) temporal_luma_tile(const NlmTileArgs a
                         const float l = a.src[i].p[0][at + offset], r = a.src[2 * radius - i].p[0][at - offset];
                         sum[k] += __fmaf_rn(u, l, __fmul_rn(v, r));
                     } else {
-                        sum[k] += __fmaf_rn(u, bwd[here + shift], __fmul_rn(v, fwd[here - shift]));
+                        sum[k] += __fmaf_rn(u, left[k], __fmul_rn(v, right[k]));
                     }
                     den[k] += u + v;
                 }
-                // dm and hs are disjoint. The next dm -> hs barrier protects
-                // this read of hs before the next horizontal write.
+                // A reused map must be free before the next displacement.
+                // Separate maps are protected by the next dm -> hs barrier.
+                if constexpr (reuse) __syncthreads();
             }
         }
         // The previous pair is still needed by other warps until here.
@@ -1033,8 +1133,17 @@ bool try_luma_tile_s(const NlmTileArgs& a, cudaStream_t stream) {
     } else {
         if (flexible)
             temporal_luma_tile<S, false, true><<<grid, 256, bytes(pair), stream>>>(a);
-        else
-            temporal_luma_tile<S, false, false><<<grid, 256, bytes(pair), stream>>>(a);
+        else {
+            // From S=4, keep eight vertical outputs per lane. S=4
+            // still uses four-wide horizontal runs. From S=9 each
+            // thread replaces a whole padded map row in place.
+            constexpr int pixels = S >= 4 ? 8 : 4;
+            constexpr int pitch = paired_pitch<S, pixels>();
+            constexpr int storage = 2 * side * (pitch + (S >= 9 ? 0 : 32));
+            static_assert(pitch >= side && pitch % 4 == 0 && storage * sizeof(float) <= kTileSharedBytes);
+            const auto shared = S >= 9 ? storage * sizeof(float) : bytes(storage);
+            temporal_luma_tile<S, false, false, pixels><<<grid, 1024 / pixels, shared, stream>>>(a);
+        }
     }
     NSS_CUDA_CHECK_LAUNCH();
     return true;
