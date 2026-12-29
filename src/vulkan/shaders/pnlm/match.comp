@@ -14,7 +14,7 @@
 // MODE 2: the workgroup weights its references itself from shared memory
 // (small windows and groups up to 16; pnlm_fused on the host).
 //
-// Defines: Q, K (7, 15 or 31: group - 1 rounded up to 2^k - 1), MODE,
+// Defines: Q, K (sorted capacity beyond the reference), MODE,
 // WARP_L (nss::pnlm_lanes of the patch area), WARP_EMULATED.
 #version 460
 #extension GL_EXT_buffer_reference : require
@@ -60,6 +60,19 @@ int grid_index(int v, int max_v, int count) {
     return v % Q == 0 ? v / Q : -1;
 }
 
+// Every tile used by a valid patch is in bounds. Clamp the origins of
+// the other lanes so they can still load through the workgroup barriers.
+// B4 with a 15-key list and separate weighting was faster with the
+// original per-column loads on the RTX 5080 (a4 and a5, d1).
+void tile_columns(int x, int width, out int cols[Q]) {
+#if Q == 2 && K == 15 && MODE == 1
+    [[unroll]] for (int c = 0; c < Q; ++c) cols[c] = min(max(x + c, 0), width - 1);
+#else
+    const int first = clamp(x, 0, width - Q);
+    [[unroll]] for (int c = 0; c < Q; ++c) cols[c] = first + c;
+#endif
+}
+
 void main() {
     Params pr = pc.params;
     const int tid = int(gl_LocalInvocationIndex), tx = tid % SIDE, ty = tid / SIDE;
@@ -74,13 +87,13 @@ void main() {
     const int x0 = ox + Q * (REFS * bx + tx);
     const int y0 = oy + Q * (REFS * by + ty);
     const int width = pr.width, height = pr.height, pitch = pr.pitch, a = pr.a;
-    const int max_x = width - P, max_y = height - P, last_row = height - 1, last_col = width - 1;
+    const int max_x = width - P, max_y = height - P, last_row = height - 1;
     const int col = grid_index(x0, max_x, pr.nx), row = grid_index(y0, max_y, pr.ny);
     const int ref = row * pr.nx + col;
     const bool live = tx < REFS && ty < REFS && col >= 0 && row >= 0;
     Plane center = Plane(pr.frames[pr.center]);
     int cols[Q];
-    [[unroll]] for (int c = 0; c < Q; ++c) cols[c] = min(max(x0 + c, 0), last_col);
+    tile_columns(x0, width, cols);
     float rq[Q][Q];
     [[unroll]] for (int r = 0; r < Q; ++r) {
         const int at = min(max(y0 + r, 0), last_row) * pitch;
@@ -89,12 +102,23 @@ void main() {
     uint64_t best[K];
     [[unroll]] for (int i = 0; i < K; ++i) best[i] = kEmpty;
     int buf = 0;
+    // Tighten the insertion threshold early. Keys include (t,y,x)
+    // for deterministic ties independent of visit order.
+#if (K >= 19 && K < 31) || defined(CENTER_FIRST)
+    for (int ti = 0; ti < pr.count; ++ti) {
+        const int t = ti == 0 ? pr.center : ti <= pr.center ? ti - 1 : ti;
+        Plane plane = Plane(pr.frames[t]);
+        const bool other = t != pr.center;
+        for (int di = 0; di <= 2 * a; ++di) {
+            const int dx = (di & 1) != 0 ? -(di + 1) / 2 : di / 2;
+#else
     for (int t = 0; t < pr.count; ++t) {
         Plane plane = Plane(pr.frames[t]);
         const bool other = t != pr.center;
         for (int dx = -a; dx <= a; ++dx) {
+#endif
             int xs[Q];
-            [[unroll]] for (int c = 0; c < Q; ++c) xs[c] = min(max(x0 + c + dx, 0), last_col);
+            tile_columns(x0 + dx, width, xs);
             // v[slot][column]: before phase s, row y0 + dy + k is in slot (s + 1 + k) % Q for k < Q - 1.
             float v[Q][Q];
             [[unroll]] for (int k = 0; k < Q - 1; ++k) {

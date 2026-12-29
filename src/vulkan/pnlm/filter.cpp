@@ -122,7 +122,7 @@ struct PnlmData : nss::PnlmParams {
     std::size_t frame_floats = 0;
     bool fused = false;
     bool emulate = false;  // the warp kernels on the emulated layer (D23)
-    int k = 7;             // the matcher's group variant: 7, 15 or 31 matches beyond the reference
+    int k = 7;             // capacity of the sorted list beyond the reference
     std::size_t keys_bytes = 0;  // of the largest plane (0: fused)
     Pipeline match, weight, gather;
     WindowCache window;
@@ -465,7 +465,16 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     const char* force = std::getenv("NSS_VK_FORCE_EMULATED_WARP");
     const auto lanes = static_cast<std::uint32_t>(nss::pnlm_lanes(d->block * d->block));
     d->emulate = d->device->support().native_lanes < lanes || (force && force[0] == '1');
-    d->k = d->group <= 8 ? 7 : d->group <= 16 ? 15 : 31;
+    // Shorten the sorted list for intermediate groups. On B4 the
+    // 27-entry variant loses to 31 at small search radii.
+    const bool short_list = d->device->caps().vendor_id == 0x10de;
+    if (d->group <= 8) d->k = 7;
+    else if (short_list && d->group <= 12) d->k = 11;
+    else if (d->group <= 16) d->k = 15;
+    else if (short_list && d->group <= 20) d->k = 19;
+    else if (short_list && d->group <= 24) d->k = 23;
+    else if (short_list && d->group <= 28 && (d->block != 4 || d->a >= 7)) d->k = 27;
+    else d->k = 31;
     // nss_cuda's pnlm_fused narrowed to vk_fused, where the device has the
     // shared memory for it.
     d->fused = d->a <= 4 && d->group <= 16 && vk_fused(d->block, d->a, d->d, d->group) &&
@@ -542,7 +551,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         d->match = Pipeline(d->device, {"pnlm_match" + qs + "_k" + std::to_string(k) + "_m2" + layer,
                                         sizeof(MatchPush), width, {}});
     } else {
-        d->match = Pipeline(d->device, {"pnlm_match" + qs + "_k" + std::to_string(k) + "_m1", sizeof(MatchPush), 0, {}});
+        const char* suffix = short_list && k == 31 ? "_m1_center" : "_m1";
+        d->match = Pipeline(d->device, {"pnlm_match" + qs + "_k" + std::to_string(k) + suffix,
+                                        sizeof(MatchPush), 0, {}});
         d->weight = Pipeline(d->device, {"pnlm_weight" + qs + layer, sizeof(WeightPush), width, {}});
     }
     d->gather = Pipeline(d->device, {"pnlm_gather" + qs, sizeof(GatherPush), 0, {}});

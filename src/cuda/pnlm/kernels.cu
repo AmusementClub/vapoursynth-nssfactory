@@ -120,7 +120,11 @@ __global__ void __launch_bounds__(kThreads, MINB)
     match_kernel(PnlmPlane pl, int nx, int ny, Passes passes, unsigned long long* keys, int* counts, float* est) {
     constexpr int P = 2 * Q, A = P * P;
     constexpr int FS = MODE == 2 ? kSlots : 1;
-    __shared__ float part[2][kSide][kSide + 1];
+    // Short and fused lists keep the single-displacement schedule.
+    // On large B4/B6 lists, publish Q displacements in one barrier.
+    constexpr bool grouped = MODE == 1 && K > 15 && Q < 4;
+    constexpr int banks = grouped ? Q : 1;
+    __shared__ float part[2][banks][kSide][kSide + 1];
     __shared__ unsigned sxy[FS][K + 1];
     __shared__ float sw[FS][K + 1];
     __shared__ int sk[FS], sref[FS];
@@ -135,78 +139,121 @@ __global__ void __launch_bounds__(kThreads, MINB)
     const int by = pass.by_first + local / pass.blocks_x;
     const int x0 = pass.ox + Q * (kRefs * bx + tx);
     const int y0 = pass.oy + Q * (kRefs * by + ty);
-    const int max_x = pl.width - P, max_y = pl.height - P, last_row = pl.height - 1, last_col = pl.width - 1;
+    const int max_x = pl.width - P, max_y = pl.height - P, last_row = pl.height - 1;
     const int col = grid_index<Q>(x0, max_x, nx), row = grid_index<Q>(y0, max_y, ny);
     const int ref = row * nx + col;
     const bool live = tx < kRefs && ty < kRefs && col >= 0 && row >= 0;
     const int a = pl.a;
     const long long pitch = pl.pitch;
     const float* const center = pl.frames[pl.center];
-    int cols[Q];
-#pragma unroll
-    for (int c = 0; c < Q; ++c) cols[c] = min(max(x0 + c, 0), last_col);
+    // Every tile contributing to a valid patch lies fully in bounds.
+    // Clamp the tile origin once for the other lanes, whose loads must
+    // still be safe while they participate in the shared-memory barriers.
+    const int ref_x = min(max(x0, 0), pl.width - Q);
     float rq[Q][Q];
 #pragma unroll
     for (int r = 0; r < Q; ++r) {
         const long long at = min(max(y0 + r, 0), last_row) * pitch;
 #pragma unroll
-        for (int c = 0; c < Q; ++c) rq[r][c] = center[at + cols[c]];
+        for (int c = 0; c < Q; ++c) rq[r][c] = center[at + ref_x + c];
     }
     unsigned long long best[K];
 #pragma unroll
     for (int i = 0; i < K; ++i) best[i] = kEmpty;
     int buf = 0;
-    for (int t = 0; t < pl.count; ++t) {
+    // A key contains (t, y, x) after the SSD, so the visit order
+    // can tighten the rejection threshold without changing tie breaks.
+    for (int ti = 0; ti < pl.count; ++ti) {
+        const int t = K <= 15 ? ti : ti == 0 ? pl.center : ti <= pl.center ? ti - 1 : ti;
         const float* const plane = pl.frames[t];
         const bool other = t != pl.center;
         for (int dx = -a; dx <= a; ++dx) {
-            int xs[Q];
-#pragma unroll
-            for (int c = 0; c < Q; ++c) xs[c] = min(max(x0 + c + dx, 0), last_col);
+            const int candidate_x = min(max(x0 + dx, 0), pl.width - Q);
             // v[slot][column]: before phase s, row y0 + dy + k is in slot (s + 1 + k) % Q for k < Q - 1.
             float v[Q][Q];
 #pragma unroll
             for (int k = 0; k < Q - 1; ++k) {
                 const long long at = min(max(y0 - a + k, 0), last_row) * pitch;
 #pragma unroll
-                for (int c = 0; c < Q; ++c) v[k + 1][c] = plane[at + xs[c]];
+                for (int c = 0; c < Q; ++c) v[k + 1][c] = plane[at + candidate_x + c];
             }
             const int xc = x0 + dx;
             const bool col_ok = live && xc >= 0 && xc <= max_x;
-            int dy = -a;
-            while (dy <= a) {
+            if constexpr (grouped) {
+                for (int first = -a; first <= a; first += Q) {
 #pragma unroll
-                for (int s = 0; s < Q; ++s) {
-                    if (dy > a) break;  // uniform over the block
-                    const long long at = min(max(y0 + dy + Q - 1, 0), last_row) * pitch;
+                    for (int s = 0; s < Q; ++s) {
+                        const int dy = first + s;
+                        if (dy > a) break;  // uniform over the block
+                        const long long at = min(max(y0 + dy + Q - 1, 0), last_row) * pitch;
 #pragma unroll
-                    for (int c = 0; c < Q; ++c) v[s][c] = plane[at + xs[c]];
-                    float cs[Q];
+                        for (int c = 0; c < Q; ++c) v[s][c] = plane[at + candidate_x + c];
+                        float cs[Q];
 #pragma unroll
-                    for (int c = 0; c < Q; ++c) {
-                        float sum = 0.f;
+                        for (int c = 0; c < Q; ++c) {
+                            float sum = 0.f;
 #pragma unroll
-                        for (int r = 0; r < Q; ++r) {
-                            const float d = rq[r][c] - v[(s + 1 + r) % Q][c];
-                            sum = fmaf(d, d, sum);
+                            for (int r = 0; r < Q; ++r) {
+                                const float d = rq[r][c] - v[(s + 1 + r) % Q][c];
+                                sum = fmaf(d, d, sum);
+                            }
+                            cs[c] = sum;
                         }
-                        cs[c] = sum;
+                        part[buf][s][ty][tx] = nss::pnlm_columns<Q>(cs);
                     }
-                    part[buf][ty][tx] = nss::pnlm_columns<Q>(cs);
                     __syncthreads();
-                    const int yc = y0 + dy;
-                    if (col_ok && yc >= 0 && yc <= max_y && ((dx | dy) != 0 || other)) {
-                        const float sum = (part[buf][ty][tx] + part[buf][ty][tx + 1]) +
-                                          (part[buf][ty + 1][tx] + part[buf][ty + 1][tx + 1]);
-                        const unsigned long long key =
-                            static_cast<unsigned long long>(min(__float_as_uint(sum), kInfinity)) << 32 |
-                            nss::pnlm_pos(t, yc, xc);
-                        if (key < best[K - 1]) insert_sorted<K>(best, key);
+#pragma unroll
+                    for (int s = 0; s < Q; ++s) {
+                        const int dy = first + s;
+                        if (dy > a) break;
+                        const int yc = y0 + dy;
+                        if (col_ok && yc >= 0 && yc <= max_y && ((dx | dy) != 0 || other)) {
+                            const float sum = (part[buf][s][ty][tx] + part[buf][s][ty][tx + 1]) +
+                                              (part[buf][s][ty + 1][tx] + part[buf][s][ty + 1][tx + 1]);
+                            const unsigned long long key =
+                                static_cast<unsigned long long>(min(__float_as_uint(sum), kInfinity)) << 32 |
+                                nss::pnlm_pos(t, yc, xc);
+                            if (key < best[K - 1]) insert_sorted<K>(best, key);
+                        }
                     }
-                    // The other buffer is written next: the barrier above
-                    // ordered every read of it (two displacements ago) before.
                     buf ^= 1;
-                    ++dy;
+                }
+            } else {
+                int dy = -a;
+                while (dy <= a) {
+#pragma unroll
+                    for (int s = 0; s < Q; ++s) {
+                        if (dy > a) break;  // uniform over the block
+                        const long long at = min(max(y0 + dy + Q - 1, 0), last_row) * pitch;
+#pragma unroll
+                        for (int c = 0; c < Q; ++c) v[s][c] = plane[at + candidate_x + c];
+                        float cs[Q];
+#pragma unroll
+                        for (int c = 0; c < Q; ++c) {
+                            float sum = 0.f;
+#pragma unroll
+                            for (int r = 0; r < Q; ++r) {
+                                const float d = rq[r][c] - v[(s + 1 + r) % Q][c];
+                                sum = fmaf(d, d, sum);
+                            }
+                            cs[c] = sum;
+                        }
+                        part[buf][0][ty][tx] = nss::pnlm_columns<Q>(cs);
+                        __syncthreads();
+                        const int yc = y0 + dy;
+                        if (col_ok && yc >= 0 && yc <= max_y && ((dx | dy) != 0 || other)) {
+                            const float sum = (part[buf][0][ty][tx] + part[buf][0][ty][tx + 1]) +
+                                              (part[buf][0][ty + 1][tx] + part[buf][0][ty + 1][tx + 1]);
+                            const unsigned long long key =
+                                static_cast<unsigned long long>(min(__float_as_uint(sum), kInfinity)) << 32 |
+                                nss::pnlm_pos(t, yc, xc);
+                            if (key < best[K - 1]) insert_sorted<K>(best, key);
+                        }
+                        // The other buffer is written next: the barrier above
+                        // ordered every read of it (two displacements ago) before.
+                        buf ^= 1;
+                        ++dy;
+                    }
                 }
             }
         }
@@ -219,7 +266,7 @@ __global__ void __launch_bounds__(kThreads, MINB)
         int filled = 0;
 #pragma unroll
         for (int i = 0; i < K; ++i) {
-            if (i < group - 1 && best[i] != kEmpty) {  // K is group - 1 rounded up to 2^k - 1
+            if (i < group - 1 && best[i] != kEmpty) {  // K covers group - 1 entries
                 keys[base + 1 + i] = best[i];
                 ++filled;
             }
@@ -228,23 +275,22 @@ __global__ void __launch_bounds__(kThreads, MINB)
     } else {
         if (tx < kRefs && ty < kRefs) {
             const int slot = ty * kRefs + tx;
-            if (!live) {
-                sk[slot] = 0;
-            } else {
-                sref[slot] = ref;
-                sxy[slot][0] = nss::pnlm_pos(pl.center, y0, x0);
-                sw[slot][0] = 1.f;
-                int n = 1;
+            // A vectorized load in weigh() can span the unused tail of
+            // the last quad. Initialize that storage even for inactive
+            // references. Sorted nonempty keys form a contiguous prefix.
+            sref[slot] = live ? ref : 0;
+            sxy[slot][0] = live ? nss::pnlm_pos(pl.center, y0, x0) : 0u;
+            sw[slot][0] = live ? 1.f : 0.f;
+            int n = live ? 1 : 0;
 #pragma unroll
-                for (int i = 0; i < K; ++i) {
-                    if (i < group - 1 && best[i] != kEmpty) {
-                        sxy[slot][n] = static_cast<unsigned>(best[i]);
-                        sw[slot][n] = nss::pnlm_weight(__uint_as_float(static_cast<unsigned>(best[i] >> 32)), pl.scale);
-                        ++n;
-                    }
-                }
-                sk[slot] = n;
+            for (int i = 0; i < K; ++i) {
+                const bool take = live && i < group - 1 && best[i] != kEmpty;
+                sxy[slot][i + 1] = take ? static_cast<unsigned>(best[i]) : 0u;
+                sw[slot][i + 1] =
+                    take ? nss::pnlm_weight(__uint_as_float(static_cast<unsigned>(best[i] >> 32)), pl.scale) : 0.f;
+                n += int(take);
             }
+            sk[slot] = n;
         }
         __syncthreads();
         constexpr int L = nss::pnlm_lanes(A), SPW = 32 / L;
@@ -271,19 +317,22 @@ __global__ void __launch_bounds__(256) weight_kernel(PnlmPlane pl, int refs, con
     __shared__ float sw[R][nss::kPnlmMaxGroup];
     __shared__ int sk[R];
     const int tid = threadIdx.x, r0 = blockIdx.x * R, group = pl.group;
-    for (int j = tid; j < R * group; j += 256) {
-        const int s = j / group, i = j % group, ref = r0 + s;
-        if (ref >= refs) {
-            if (i == 0) sk[s] = 0;
-            continue;
-        }
-        const int k = counts[ref];
+    // Publish full rows here as well. Never fetch unfilled global
+    // keys, even when the last warp owns only a few references.
+    constexpr int stride = nss::kPnlmMaxGroup;
+    for (int j = tid; j < R * stride; j += 256) {
+        const int s = j / stride, i = j % stride, ref = r0 + s;
+        const int k = ref < refs ? counts[ref] : 0;
         if (i == 0) sk[s] = k;
         if (i < k) {
             const unsigned long long key = keys[static_cast<long long>(ref) * group + i];
             if constexpr (Q == 4) sxy[s][i] = patch_base(pl, static_cast<unsigned>(key));
             else sxy[s][i] = static_cast<unsigned>(key);
             sw[s][i] = i == 0 ? 1.f : nss::pnlm_weight(__uint_as_float(static_cast<unsigned>(key >> 32)), pl.scale);
+        } else {
+            if constexpr (Q == 4) sxy[s][i] = pl.frames[0];
+            else sxy[s][i] = 0u;
+            sw[s][i] = 0.f;
         }
     }
     __syncthreads();
@@ -356,10 +405,10 @@ __global__ void gather_kernel(const float* est, int nx, int ny, int width, int h
 template <int Q, int K, int MODE>
 void launch_match(const PnlmPlane& pl, int nx, int ny, unsigned long long* keys, int* counts, float* est,
                   cudaStream_t stream) {
-    // Small lists retain the measured residency targets. The 31-key list
-    // needs more registers: forcing three/four blocks spills its live state.
+    // Small lists retain the measured residency targets. Lists beyond 15 keys
+    // need more registers: forcing three/four blocks spills its live state.
     // Q4 and every fused shape keep their existing launch bound.
-    constexpr int MINB = MODE == 1 && K == 31 && Q < 4 ? 1 : (Q == 3 ? 3 : (Q == 2 && MODE == 1 ? 4 : 1));
+    constexpr int MINB = MODE == 1 && K > 15 && Q < 4 ? 1 : (Q == 3 ? 3 : (Q == 2 && MODE == 1 ? 4 : 1));
     const int max_x = pl.width - 2 * Q, max_y = pl.height - 2 * Q;
     const bool clamp_x = max_x % Q != 0, clamp_y = max_y % Q != 0;
     const int lattice_cols = clamp_x ? nx - 1 : nx;
@@ -395,10 +444,15 @@ void run_q(const PnlmPlane& pl, float* est, void* scratch, float* out, cudaStrea
     int* counts = keys ? reinterpret_cast<int*>(keys + static_cast<std::size_t>(refs) * pl.group) : nullptr;
     if (!keys) {
         if (pl.group <= 8) launch_match<Q, 7, 2>(pl, nx, ny, nullptr, nullptr, est, stream);
+        else if (pl.group <= 12) launch_match<Q, 11, 2>(pl, nx, ny, nullptr, nullptr, est, stream);
         else launch_match<Q, 15, 2>(pl, nx, ny, nullptr, nullptr, est, stream);
     } else {
         if (pl.group <= 8) launch_match<Q, 7, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        else if (pl.group <= 12) launch_match<Q, 11, 1>(pl, nx, ny, keys, counts, nullptr, stream);
         else if (pl.group <= 16) launch_match<Q, 15, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        else if (pl.group <= 20) launch_match<Q, 19, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        else if (pl.group <= 24) launch_match<Q, 23, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        else if (pl.group <= 28) launch_match<Q, 27, 1>(pl, nx, ny, keys, counts, nullptr, stream);
         else launch_match<Q, 31, 1>(pl, nx, ny, keys, counts, nullptr, stream);
         constexpr int R = 256 / nss::pnlm_lanes(4 * Q * Q);
         weight_kernel<Q><<<(refs + R - 1) / R, 256, 0, stream>>>(pl, refs, keys, counts, est);
