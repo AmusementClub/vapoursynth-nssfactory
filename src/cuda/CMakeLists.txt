@@ -138,6 +138,32 @@ set_source_files_properties(${NSS_CUDA_IEEE_SOURCES} PROPERTIES
 set_source_files_properties(${NSS_CUDA_EXACT_SOURCES} PROPERTIES
   COMPILE_OPTIONS "${NSS_CUDA_EXACT_OPTIONS}")
 
+# Opt in by real code-generation target. An sm_NN cubin and a compute_NN
+# fallback share the same __CUDA_ARCH__ pass, so tuning that pass would also
+# change the JIT input for unrelated GPUs. Keep the release images untouched.
+set(NSS_CUDA_BM3D_SPILL_ARCHS "" CACHE STRING "Experimental BM3D Wiener register tuning, native SM list")
+set(NSS_CUDA_NLM_SPILL_ARCHS "" CACHE STRING "Experimental NLM tile register tuning, native SM list")
+function(nss_cuda_spill_targets source setting)
+  set(targets "")
+  foreach(sm IN LISTS ${setting})
+    if(NOT sm MATCHES "^(75|80|86|87|89|90)$" OR NOT sm IN_LIST NSS_CUDA_CUBIN_ARCHS)
+      message(FATAL_ERROR "${setting}: '${sm}' must be a built native target from 75, 80, 86, 87, 89, 90")
+    endif()
+    if(sm IN_LIST NSS_CUDA_PTX_ARCHS)
+      message(FATAL_ERROR "${setting}: sm_${sm} shares compute_${sm} PTX. Use ${sm}-real without ${sm}-virtual for this experiment.")
+    endif()
+    list(APPEND targets "__CUDA_ARCH__==${sm}0")
+  endforeach()
+  if(targets)
+    list(REMOVE_DUPLICATES targets)
+    list(JOIN targets "||" condition)
+    set_property(SOURCE ${source} APPEND PROPERTY COMPILE_DEFINITIONS
+      "NSS_CUDA_TUNE_SPILLS=(${condition})")
+  endif()
+endfunction()
+nss_cuda_spill_targets(bm3d/kernels.cu NSS_CUDA_BM3D_SPILL_ARCHS)
+nss_cuda_spill_targets(nlm/kernels.cu NSS_CUDA_NLM_SPILL_ARCHS)
+
 # Capture the warp Wiener's compiler-specific rounding only for the tested
 # native image. A compute_120 PTX image would be indistinguishable from it
 # via cudaFuncAttributes after JIT on sm_120.

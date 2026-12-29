@@ -919,11 +919,22 @@ __device__ __forceinline__ void cooperative_basic_weights(float* tile, const int
     __syncthreads();
 }
 
-// Restrict the residency target to the 64-thread Wiener block. Even a
-// minimum of one can change register allocation for other shapes.
+// One gain vector per lane. This applies to both stores and every search,
+// stride and temporal mode using the 64-thread local-gain Wiener layout.
+// Its 8 KiB tile caps Turing at eight blocks. On larger SMs try ten to
+// relieve register pressure without dropping all the way to eight.
+#if defined(__CUDA_ARCH__) && defined(NSS_CUDA_TUNE_SPILLS) && NSS_CUDA_TUNE_SPILLS
+constexpr int kWienerMinBlocks = __CUDA_ARCH__ == 750 ? 8 : 10;
+#else
+constexpr int kWienerMinBlocks = 12;
+#endif
+
+// Even a minimum of one can change allocation for unrelated layouts.
 template <int B, int G, bool Wiener, bool Fused, bool WarpOrder>
 __global__ void __launch_bounds__(CooperativeLayout<B, G, Wiener, WarpOrder>::kThreads,
-                                  Wiener && B == 8 && G == 32 ? 12 : 0)
+                                  CooperativeLayout<B, G, Wiener, WarpOrder>::kLocalGains &&
+                                          CooperativeLayout<B, G, Wiener, WarpOrder>::kThreads == 64
+                                      ? kWienerMinBlocks : 0)
     cooperative_groups_kernel(Bm3dGroupArgs args) {
     static_assert(!Wiener || !WarpOrder, "warp Wiener keeps its original contraction boundaries");
     using Layout = CooperativeLayout<B, G, Wiener, WarpOrder>;

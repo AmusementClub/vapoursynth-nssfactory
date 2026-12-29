@@ -308,16 +308,19 @@ __device__ __forceinline__ void tile_weights(float* dm, float* hs, float* wt, co
     __syncthreads();
 }
 
+// The shared memory every supported device grants without asking.
+constexpr long long kTileSharedBytes = 48 * 1024;
+
 // Shared floats of a TW x TH tile: the distance map, its row sums and the
 // weights of the largest region (the tile and its mirror, |offset| = a); the
 // map and the row sums with rows of map_pitch floats (tile_weights).
-constexpr long long tile_floats(int tw, int th, int a, int s) {
+__host__ __device__ constexpr long long tile_floats(int tw, int th, int a, int s) {
     const long long rw = tw + a, rh = th + a, hp = map_pitch(tw + a), dp = hp + map_pitch(2 * s);
     return dp * (rh + 2LL * s) + hp * (rh + 2LL * s) + rw * rh;
 }
 // And of the windows of three frames (the centre and one pair) a tile reads:
 // its halo of a + s and the neighbours a further.
-constexpr long long window_floats(int tw, int th, int a, int s, int channels) {
+__host__ __device__ constexpr long long window_floats(int tw, int th, int a, int s, int channels) {
     return 3LL * channels * (tw + 4LL * a + 2 * s) * (th + 4LL * a + 2 * s);
 }
 
@@ -620,8 +623,23 @@ template <int TW, int TH, int PIX, int S, bool IMG, bool KEEP>
 __global__ void tile_kernel(NlmTileArgs a) {
     tile_body<TW, TH, PIX, S, IMG, KEEP>(a);
 }
+
+// Every legal search has a >= 1. If even one channel and the smallest
+// search use more than half of Turing's 64 KiB, a two-block register
+// limit cannot buy another resident block. Leave other layouts alone.
+template <int TW, int TH, int S, bool IMG, bool KEEP>
+__host__ __device__ constexpr int tile_min_blocks() {
+#if defined(NSS_CUDA_TUNE_SPILLS) && __CUDA_ARCH__ == 750 && NSS_CUDA_TUNE_SPILLS
+    if constexpr (IMG && !KEEP && S >= 0) {
+        constexpr auto bytes = (tile_floats(TW, TH, 1, S) + window_floats(TW, TH, 1, S, 1)) * sizeof(float);
+        if constexpr (bytes > 32 * 1024 && bytes <= kTileSharedBytes) return 1;
+    }
+#endif
+    return 2;
+}
+
 template <int TW, int TH, int PIX, int S, bool IMG, bool KEEP>
-__global__ void __launch_bounds__(TW * TH / PIX, 2) tile_kernel_two(NlmTileArgs a) {
+__global__ void __launch_bounds__(TW * TH / PIX, (tile_min_blocks<TW, TH, S, IMG, KEEP>())) tile_kernel_two(NlmTileArgs a) {
     tile_body<TW, TH, PIX, S, IMG, KEEP>(a);
 }
 template <int TW, int TH, int PIX, int S, bool IMG, bool KEEP>
@@ -644,8 +662,6 @@ __global__ void spatial_kernel(NlmTileArgs a) {
     tile_body<kTileWidth, kTileHeight, kTilePixels, 4, false, false, NlmTileMode::Generic, Channels>(a);
 }
 
-// The shared memory every supported device grants without asking.
-constexpr long long kTileSharedBytes = 48 * 1024;
 // Patch radii with a kernel of their own (the box sums unroll).
 constexpr int kTileFixedS = 8;
 constexpr int kLumaMaxS = 12;
@@ -788,9 +804,11 @@ __device__ __forceinline__ void paired_horizontal(const float* dm, float* hs, in
     horizontal_run<S, Width>(input, reinterpret_cast<float4*>(hs) + e * quads);
 }
 
-// Each thread owns its whole row and can replace the distance map in
-// place. The second half never reads the first sixteen outputs. Limit
-// the live tap vectors to one half at a time.
+template <int S, int PIX>
+constexpr int kPairedMinBlocks = PIX == 4 ? 2 : S == 9 ? 4 : 3;
+
+// A thread owns its whole row. Each run reads only its starting column
+// and those to its right, so the preceding writes cannot change its taps.
 template <int S, int Pitch>
 __device__ __forceinline__ void paired_wide_row(float* map, int tid) {
     constexpr int side = 32 + 2 * S;
@@ -798,7 +816,24 @@ __device__ __forceinline__ void paired_wide_row(float* map, int tid) {
     if (tid < 2 * side) {
         float4* row = reinterpret_cast<float4*>(map) + tid * (Pitch / 4);
 #pragma unroll 1
-        for (int x = 0; x < 8; x += 4) horizontal_run<S, 16>(row + x, row + x);
+        for (int x = 0; x < 8; x += 4) {
+#if defined(NSS_CUDA_TUNE_SPILLS) && __CUDA_ARCH__ >= 800 && NSS_CUDA_TUNE_SPILLS
+            // Four 128-thread blocks leave 128 registers per thread. Stage
+            // the original 16 outputs' taps once, then emit two short runs.
+            // Reading each half from the map would load the halo twice.
+            if constexpr (kPairedMinBlocks<S, 8> >= 4) {
+                constexpr int quads = (16 + 2 * S + 3) / 4;
+                float4 taps[quads];
+#pragma unroll
+                for (int j = 0; j < quads; ++j) taps[j] = row[x + j];
+#pragma unroll
+                for (int j = 0; j < 4; j += 2) horizontal_run<S, 8>(taps + j, row + x + j);
+            } else
+#endif
+            {
+                horizontal_run<S, 16>(row + x, row + x);
+            }
+        }
     }
 }
 
@@ -960,7 +995,7 @@ __device__ __forceinline__ void paired_border(const NlmTileArgs& a, int2 tile) {
 // D(next(p-a), center(p)) on p, so neither a shifted weight table nor a
 // separate pass for the symmetric displacement is needed.
 template <int S, bool Stage, bool Flexible, int PIX = 4>
-__global__ void __launch_bounds__(1024 / PIX, PIX == 4 ? 2 : S == 9 ? 4 : 3) temporal_luma_tile(const NlmTileArgs a) {
+__global__ void __launch_bounds__(1024 / PIX, (kPairedMinBlocks<S, PIX>)) temporal_luma_tile(const NlmTileArgs a) {
     static_assert(PIX == 4 || (PIX == 8 && !Stage && !Flexible));
     const int reach = a.a + S;
     const int2 tile = paired_tile(a.width, a.height, reach);

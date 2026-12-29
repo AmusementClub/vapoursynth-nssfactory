@@ -88,6 +88,16 @@ def check_border_map():
                         loaded = start + (length + 2 * radius + 3) // 4 * 4
                         assert loaded <= vector_end <= pitch
                         assert start + length + 2 * radius <= side
+                        if inplace:
+                            # The spill-tuned variant stages these same quads.
+                            # Both eight-output runs must fit the private copy
+                            # and must see original taps, including the overlap.
+                            staged = list(range(start, loaded))
+                            for offset in (0, 8):
+                                assert offset + (8 + 2 * radius + 3) // 4 * 4 <= len(staged)
+                                for col in range(offset, offset + 8):
+                                    taps = staged[col:col + 2 * radius + 1]
+                                    assert taps == list(range(start + col, start + col + 2 * radius + 1))
                     if inplace:
                         assert tid == y
                     for i in range(run):
