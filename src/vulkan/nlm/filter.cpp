@@ -875,12 +875,19 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         const bool pair_stage =
             paired && !d->rclip && !(native_pair && direct_pair) &&
             std::max(shared_maps, pair_maps + pair_images) * static_cast<long long>(sizeof(float)) <= tile_shared;
-        const long long paired_shared = std::max(shared_maps, pair_maps + (pair_stage ? pair_images : 0));
+        // The direct kernel can reuse its two padded maps when the
+        // border path also skips full-frame weight maps (paired.glsl).
+        const bool reuse_rows = skip_maps && !pair_stage && (d->s >= 9 || (d->s == 8 && !d->rclip));
+        const int row_pitch = map_pitch(kTileWidth + 2 * d->s) + (d->s == 8 ? 4 : 0);
+        const long long paired_shared = reuse_rows
+            ? 2LL * row_pitch * (d->tile_height + 2 * d->s)
+            : std::max(shared_maps, pair_maps + (pair_stage ? pair_images : 0));
         const bool windows = !compact && !spatial && d->s >= kTileWindowMinS &&
                              shared_all * static_cast<long long>(sizeof(float)) <= tile_shared;
         const int fixed = d->s <= kTileFixedS ? d->s : -1;
         const bool uint_uv = d->packed_uv && d->vi.format.sampleType == stInteger;
-        const std::string id = paired    ? "nlm_pairs_s" + std::to_string(d->s) + "_stage" + (pair_stage ? "1" : "0")
+        const std::string id = reuse_rows && d->s == 8 ? "nlm_pairs_s8_rows"
+                               : paired  ? "nlm_pairs_s" + std::to_string(d->s) + "_stage" + (pair_stage ? "1" : "0")
                                : spatial ? (compact ? "nlm_spatial_a2_s4_half" : "nlm_spatial_a2_s4")
                                : partial_gap ? "nlm_rgb28_partial"
                                : uint_uv     ? "nlm_uv28_u16"
@@ -889,7 +896,10 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                                                "_i" + (windows ? "1" : "0");
         std::vector<std::uint32_t> spec = constants(*d);
         spec.push_back(static_cast<std::uint32_t>(paired ? paired_shared : windows ? shared_all : shared_maps));
-        if (paired) spec.push_back(skip_maps ? 1u : 0u);
+        if (paired) {
+            spec.push_back(skip_maps ? 1u : 0u);
+            spec.push_back(d->rclip ? 1u : 0u);
+        }
         if (partial_gap) {
             spec.push_back(partial_gap);
             spec.push_back(static_cast<std::uint32_t>(maps_per_set[partial_gap - 1]));

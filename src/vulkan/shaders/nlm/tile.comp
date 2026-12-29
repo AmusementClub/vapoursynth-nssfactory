@@ -47,7 +47,10 @@
 #ifndef PAIR_STAGE
 #define PAIR_STAGE 0
 #endif
-#if PAIRED_LUMA
+#if PAIRED_LUMA && !PAIR_STAGE && S >= 8
+// Longer vertical windows share more taps across eight adjacent rows.
+#define PIX 8
+#elif PAIRED_LUMA
 #define PIX 4
 #else
 #define PIX 2
@@ -64,6 +67,7 @@ layout(constant_id = 3) const int SHARED_FLOATS = 1;
 
 #if PAIRED_LUMA
 layout(constant_id = 4) const int NO_WEIGHT_MAPS = 0;
+layout(constant_id = 5) const int HAS_GUIDE = 1;
 #else
 #define NO_WEIGHT_MAPS 0
 #endif
@@ -394,13 +398,40 @@ uint64_t save_map(int i) { return i == -1 ? pc.save1 : i == -2 ? pc.save2 : i ==
 
 #if PAIRED_LUMA
 #include "nlm/paired.glsl"
+
+// Give the clamped border workgroups low indices. The map-free path
+// requires reach <= 32 and at least one complete interior tile on
+// each axis. Top and bottom take the corners, then come the remaining
+// side columns and the interior. No execution order is required.
+ivec2 scheduled_tile(ivec2 src, int reach) {
+    const int nx = (pc.width + TW - 1) / TW;
+    const int ny = (pc.height + TH - 1) / TH;
+    const int inner_x = (pc.width - reach) / TW - 1;
+    const int inner_y = (pc.height - reach) / TH - 1;
+    const int columns = nx - inner_x, rows = ny - inner_y;
+    if (src.y < rows)
+        return ivec2(src.x, src.y == 0 ? 0 : src.y + inner_y);
+    const int index = (src.y - rows) * nx + src.x;
+    if (index < columns * inner_y) {
+        const int column = index / inner_y;
+        return ivec2(column == 0 ? 0 : column + inner_x, 1 + index - column * inner_y);
+    }
+    const int inside = index - columns * inner_y;
+    return ivec2(1 + inside % inner_x, 1 + inside / inner_x);
+}
 #endif
 
 void main() {
     const int tid = int(gl_LocalInvocationID.x);
     const int width = pc.width, height = pc.height, a = SPATIAL_A2 != 0 ? 2 : pc.a;
     const int s = S >= 0 ? S : pc.s;
+#if PAIRED_LUMA
+    ivec2 tile = ivec2(gl_WorkGroupID.xy);
+    if (NO_WEIGHT_MAPS != 0) tile = scheduled_tile(tile, a + s);
+    const int x0 = tile.x * TW, y0 = tile.y * TH;
+#else
     const int x0 = int(gl_WorkGroupID.x) * TW, y0 = int(gl_WorkGroupID.y) * TH;
+#endif
     const int x1 = min(x0 + TW, width) - 1, y1 = min(y0 + TH, height) - 1;
     const uint dm = 0u;
     const uint hs = dm + uint((map_pitch(TW + a) + map_pitch(2 * s)) * (TH + a + 2 * s));

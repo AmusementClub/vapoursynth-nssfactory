@@ -134,6 +134,7 @@ def main():
         ("luma paired s2", luma, dict(d=2, a=4, s=2, h=10.0)),
         ("luma paired s3", luma, dict(d=2, a=7, s=3, h=8.0, wref=0.5)),
         ("luma paired s4", luma, dict(d=3, a=5, s=4, h=10.0)),
+        ("luma paired s12", luma, dict(d=2, a=4, s=12, h=8.0)),
         ("luma maps tail", luma, dict(d=1, a=4, s=3, wmode=2, h=12.0)),
     ])
     if args.quick:
@@ -141,9 +142,27 @@ def main():
     # Three valid columns in the final 32-wide tile. Check both the
     # spatial and paired paths with the last four-way sum incomplete.
     clipped = make_clip(core, vs.GRAYS, 99, 83, 74, length=5)
+    clipped_guide = make_clip(core, vs.GRAYS, 99, 83, 75, length=5)
+    # Exactly one complete 32x32 interior tile at reach 7. Use different
+    # sources for the distance and the output on the direct path.
+    minimum = make_clip(core, vs.GRAYS, 71, 71, 76, length=5)
+    min_guide = make_clip(core, vs.GRAYS, 71, 71, 77, length=5)
     cases.extend([
         ("clipped spatial rows", clipped, dict(d=0, a=5, s=3, h=5.0)),
         ("clipped paired rows", clipped, dict(d=2, a=4, s=3, h=5.0)),
+        # Reuse only unguided samples. A distinct guide must never enter
+        # the weighted output, even when mirrored rows repeat at the edge.
+        ("clipped paired direct", clipped, dict(d=2, a=5, s=8, h=12.0)),
+        ("clipped wide horizontal sums", clipped, dict(d=1, a=5, s=9, h=12.0)),
+        ("clipped paired guide", clipped, dict(d=2, a=5, s=8, h=12.0, rclip=clipped_guide)),
+        # Direct border reads include a partial row of cached centers.
+        ("clipped center spatial", clipped, dict(d=0, a=5, s=10, h=12.0, wref=0.5)),
+        ("clipped center guide", clipped, dict(d=1, a=5, s=11, h=12.0, rclip=clipped_guide)),
+        ("clipped center bisquare", clipped, dict(d=2, a=5, s=12, h=20.0, wmode=3, rclip=clipped_guide)),
+        ("clipped guided s4", clipped, dict(d=2, a=7, s=4, h=12.0, rclip=clipped_guide)),
+        ("minimum guided s3", minimum, dict(d=2, a=4, s=3, h=12.0, rclip=min_guide)),
+        ("minimum staged s4", minimum, dict(d=2, a=3, s=4, h=12.0)),
+        ("minimum guided s1", minimum, dict(d=2, a=6, s=1, h=20.0, wmode=2, rclip=min_guide)),
     ])
     failures, worst, count = [], float("inf"), 0
     for label, clip, kw in cases:

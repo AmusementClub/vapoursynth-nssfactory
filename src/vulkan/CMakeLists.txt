@@ -77,6 +77,8 @@ foreach(_nss_s RANGE -1 8)
   endforeach()
 endforeach()
 # Paired luma, direct or two-neighbour LDS staging. Wave-size neutral.
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_pairs_s8_rows nlm/tile.comp
+                  DEFINES S=8 IMG=0 PAIRED_LUMA=1 PAIR_STAGE=0 PAIR_WIDE=1)
 foreach(_nss_s RANGE 1 12)
   foreach(_nss_stage 0 1)
     nss_vk_add_shader(NSS_VK_SPIRV_SOURCES nlm_pairs_s${_nss_s}_stage${_nss_stage} nlm/tile.comp
