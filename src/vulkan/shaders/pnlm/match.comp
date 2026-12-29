@@ -34,7 +34,10 @@
 
 layout(local_size_x = 256) in;
 
-shared float part[2][Q][SIDE][SIDE + 1];
+// Short 4x4 patches can publish several complete turns of the row ring
+// per barrier. Keep the fused shader's shared-memory footprint unchanged.
+const int kSteps = Q == 2 && MODE == 1 && K >= 15 ? (K == 31 ? 3 : 2) * Q : Q;
+shared float part[2][kSteps][SIDE][SIDE + 1];
 #if MODE == 2
 shared uint sxy[SLOTS][K + 1];
 shared float sw[SLOTS][K + 1];
@@ -127,14 +130,13 @@ void main() {
             }
             const int xc = x0 + dx;
             const bool col_ok = live && xc >= 0 && xc <= max_x;
-            // A full turn of the row ring produces Q independent quarter
-            // sums. Publish them together, then insert keys in dy order.
-            for (int first = -a; first <= a; first += Q) {
-                [[unroll]] for (int s = 0; s < Q; ++s) {
+            // Publish the quarter sums together, then insert in dy order.
+            for (int first = -a; first <= a; first += kSteps) {
+                [[unroll]] for (int s = 0; s < kSteps; ++s) {
                     const int dy = first + s;
                     if (dy <= a) {
                         const int at = min(max(y0 + dy + Q - 1, 0), last_row) * pitch;
-                        [[unroll]] for (int c = 0; c < Q; ++c) v[s][c] = plane.v[at + xs[c]];
+                        [[unroll]] for (int c = 0; c < Q; ++c) v[s % Q][c] = plane.v[at + xs[c]];
                         float cs[Q];
                         [[unroll]] for (int c = 0; c < Q; ++c) {
                             precise float sum = 0.0;
@@ -150,7 +152,7 @@ void main() {
                 }
                 memoryBarrierShared();
                 barrier();
-                [[unroll]] for (int s = 0; s < Q; ++s) {
+                [[unroll]] for (int s = 0; s < kSteps; ++s) {
                     const int dy = first + s;
                     if (dy <= a) {
                         const int yc = y0 + dy;
@@ -159,12 +161,22 @@ void main() {
                                                 (part[buf][s][ty + 1][tx] + part[buf][s][ty + 1][tx + 1]);
                             const uint64_t key = uint64_t(min(floatBitsToUint(sum), kInfinity)) << 32 |
                                                  uint64_t(pnlm_pos(t, yc, xc));
+                            // Insert from the high end. A key that cannot improve the last
+                            // slot of a sorted prefix cannot change any earlier slot either.
+                            // Keep the complete time and position tie-break throughout.
+                            const int span = K > 15 ? 16 : K == 15 && MODE == 1 ? 8 : K;
                             if (key < best[K - 1]) {
-                                // Insertion into the sorted list (nss_cuda's insert_sorted).
-                                [[unroll]] for (int i = K - 1; i > 0; --i) {
-                                    best[i] = key < best[i - 1] ? best[i - 1] : (key < best[i] ? key : best[i]);
+                                [[unroll]] for (int end = K; end > 0; end -= span) {
+                                    if (end == K || key < best[end - 1]) {
+                                        [[unroll]] for (int j = 0; j < span; ++j) {
+                                            const int i = end - 1 - j;
+                                            if (i > 0)
+                                                best[i] = key < best[i - 1] ? best[i - 1] : (key < best[i] ? key : best[i]);
+                                            else if (i == 0)
+                                                best[0] = key < best[0] ? key : best[0];
+                                        }
+                                    }
                                 }
-                                best[0] = key < best[0] ? key : best[0];
                             }
                         }
                     }

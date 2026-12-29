@@ -554,7 +554,11 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         const char* suffix = short_list && k == 31 ? "_m1_center" : "_m1";
         d->match = Pipeline(d->device, {"pnlm_match" + qs + "_k" + std::to_string(k) + suffix,
                                         sizeof(MatchPush), 0, {}});
-        d->weight = Pipeline(d->device, {"pnlm_weight" + qs + layer, sizeof(WeightPush), width, {}});
+        if (!emulate && q == 2 && k <= 11)
+            d->weight = Pipeline(d->device, {"pnlm_weight_q2_short_n", sizeof(WeightPush), width, {}});
+        else
+            d->weight = Pipeline(d->device, {"pnlm_weight" + qs + layer, sizeof(WeightPush), width,
+                                             {static_cast<std::uint32_t>(d->group)}});
     }
     d->gather = Pipeline(d->device, {"pnlm_gather" + qs, sizeof(GatherPush), 0, {}});
     d->window.store = PlaneStore(d->device, frame_bytes(*d), static_cast<int>(cached), d->budget,

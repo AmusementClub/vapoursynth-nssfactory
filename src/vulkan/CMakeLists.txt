@@ -378,6 +378,8 @@ endforeach()
 # itself (m2: K = 7, 15, q = 2 only: pnlm/filter.cpp vk_fused; native n and
 # emulated e warp layers), the key path's
 # weighting (n, e) and the gather. WARP_L: nss::pnlm_lanes of the patch area.
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES pnlm_weight_q2_short_n pnlm/weight.comp
+                  DEFINES Q=2 WARP_L=16 WARP_EMULATED=0 PNLM_SHORT=1)
 foreach(_nss_q 2 3 4)
   if(_nss_q EQUAL 2)
     set(_nss_l 16)

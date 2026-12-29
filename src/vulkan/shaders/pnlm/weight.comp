@@ -16,10 +16,13 @@
 #define MAX_GROUP 32
 
 layout(local_size_x = 256) in;
+#ifndef PNLM_SHORT
+layout(constant_id = 0) const int GROUP_SIZE = MAX_GROUP;
+#endif
 
-// A 32-lane reference reuses one resolved patch address across all lanes.
-// Keep the smaller packed positions for the 16-lane and emulated paths.
-#if Q >= 3 && !WARP_EMULATED
+// Resolve each patch address once for the whole native segment.
+// Short 4x4 lists and the emulated layer retain packed positions.
+#if !WARP_EMULATED && !defined(PNLM_SHORT)
 #define PNLM_PATCH_ADDRESS
 shared uint64_t patch_base[R][MAX_GROUP];
 #else
@@ -40,7 +43,11 @@ layout(push_constant) uniform Push {
 
 void main() {
     Params pr = pc.params;
+#ifdef PNLM_SHORT
     const int tid = int(gl_LocalInvocationIndex), r0 = w_workgroup() * R, group = pr.group;
+#else
+    const int tid = int(gl_LocalInvocationIndex), r0 = w_workgroup() * R, group = GROUP_SIZE;
+#endif
     for (int j = tid; j < R * group; j += 256) {
         const int s = j / group, i = j % group, ref = r0 + s;
         if (ref >= pc.refs) {

@@ -110,7 +110,15 @@ def main():
     worst = float("inf")
     for i, (fmt, w, h, sigma, sig) in enumerate(clips):
         src = make_clip(core, fmt, w, h, 200 + i, sigma, length)
-        for kw in settings:
+        # Cover the segmented list boundaries, a truncated displacement
+        # batch, and the clamped rows of the odd-sized luma grid.
+        extra = []
+        if not args.quick and fmt == vs.GRAYS and w >= 128:
+            extra = [dict(block_size=b, group_size=g, a=7, d=1)
+                     for b in (4, 6) for g in (16, 17, 24, 32)]
+            extra.extend([dict(block_size=4, group_size=17, a=4, d=1),
+                          dict(block_size=4, group_size=32, a=10, d=2)])
+        for kw in settings + extra:
             kw = dict(kw, sigma=sig if sig is not None else sigma)
             cpu = core.nss.PNLM(src, **kw)
             one = core.nss_vk.PNLM(src, num_streams=1, device_id=args.device, **kw)
