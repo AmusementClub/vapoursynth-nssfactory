@@ -315,7 +315,7 @@ nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_spatial_b8_g8 bm3d/group_warp.comp L
                   DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 SPATIAL_BM3D=1 TOP7_SIDE=19 NY=4)
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_predict_b8_g8 bm3d/group_warp.comp LIGHT
                   DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 JOINT_BM3D=1)
-# Dedicated B16/G32 Basic CTA, including 32 KiB shared-memory devices.
+# Dedicated B16/G32 stages, including 32 KiB shared-memory devices.
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_large_b16_g32_h bm3d/group_large_basic.comp LIGHT
                   DEFINES B=16 G=32 WIENER=0)
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_large_b16_g32_w bm3d/group_large_wiener.comp LIGHT
@@ -335,6 +335,12 @@ foreach(_nss_b 1 2 4 8 12 16 32)
       if(_nss_shape IN_LIST _nss_bm3d_warp OR (_nss_shape IN_LIST _nss_bm3d_warp_hard AND NOT _nss_w))
         set(_nss_warp ON)
       endif()
+      # Retain the warp variants for devices not using group_coop.comp.
+      if(_nss_shape EQUAL 1616 OR (_nss_w AND (_nss_shape EQUAL 1608 OR _nss_shape EQUAL 816))
+         OR (NOT _nss_w AND _nss_shape EQUAL 832))
+        nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_coop_b${_nss_b}_g${_nss_g}_${_nss_stage} bm3d/group_coop.comp
+                          LIGHT DEFINES B=${_nss_b} G=${_nss_g} WIENER=${_nss_w})
+      endif()
       if(_nss_warp)
         foreach(_nss_emu 0 1)
           if(_nss_emu)
@@ -343,7 +349,7 @@ foreach(_nss_b 1 2 4 8 12 16 32)
             set(_nss_layer n)
           endif()
           # Block 16 / group 16 Wiener: only the gains in device scratch
-          # (bm3d/kernels.cpp warp_gains_global, on every device).
+          # (bm3d/kernels.cpp warp_gains_global, fallback only).
           if(NOT (_nss_shape EQUAL 1616 AND _nss_w))
             nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_warp_b${_nss_b}_g${_nss_g}_${_nss_stage}_${_nss_layer}
                               bm3d/group_warp.comp LIGHT
@@ -356,7 +362,11 @@ foreach(_nss_b 1 2 4 8 12 16 32)
         endforeach()
       endif()
       # The block kernel for every shape the warp kernel does not serve.
-      if(NOT _nss_warp)
+      if(_nss_shape EQUAL 832 AND _nss_w)
+        # One 8 KiB cube, no warp-size requirement or external scratch.
+        nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_shape_b8_g32_w bm3d/group_large_wiener.comp LIGHT
+                          DEFINES B=8 G=32 WIENER=1)
+      elseif(NOT _nss_warp)
         nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_shape_b${_nss_b}_g${_nss_g}_${_nss_stage} bm3d/group_shape.comp
                           LIGHT DEFINES B=${_nss_b} G=${_nss_g} WIENER=${_nss_w})
       endif()

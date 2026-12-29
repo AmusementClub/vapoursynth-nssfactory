@@ -38,11 +38,12 @@ struct Bm3dGroupArgs {
     int group = 0;
     float sigma = 0.f;  // effective (profile-scaled)
     FixedTarget fused{};
+    int step = 0;  // raster step, zero keeps the dense-grid policy
 };
 
 // Floats of scratch per group (0 for the shapes that keep their cubes on chip)
-// on a device with `shared` bytes of shared memory a workgroup.
-std::size_t bm3d_scratch_floats(int block, int group, bool wiener, std::uint32_t shared);
+// under the same dispatch policy as Bm3dKernels::filter.
+std::size_t bm3d_scratch_floats(int block, int group, bool wiener, const DeviceCaps& caps, int step = 0);
 
 class Bm3dKernels {
 public:
@@ -52,7 +53,7 @@ public:
     // 12, 16, 32 and groups 1, 2, 4, ..., 64).
     static bool supports(int block, int group);
     // Creates the pipeline of a shape and stage (at filter creation).
-    void prepare(int block, int group, bool wiener);
+    void prepare(int block, int group, bool wiener, int step);
     // Records the filtering of args.batch groups into `commands` (compute).
     void spatial(VkCommandBuffer commands, const Bm3dGroupArgs& args, VkDeviceAddress source,
                  int nx, int height, int begin);
@@ -65,12 +66,12 @@ public:
     // batches take the multi-row dispatch.
     void limit_groups_x(std::uint32_t x) noexcept { max_groups_x_ = x; }
     // Whether the warp kernel (else the block kernel) serves a shape and stage
-    // on a device with `shared` bytes of shared memory a workgroup.
-    static bool warp_kernel(int block, int group, bool wiener, std::uint32_t shared);
+    // for a given device.
+    static bool warp_kernel(int block, int group, bool wiener, const DeviceCaps& caps, int step = 0);
     const Device& device() const noexcept { return *device_; }
 
 private:
-    const Pipeline& pipeline(int block, int group, bool wiener, bool& warp);
+    const Pipeline& pipeline(int block, int group, bool wiener, int step, bool& warp);
 
     std::shared_ptr<Device> device_;
     bool force_emulation_ = false;

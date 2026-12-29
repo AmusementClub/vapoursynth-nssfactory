@@ -118,7 +118,7 @@ std::vector<float> gpu_result(const std::shared_ptr<Device>& device, Bm3dKernels
     d_matches.write(matches.data(), 0, matches.size() * sizeof(DeviceMatch));
     UploadPlane d_counts(device, counts.size() * sizeof(int), 1);
     d_counts.write(counts.data(), 0, counts.size() * sizeof(int));
-    const std::size_t scratch_floats = bm3d_scratch_floats(c.block, c.group, c.wiener, kernels.device().caps().shared_memory);
+    const std::size_t scratch_floats = bm3d_scratch_floats(c.block, c.group, c.wiener, kernels.device().caps(), c.step);
     Buffer scratch(device, std::max<std::size_t>(4, scratch_floats * batch * sizeof(float)), Memory::Device);
     Buffer num(device, floats * 8, Memory::Device), den(device, floats * 8, Memory::Device);
     Buffer rows(device, floats * 8, Memory::Device);
@@ -139,6 +139,7 @@ std::vector<float> gpu_result(const std::shared_ptr<Device>& device, Bm3dKernels
     args.pitch = c.width;
     args.block = c.block;
     args.group = c.group;
+    args.step = c.step;
     args.sigma = sigma;
     args.fused.num = num.address();
     args.fused.den = den.address();
@@ -202,8 +203,7 @@ void run_case(const std::shared_ptr<Device>& device, Bm3dKernels& kernels, const
     double worst = 0.0;
     for (std::size_t i = 0; i < want.size(); ++i) worst = std::max(worst, std::fabs(static_cast<double>(want[i]) - got[0][i]));
     CHECK(db >= 75.0, "%s: PSNR against the CPU %.1f dB (max abs %.3g)", label, db, worst);
-    const auto shared = kernels.device().caps().shared_memory;
-    const bool warp = Bm3dKernels::warp_kernel(c.block, c.group, c.wiener, shared);
+    const bool warp = Bm3dKernels::warp_kernel(c.block, c.group, c.wiener, kernels.device().caps(), c.step);
     const char* path = warp ? (c.wiener && c.block == 16 && c.group == 16 ? "warp-gg" : "warp") : "block";
     std::printf("%-34s %-9s PSNR %6.1f dB, max abs %.3g\n", label, path, db, worst);
 }
@@ -232,12 +232,31 @@ int main(int argc, char** argv) {
     std::shared_ptr<Device> device = Device::open(index, argc > 1);
     Bm3dKernels kernels(device);
     const Aggregator aggregator(device);
-    // Block 16 / group 16 Wiener: the warp kernel with its gains in scratch
-    // (one cube a group) on 48 and 32 KiB devices; the hard stage none.
+    // Planning must select the same scratch layout as the shader.
     for (const std::uint32_t kib : {32u, 48u}) {
-        CHECK(Bm3dKernels::warp_kernel(16, 16, true, kib * 1024u), "16 / 16 Wiener on the warp kernel at %u KiB", kib);
-        CHECK(bm3d_scratch_floats(16, 16, true, kib * 1024u) == 16u * 16u * 16u, "16 / 16 Wiener gains scratch at %u KiB", kib);
-        CHECK(bm3d_scratch_floats(16, 16, false, kib * 1024u) == 0, "16 / 16 hard stage without scratch at %u KiB", kib);
+        DeviceCaps caps{};
+        caps.shared_memory = kib * 1024u;
+        caps.max_workgroup_invocations = 256;
+        CHECK(bm3d_scratch_floats(16, 32, true, caps) == 0, "16 / 32 local Wiener gains at %u KiB", kib);
+        CHECK(!Bm3dKernels::warp_kernel(8, 32, true, caps), "8 / 32 Wiener block kernel at %u KiB", kib);
+        CHECK(bm3d_scratch_floats(8, 32, true, caps) == 0, "8 / 32 local Wiener gains at %u KiB", kib);
+        CHECK(Bm3dKernels::warp_kernel(16, 16, true, caps), "16 / 16 Wiener fallback at %u KiB", kib);
+        CHECK(bm3d_scratch_floats(16, 16, true, caps) == 4096, "16 / 16 fallback scratch at %u KiB", kib);
+        CHECK(bm3d_scratch_floats(16, 16, false, caps) == 0, "16 / 16 Basic scratch at %u KiB", kib);
+        CHECK(Bm3dKernels::warp_kernel(8, 32, false, caps, 4), "8 / 32 portable Basic at %u KiB", kib);
+        caps.vendor_id = 0x10de;
+        CHECK(!Bm3dKernels::warp_kernel(16, 16, false, caps), "16 / 16 cooperative Basic at %u KiB", kib);
+        CHECK(!Bm3dKernels::warp_kernel(16, 16, true, caps), "16 / 16 cooperative Wiener at %u KiB", kib);
+        CHECK(bm3d_scratch_floats(16, 16, true, caps) == 0, "16 / 16 local Wiener gains at %u KiB", kib);
+        CHECK(Bm3dKernels::warp_kernel(16, 8, false, caps), "16 / 8 Basic stays on warp at %u KiB", kib);
+        CHECK(Bm3dKernels::warp_kernel(8, 16, false, caps), "8 / 16 Basic stays on warp at %u KiB", kib);
+        CHECK(Bm3dKernels::warp_kernel(8, 32, false, caps, 3), "8 / 32 dense Basic at %u KiB", kib);
+        CHECK(!Bm3dKernels::warp_kernel(8, 32, false, caps, 4), "8 / 32 cooperative Basic at %u KiB", kib);
+        CHECK(bm3d_scratch_floats(8, 32, false, caps, 4) == 0, "8 / 32 Basic scratch at %u KiB", kib);
+        caps.max_workgroup_invocations = 32;
+        CHECK(Bm3dKernels::warp_kernel(8, 32, false, caps, 4), "8 / 32 small workgroup fallback at %u KiB", kib);
+        caps.max_workgroup_invocations = 128;
+        CHECK(bm3d_scratch_floats(16, 16, true, caps) == 4096, "16 / 16 small workgroup fallback at %u KiB", kib);
     }
     for (const bool wiener : {false, true}) {
         for (const int block : {1, 2, 4, 8, 12, 16, 32}) {
@@ -248,6 +267,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+    for (const int step : {2, 3, 4, 5, 8})
+        run_case(device, kernels, aggregator, Case{83, 87, 8, 32, step, 9, false});
     std::printf("vk bm3d: %d failures\n", failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

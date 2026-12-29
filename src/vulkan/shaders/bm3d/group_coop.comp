@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// One workgroup per BM3D group. Keep group_warp's column DCT, group
+// Haar, row DCT and its per-lane weight accumulation in the same order.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#if G == 32
+#if WIENER || B != 8
+#error Only 8x8 Basic uses cooperative G32
+#endif
+#elif !(B == 16 && G == 16) && !(WIENER && ((B == 16 && G == 8) || (B == 8 && G == 16)))
+#error Unsupported cooperative BM3D shape
+#endif
+#include "bm3d/common.glsl"
+
+#if G == 32
+#define THREADS 64
+#else
+#define THREADS (B * G)
+#endif
+layout(local_size_x = THREADS) in;
+shared float cube[B * B * G];
+#if G == 32
+shared uint retained;
+#else
+shared float partial[THREADS];
+#endif
+
+// Skew the low column bits by the row, and the remaining bank bits
+// by the patch. Reads along both axes then spread across the banks.
+int position(int p, int y, int x) {
+    return (p * B * B + y * B + x) ^ ((p % (32 / B)) * B + y);
+}
+
+void transform_group(int tid, bool inverse) {
+    [[unroll]] for (int line = tid; line < B * B; line += THREADS) {
+        const int y = line / B, x = line % B;
+        precise float values[G];
+        [[unroll]] for (int i = 0; i < G; ++i) values[i] = cube[position(i, y, x)];
+        HAAR_LINE(G)(values, inverse);
+        [[unroll]] for (int i = 0; i < G; ++i) cube[position(i, y, x)] = values[i];
+    }
+    barrier();
+}
+
+void read_column(uint64_t table, int group, int count, int tid) {
+    const int p = tid / B, x = tid % B;
+    const Match m = Matches(pc.matches).m[group * G + (p < count ? p : 0)];
+    const uint64_t base = plane_base(table, m.t);
+    const int start = m.y * pc.pitch + m.x + x;
+    precise float column[B];
+    [[unroll]] for (int y = 0; y < B; ++y)
+        column[y] = p < count ? Plane(base).v[start + y * pc.pitch] : 0.0f;
+    DCT_LINE(B)(column, false);
+    [[unroll]] for (int y = 0; y < B; ++y) cube[position(p, y, x)] = column[y];
+#if G != 32
+    barrier();
+    transform_group(tid, false);
+#endif
+}
+
+void read_row(int p, int y, precise out float row[B]) {
+    [[unroll]] for (int x = 0; x < B; ++x) row[x] = cube[position(p, y, x)];
+    DCT_LINE(B)(row, false);
+}
+
+#if G == 32
+void main() {
+    const int group = int(gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x);
+    if (group >= pc.batch) return;
+    const int tid = int(gl_LocalInvocationID.x);
+    const int count = min(Counts(pc.counts).c[group], G);
+    // One invocation per group transform. Each also owns four lines.
+    const int sub = tid % B;
+    if (tid == 0) retained = 0u;
+    [[unroll]] for (int line = tid; line < G * B; line += THREADS)
+        read_column(pc.src, group, count, line);
+    barrier();
+    transform_group(tid, false);
+    const float threshold = kScale * kHardLambda * pc.sigma;
+    int kept = 0;
+    [[unroll]] for (int line = tid; line < G * B; line += THREADS) {
+        const int p = line / B;
+        precise float row[B];
+        read_row(p, sub, row);
+        [[unroll]] for (int x = 0; x < B; ++x) {
+            const bool keep = (line == 0 && x == 0) || !(abs(row[x]) < threshold);
+            kept += keep ? 1 : 0;
+            row[x] = keep ? row[x] : 0.0f;
+        }
+        DCT_LINE(B)(row, true);
+        [[unroll]] for (int x = 0; x < B; ++x) cube[position(p, sub, x)] = row[x];
+    }
+    // Integer count, at most 2048. The barrier also publishes all rows.
+    atomicAdd(retained, uint(kept));
+    barrier();
+    const float weight = 1.0f / max(float(retained), 1.0f);
+    transform_group(tid, true);
+    [[unroll]] for (int line = tid; line < G * B; line += THREADS) {
+        const int p = line / B;
+        if (p >= count) continue;
+        const Match m = Matches(pc.matches).m[group * G + p];
+        const int slice = fixed_slice(pc.fused, m.t);
+        if (slice < 0) continue;
+        const int64_t at = int64_t(slice) * pc.fused.slice_step + int64_t(m.y) * pc.fused.pitch + m.x + sub;
+        const uint64_t num = pc.fused.num + uint64_t(at) * 8ul;
+        precise float column[B];
+        [[unroll]] for (int y = 0; y < B; ++y) column[y] = cube[position(p, y, sub)];
+        DCT_LINE(B)(column, true);
+        [[unroll]] for (int y = 0; y < B; ++y)
+            fixed_add(num, int64_t(y * pc.fused.pitch), weight * (column[y] * kUnscale));
+        if (sub == 0) fixed_add(pc.fused.den, at, weight);
+    }
+}
+#else
+void main() {
+    const int group = int(gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x);
+    if (group >= pc.batch) return;
+    const int tid = int(gl_LocalInvocationID.x);
+    const int p = tid / B, sub = tid % B;
+    const int count = min(Counts(pc.counts).c[group], G);
+    precise float row[B];
+#if WIENER
+    read_column(pc.ref, group, count, tid);
+    read_row(p, sub, row);
+    const float sig2 = kScale * kScale * pc.sigma * pc.sigma;
+    float gains[B];
+    [[unroll]] for (int x = 0; x < B; ++x) {
+        precise float q = row[x] * row[x];
+        const float w = (tid == 0 && x == 0) ? 1.0f : q + sig2 > 0.0f ? q / (q + sig2) : 0.0f;
+        gains[x] = w;
+        cube[position(p, sub, x)] = w;
+    }
+    barrier();
+    // Lane y in the original warp walked all (patch, x) in that order.
+    if (tid < B) {
+        precise float sum = 0.0f;
+        [[unroll]] for (int i = 0; i < G * B; ++i) {
+            const float w = cube[position(i / B, tid, i % B)];
+            sum = fma(w, w, sum);
+        }
+        partial[tid] = sum;
+    }
+    barrier();
+    // Pair adjacent values first, as in group_total_f.
+    [[unroll]] for (int step = 1; step < B; step *= 2) {
+        if (tid < B && (tid & (2 * step - 1)) == 0) partial[tid] += partial[tid + step];
+        barrier();
+    }
+    const float weight = 1.0f / max(partial[0], 1e-12f);
+    read_column(pc.src, group, count, tid);
+    read_row(p, sub, row);
+    [[unroll]] for (int x = 0; x < B; ++x) row[x] *= gains[x];
+#else
+    read_column(pc.src, group, count, tid);
+    read_row(p, sub, row);
+    const float threshold = kScale * kHardLambda * pc.sigma;
+    int kept = 0;
+    [[unroll]] for (int x = 0; x < B; ++x) {
+        const bool keep = (tid == 0 && x == 0) || !(abs(row[x]) < threshold);
+        kept += keep ? 1 : 0;
+        row[x] = keep ? row[x] : 0.0f;
+    }
+    partial[tid] = float(kept);
+    barrier();
+    [[unroll]] for (int step = THREADS / 2; step > 0; step /= 2) {
+        if (tid < step) partial[tid] += partial[tid + step];
+        barrier();
+    }
+    const float weight = 1.0f / max(partial[0], 1.0f);
+#endif
+    DCT_LINE(B)(row, true);
+    [[unroll]] for (int x = 0; x < B; ++x) cube[position(p, sub, x)] = row[x];
+    barrier();
+    transform_group(tid, true);
+    // Short groups are zero-padded through the transforms. Suppress
+    // their writes only after the last workgroup barrier.
+    if (p >= count) return;
+    const Match match = Matches(pc.matches).m[group * G + p];
+    const int slice = fixed_slice(pc.fused, match.t);
+    if (slice < 0) return;
+    precise float column[B];
+    [[unroll]] for (int y = 0; y < B; ++y) column[y] = cube[position(p, y, sub)];
+    DCT_LINE(B)(column, true);
+    const int64_t at = int64_t(slice) * pc.fused.slice_step + int64_t(match.y) * pc.fused.pitch + match.x + sub;
+    [[unroll]] for (int y = 0; y < B; ++y)
+        fixed_add(pc.fused.num, at + int64_t(y) * pc.fused.pitch, weight * (column[y] * kUnscale));
+    if (sub == 0) fixed_add(pc.fused.den, at, weight);
+}
+#endif

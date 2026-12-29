@@ -70,6 +70,12 @@ def main():
     basics = ({}, dict(sigma_basic=14), dict(block_size_basic=4), dict(group_size_basic=16),
               dict(sigma_basic=[12, 0, 9], block_size_basic=16, group_size_basic=4))
     shapes = ({}, dict(block_size=4, block_step=3), dict(block_size=16, group_size=32, block_step=8, bm_range=5))
+    if ns in ("nss_cuda", "nss_vk"):
+        # Cross the cooperative Wiener dispatch with a shorter Basic
+        # group and a clipped search that cannot fill the final group.
+        shapes += (dict(block_size=16, group_size=16, block_step=4, bm_range=1),
+                   dict(block_size=16, group_size=8, block_step=4, bm_range=5),
+                   dict(block_size=8, group_size=16, block_step=4, bm_range=5))
     for fmt, extras in ((vs.GRAYS, ({},)), (vs.YUV420PS, ({}, dict(sigma=[10, 0, 6]))),
                         (vs.YUV444PS, (dict(chroma=1), dict(chroma=1, sigma=[0, 10, 10])))):
         src = clip(fmt)

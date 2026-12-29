@@ -81,8 +81,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     config.two_stage = p.final;
     config.column_match = true;
     config.square_match = true;
-    config.scratch_floats = [shared = config.device->caps().shared_memory](const GroupPlane& g, bool wiener) {
-        return bm3d_scratch_floats(g.block, g.group, wiener, shared);
+    config.scratch_floats = [device = config.device](const GroupPlane& g, bool wiener) {
+        return bm3d_scratch_floats(g.block, g.group, wiener, device->caps(), g.step);
     };
     if (p.chroma) {
         // CBM3D: one unit of three planes, groups matched on plane 0. Plane 0
@@ -91,7 +91,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         config.shared_match = true;
     }
     auto kernels = std::make_shared<Bm3dKernels>(config.device);
-    config.prepare = [kernels](const GroupPlane& g, bool wiener) { kernels->prepare(g.block, g.group, wiener); };
+    config.prepare = [kernels](const GroupPlane& g, bool wiener) { kernels->prepare(g.block, g.group, wiener, g.step); };
     // One plane, or with chroma each filtered plane of the unit in turn: its
     // own sigma (l.plane[c] is planes[c]) and sums.
     config.launch = [kernels](const GroupLaunch& l) {
@@ -104,6 +104,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         args.batch = l.batch;
         args.block = l.plane->block;
         args.group = l.plane->group;
+        args.step = l.plane->step;
         args.scratch = l.scratch;
         for (int c = 0; c < l.channels; ++c) {
             if (l.channels > 1 && !l.channel_active[c]) continue;
