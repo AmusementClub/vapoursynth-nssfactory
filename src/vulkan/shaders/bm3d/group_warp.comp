@@ -52,6 +52,10 @@ shared float s_buffer[B * STRIDE];
 #if WIENER && !GAINS_GLOBAL
 // The gains from the reference cube, parked while the registers transform the noisy cube.
 shared float s_gains[32 * KLANE];
+// In B8/G8 consecutive lanes store and reload the same coefficient.
+int gain_index(int lane, int i) {
+    return B == 8 && G == 8 ? i * 32 + lane : lane * KLANE + i;
+}
 #endif
 #if WIENER && GAINS_GLOBAL
 // Block 16 / group 16 (bm3d/kernels.cpp warp_gains_global): the gains are
@@ -154,7 +158,7 @@ void main() {
 #if GAINS_GLOBAL
         if (live) Scratch(gains_at(r, i, sub)).v[0] = w;
 #else
-        s_gains[lane * KLANE + i] = w;
+        s_gains[gain_index(lane, i)] = w;
 #endif
         w2 = fma(w, w, w2);
     }
@@ -165,7 +169,7 @@ void main() {
         [[unroll]] for (int i = 0; i < KLANE; ++i) v[i] *= Scratch(gains_at(r, i, sub)).v[0];
     }
 #else
-    [[unroll]] for (int i = 0; i < KLANE; ++i) v[i] *= s_gains[lane * KLANE + i];
+    [[unroll]] for (int i = 0; i < KLANE; ++i) v[i] *= s_gains[gain_index(lane, i)];
 #endif
 #else
     forward_lanes(pc.src, first, kk, lane);

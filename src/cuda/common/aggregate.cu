@@ -73,11 +73,17 @@ __global__ void bin_bounds_kernel(const unsigned* keys, int n, unsigned invalid,
 // One thread block per (tile, slice); threads own fixed tile pixels and walk
 // the bin in patch-id order (patch records staged through shared memory), so
 // every pixel's sum has a fixed order.
-template <int kTile>
+template <int kTile, int FixedBlock = 0>
 __global__ void __launch_bounds__(kTileThreads)
 tile_reduce_kernel(const float* values, const AggregatePatch* patches, const int* ids, const int* begin,
                    const int* end, int block, int tiles_x, int tiles_y, int tile_y0, AggregateTarget target,
                    bool accumulate, const float* pixel_den, int den_group) {
+    // Spatial BM3D bands have a patch weight, no per-pixel divisor.
+    // Specialize the indexing and issue a longer run of independent loads.
+    if constexpr (FixedBlock != 0) {
+        block = FixedBlock;
+        pixel_den = nullptr;
+    }
     constexpr int kThreads = kTileBlock<kTile>;
     constexpr int kPerThread = kTile * kTile / kThreads;
     constexpr int kRowStep = kThreads / kTile;
@@ -113,7 +119,7 @@ tile_reduce_kernel(const float* values, const AggregatePatch* patches, const int
             // operands come from global memory. The loads of kAhead entries
             // are issued together, ahead of their additions (same order, same
             // sums); an entry that misses the pixel loads nothing.
-            constexpr int kAhead = 4;
+            constexpr int kAhead = FixedBlock ? 12 : 4;
             const int py = ty * kTile + row0;
             float sum_num = num[0], sum_den = den[0];
             for (int e = 0; e < n; e += kAhead) {
@@ -432,7 +438,7 @@ OrderedAggregator::OrderedAggregator(int max_width, int max_height, int max_slic
 
 void OrderedAggregator::run(const float* values, const AggregatePatch* patches, int npatch, int block,
                             const AggregateTarget& target, cudaStream_t stream, bool accumulate,
-                            const float* pixel_den, int den_group, int row_first, int row_last) {
+                            const float* pixel_den, int den_group, int row_first, int row_last, bool specialize_band) {
     const int tile = tile_for(block, fine_tiles_, micro_tiles_);
     const int tiles_x = (target.width + tile - 1) / tile;
     const int tiles_y = (target.height + tile - 1) / tile;
@@ -501,6 +507,14 @@ void OrderedAggregator::run(const float* values, const AggregatePatch* patches, 
             tile_y0, target, accumulate, pixel_den, den_group);
     } else if (tile == kTinyTile) {
         tile_reduce_kernel<kTinyTile><<<grid, kTileBlock<kTinyTile>, 0, stream>>>(
+            values, patches, ids_out_.as<int>(), bin_begin_.as<int>(), bin_end_.as<int>(), block, tiles_x, tiles_y,
+            tile_y0, target, accumulate, pixel_den, den_group);
+    } else if (tile == kSmallTile && block == 12 && !pixel_den && band && specialize_band) {
+        tile_reduce_kernel<kSmallTile, 12><<<grid, kTileThreads, 0, stream>>>(
+            values, patches, ids_out_.as<int>(), bin_begin_.as<int>(), bin_end_.as<int>(), block, tiles_x, tiles_y,
+            tile_y0, target, accumulate, pixel_den, den_group);
+    } else if (tile == kSmallTile && block == 16 && !pixel_den && band && specialize_band) {
+        tile_reduce_kernel<kSmallTile, 16><<<grid, kTileThreads, 0, stream>>>(
             values, patches, ids_out_.as<int>(), bin_begin_.as<int>(), bin_end_.as<int>(), block, tiles_x, tiles_y,
             tile_y0, target, accumulate, pixel_den, den_group);
     } else if (tile == kSmallTile) {

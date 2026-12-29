@@ -517,7 +517,11 @@ __device__ __forceinline__ void filter_warp(Bm3dGroupArgs a, const DeviceMatch* 
         // Gains from the reference cube, parked in shared memory while the
         // registers transform the noisy cube.
         __shared__ float gains[32 * kLane];
-        float* gain = gains + lane * kLane;
+        // For B8/G8 and B8/G16 a warp accesses one coefficient at a time. Give
+        // each lane its own bank for both the store and the reload.
+        constexpr bool interleave = B == 8 && (G == 8 || G == 16);
+        constexpr int gain_stride = interleave ? 32 : 1;
+        float* gain = gains + (interleave ? lane : lane * kLane);
         forward_lanes<B, G>(v, a.ref, a.plane_offset, m, kk, a.pitch, buffer, lane);
         const float sig2 = kScale * kScale * a.sigma * a.sigma;
         float w2 = 0.f;
@@ -525,13 +529,13 @@ __device__ __forceinline__ void filter_warp(Bm3dGroupArgs a, const DeviceMatch* 
         for (int i = 0; i < kLane; ++i) {
             const float q = v[i] * v[i];
             const float w = (i == 0 && sub == 0) ? 1.f : q + sig2 > 0.f ? q / (q + sig2) : 0.f;
-            gain[i] = w;
+            gain[i * gain_stride] = w;
             w2 = fmaf(w, w, w2);
         }
         weight = 1.f / fmaxf(group_total<B>(w2), 1e-12f);
         forward_lanes<B, G>(v, a.src, a.plane_offset, m, kk, a.pitch, buffer, lane);
 #pragma unroll
-        for (int i = 0; i < kLane; ++i) v[i] *= gain[i];
+        for (int i = 0; i < kLane; ++i) v[i] *= gain[i * gain_stride];
     } else {
         forward_lanes<B, G>(v, a.src, a.plane_offset, m, kk, a.pitch, buffer, lane);
         const float thr = kScale * kHardLambda * a.sigma;
@@ -919,18 +923,73 @@ __global__ void __launch_bounds__(CooperativeLayout<B, G, Wiener, WarpOrder>::kT
     using Layout = CooperativeLayout<B, G, Wiener, WarpOrder>;
     __shared__ float tile[Layout::kGroups * Layout::kStorage];
     float weights[Layout::kGroups];
+    constexpr bool kGainLane = Wiener && B == 16 && G == 32;
+    float lane_gains[kGainLane ? G : 1];
     cooperative_load<B, G, Layout, Wiener, WarpOrder>(tile, args);
     if constexpr (WarpOrder)
         cooperative_axis<B, G, Layout, 2, false, true>(tile);
     else
         cooperative_axis<B, G, Layout, 1, false>(tile);
     if constexpr (Wiener) {
-        cooperative_axis<B, G, Layout, 2, false>(tile);
-        cooperative_reference<B, Layout>(tile, args);
-        cooperative_wiener_weights<B, G, Layout>(tile, args, weights);
+        if constexpr (kGainLane) {
+            // Every thread owns one spatial frequency and one virtual
+            // Wiener lane. Its 32 gains stay local across the source DCT.
+            static_assert(Layout::kGroups == 1 && Layout::kThreads == B * B);
+            static_assert(group_shape_threads(B, G) == B * B);
+            constexpr float kScale = kLineScale<B> * kLineScale<B>;
+            const float sigma2 = __fmul_rn(kScale * kScale * args.sigma, args.sigma);
+            const int line = threadIdx.x;
+#pragma unroll
+            for (int i = 0; i < G; ++i)
+                lane_gains[i] = tile[cooperative_index<B, Layout>(0, i, line / B, line % B)];
+            cooperative_haar_inplace<G, false>(lane_gains);
+            float sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < G; ++i) {
+                const float square = lane_gains[i] * lane_gains[i];
+                const float gain = i == 0 && line == 0 ? 1.f : square + sigma2 > 0.f ? square / (square + sigma2) : 0.f;
+                lane_gains[i] = gain;
+                sum = fmaf(gain, gain, sum);
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+            __syncthreads();
+            if ((line & 31) == 0) tile[line / 32] = sum;
+            __syncthreads();
+            float total = 0.f;
+#pragma unroll
+            for (int warp = 0; warp < Layout::kThreads / 32; ++warp) total += tile[warp];
+            weights[0] = 1.f / fmaxf(total, 1e-12f);
+            __syncthreads();
+        } else {
+            if constexpr (B == 8 && G == 32) {
+                constexpr float kScale = kLineScale<B> * kLineScale<B>;
+                const float sigma2 = __fmul_rn(kScale * kScale * args.sigma, args.sigma);
+                for (int work = threadIdx.x; work < Layout::kGroups * B * B; work += Layout::kThreads) {
+                    const int slot = work / (B * B), line = work % (B * B);
+                    float values[G];
+#pragma unroll
+                    for (int i = 0; i < G; ++i)
+                        values[i] = tile[cooperative_index<B, Layout>(slot, i, line / B, line % B)];
+                    cooperative_haar_inplace<G, false>(values);
+#pragma unroll
+                    for (int i = 0; i < G; ++i) {
+                        const float square = values[i] * values[i];
+                        const int index = i * B * B + line;
+                        const float gain = index == 0 ? 1.f : square + sigma2 > 0.f ? square / (square + sigma2) : 0.f;
+                        cooperative_store_gain<Layout>(tile, args, slot, index, gain);
+                    }
+                }
+                __syncthreads();
+            } else {
+                cooperative_axis<B, G, Layout, 2, false>(tile);
+                cooperative_reference<B, Layout>(tile, args);
+            }
+            cooperative_wiener_weights<B, G, Layout>(tile, args, weights);
+        }
         cooperative_load<B, G, Layout, false, false>(tile, args);
         cooperative_axis<B, G, Layout, 1, false>(tile);
-        cooperative_axis<B, G, Layout, 2, false>(tile);
+        if constexpr (!kGainLane && !(B == 8 && G == 32)) cooperative_axis<B, G, Layout, 2, false>(tile);
     }
     if constexpr (WarpOrder) {
         // The original register kernel keeps the last forward row, shrink,
@@ -960,6 +1019,27 @@ __global__ void __launch_bounds__(CooperativeLayout<B, G, Wiener, WarpOrder>::kT
         __syncthreads();
         cooperative_basic_weights<B, G, Layout>(tile, kept, weights);
         cooperative_axis<B, G, Layout, 2, true>(tile);
+        cooperative_axis<B, G, Layout, 1, true>(tile);
+    } else if constexpr (kGainLane || (Wiener && B == 8 && G == 32)) {
+        // One frequency per thread. Keep the forward Haar, Wiener gain
+        // and inverse Haar in registers before the two spatial inverses.
+        for (int work = threadIdx.x; work < Layout::kGroups * B * B; work += Layout::kThreads) {
+            const int slot = work / (B * B), line = work % (B * B);
+            float values[G];
+#pragma unroll
+            for (int i = 0; i < G; ++i)
+                values[i] = tile[cooperative_index<B, Layout>(slot, i, line / B, line % B)];
+            cooperative_haar_inplace<G, false>(values);
+#pragma unroll
+            for (int i = 0; i < G; ++i)
+                values[i] *= kGainLane ? lane_gains[i] : cooperative_gain<Layout>(tile, args, slot, i * B * B + line);
+            cooperative_haar_inplace<G, true>(values);
+#pragma unroll
+            for (int i = 0; i < G; ++i)
+                tile[cooperative_index<B, Layout>(slot, i, line / B, line % B)] = values[i];
+        }
+        __syncthreads();
+        cooperative_axis<B, G, Layout, 0, true>(tile);
         cooperative_axis<B, G, Layout, 1, true>(tile);
     } else {
         if constexpr (!Wiener) cooperative_axis<B, G, Layout, 2, false>(tile);
@@ -1095,8 +1175,8 @@ bool launch_warps(const Bm3dGroupArgs& args, cudaStream_t stream) {
 }  // namespace
 
 std::size_t bm3d_scratch_floats(int block, int group, bool wiener) {
-    // Only the block kernel with its cubes in global memory keeps the
-    // reference cube outside the block.
+    // Keep the planning reservation for the B16/G32 register kernel
+    // unless the driver has ruled out a change of matcher.
     const bool global = !warp_serves(block, group, wiener) && cube_bytes(block, group, wiener) > kCubeSharedBytes;
     return wiener && global ? static_cast<std::size_t>(group) * block * block : 0;
 }

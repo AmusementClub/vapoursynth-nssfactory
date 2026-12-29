@@ -65,7 +65,7 @@ public:
     // those rows are run; the sums are the same.
     void run(const float* values, const AggregatePatch* patches, int npatch, int block, const AggregateTarget& target,
              cudaStream_t stream, bool accumulate = false, const float* pixel_den = nullptr, int den_group = 1,
-             int row_first = 0, int row_last = -1);
+             int row_first = 0, int row_last = -1, bool specialize_band = false);
     // Device bytes per patch of capacity (sort keys/ids, CUB alternate buffers).
     static constexpr std::size_t kBytesPerPatch = 4 * (4 * sizeof(unsigned) + 4 * sizeof(int));
 

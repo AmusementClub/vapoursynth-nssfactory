@@ -619,14 +619,32 @@ std::size_t tensor_scratch_bytes(const Driver& d) {
     return width ? spatial_match_scratch_bytes(width, height) : 0;
 }
 
+// The B16/G32 Wiener CTA now owns the complete gain vector. Releasing
+// the old reservation lets the planner change every stage's batch size.
+// Keep it for mixed plans and wherever a different batch could activate
+// square matching (different SSD rounding near ties).
+bool can_grow_b16(const Driver& d) {
+    if (d.model != nss::Model::BM3D || !has_guide(d) || d.channels != 1) return false;
+    // The ordered patch values alone require one full cube per reference.
+    constexpr int upper = int(kBatchBytes / (32 * 16 * 16 * sizeof(float)));
+    for (const GroupPlane* plane : stage_planes(d)) {
+        const GroupPlane& p = *plane;
+        if (p.block != 16 || p.group != 32 || p.fused) return false;
+        const MatchGeometry geometry{p.width, p.height, p.width, p.block, p.range, p.group};
+        if (square_may_launch(geometry, p.grid, upper, d.device.multiprocessors)) return false;
+    }
+    return true;
+}
+
 // The memory plan: per slot the window frames, slices, result/accumulators,
 // staging (sized for the largest plane), the leased frame's output VSFrame
 // and at least a minimum batch of groups; then the streams, the batches, the
 // staging sets and the rolling cache within memory_limit_mb.
 void plan_planes(Driver& d) {
     size_planes(d);
-    const SlotPlan sp = slot_plan(d);
     const std::size_t total = d.budget ? d.budget->snapshot().limit : SIZE_MAX;
+    if (total == SIZE_MAX && can_grow_b16(d)) d.scratch_floats = {};
+    const SlotPlan sp = slot_plan(d);
     if (total != SIZE_MAX && total <= sp.shared_cache) {
         throw std::invalid_argument(prefix(d) + "memory_limit_mb is too small for the rolling cache");
     }
@@ -918,8 +936,15 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
             if (d.shared_match && !active[c]) continue;
             const AggregatePatch* patches =
                 s.patches.as<AggregatePatch>() + (d.shared_match ? static_cast<std::size_t>(c) * count * p.group : 0);
+            // Predictive matches can leave this spatial search band.
+            // RasterGrid::y also accounts for the final clamped row.
+            int first = 0, last = -1;
+            if (!radius && count < p.grid.count() && d.model == nss::Model::BM3D) {
+                first = std::max(0, p.grid.y(begin) - p.range);
+                last = std::min(p.height - 1, p.grid.y(begin + count - 1) + p.block - 1 + p.range);
+            }
             s.aggregator->run(s.values.as<float>() + c * channel_values, patches, count * p.group, p.block, target, stream,
-                              begin > 0);
+                              begin > 0, nullptr, 1, first, last, last >= 0);
         }
     }
 }
