@@ -17,14 +17,16 @@
 // Keys are unique within a window, so the K smallest form the same set in any
 // order: the subgroup holds them as the lane kernels do (rank r on invocation
 // r % 32, slot r / 32), and each round inserts the keys below the K-th,
-// smallest first.
+// smallest first. With WINDOW_SIDE a fixed, complete B8 window fits
+// in one tile. The subgroup selects only after computing every SSD.
 //
 // Requires a full subgroup of exactly 32 (the pipeline's required size); no
 // emulated layer (devices without one keep the other kernels).
 //
 // Defines: B, NY, MODE (0, 1, 2), PAIR (MODE 2), TEMPORAL (the plane is frame
 // `frame` of a device table of frame addresses: the centre of a predictive
-// search).
+// search), WINDOW_SIDE (one tile), WNNM_SORTED (sort one local list
+// per lane, with group size and frame table specialized by the host).
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require

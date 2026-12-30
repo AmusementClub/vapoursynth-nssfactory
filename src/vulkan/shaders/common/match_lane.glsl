@@ -161,7 +161,7 @@ layout(constant_id = 0) const uint SPLIT_SEEDS = 0u;
 const uint SPLIT_SEEDS = 0u;
 #endif
 
-#if PS2
+#if PS2 && L <= B
 // The temporal layer needs only two keys. Every lane has the same candidate
 // after lane_tree, so keep the same best two on every lane instead of a
 // lane-held list with ballot and shuffle insertion.
@@ -221,61 +221,75 @@ uint64_t key_of(Match m) {
 #endif
 
 #if PS2
-uint64_t scan2_direction(uint64_t plane, uint centers, int nc, bool enabled) {
-    const int sub = w_sub();
-#if PAIR2 && SEEDED && !WARP_EMULATED
-    // The joint BM3D kernel and small-plane WNNM use this
-    // reduction. Dense reference grids keep the streaming reduction.
-    if (SPLIT_SEEDS != 0u && MATCH_PS_RANGE == 4) {
-        uint64_t first = EMPTY, second = EMPTY;
-        [[unroll]] for (int h = 0; h < 2; ++h) {
-            uint center = w_shfl(centers, h);
-            int mx = int(center & 65535u), y0 = int(center >> 16) - 4;
-            for (int x = mx - 4; x <= mx + 4; ++x) {
-                int sx = clamp(x, 0, MATCH_WIDTH - 8) + sub;
-                float v[16];
-                [[unroll]] for (int k = 0; k < 16; ++k)
-                    v[k] = Plane(plane).v[clamp(y0 + k, 0, pc.height - 1) * pc.pitch + sx];
-                precise float sums[9];
-                [[unroll]] for (int j = 0; j < 9; ++j) {
-                    sums[j] = 0.0;
-                    [[unroll]] for (int k = 0; k < 8; ++k) {
-                        precise float d = g_ref[k] - v[j + k];
-                        sums[j] = fma(d, d, sums[j]);
-                    }
-                }
-                // Preserve lane_tree's XOR ordering, exchanging only the
-                // half each lane drops. The ninth offset uses the old tree.
-                [[unroll]] for (int bit = 1; bit < 8; bit *= 2) {
-                    [[unroll]] for (int j = 0; j < 8; j += bit * 2) {
-                        precise float low = sums[j], high = sums[j + bit];
-                        const bool upper = (sub & bit) != 0;
-                        sums[j] = (upper ? high : low) + w_xor_f(upper ? low : high, bit);
-                    }
-                }
-                sums[8] = lane_tree(sums[8]);
-                [[unroll]] for (int j = 0; j < 2; ++j) {
-                    const int y = y0 + (j == 0 ? sub : 8);
-                    const bool ok = enabled && h < nc && (j == 0 || sub == 0) &&
-                                    x >= 0 && x <= MATCH_WIDTH - 8 && y >= 0 && y <= pc.height - 8;
-                    const uint64_t key = ok ? (uint64_t(min(floatBitsToUint(sums[j * 8]), INF_BITS)) << 32 |
-                                               uint64_t(lane_position(x, y))) : EMPTY;
-                    if (key != first) second = min(second, max(first, key));
-                    first = min(first, key);
+#if B == 8 && SEEDED && !WARP_EMULATED
+// A set of eight lanes owns a column of the prediction window. L8
+// visits the two seeds in turn. L16 splits them across the segment,
+// and L32 also splits even and odd columns, masking the tenth column.
+uint64_t scan2_split(uint64_t plane, uint centers, int nc, bool enabled) {
+    const int sub = w_sub(), lane = sub & 7;
+    const int stride = L == 32 ? 2 : 1;
+    uint64_t first = EMPTY, second = EMPTY;
+    [[unroll]] for (int seed = 0; seed < (L == 8 ? 2 : 1); ++seed) {
+        const int h = L == 8 ? seed : (sub / 8) & 1;
+        const uint center = w_shfl(centers, h);
+        const int y0 = int(center >> 16) - 4;
+        for (int col = 0; col < 9; col += stride) {
+            const int pos = col + sub / 16;
+            const int x = int(center & 65535u) - 4 + pos;
+            const int sx = clamp(x, 0, MATCH_WIDTH - 8) + lane;
+            float v[16];
+            [[unroll]] for (int k = 0; k < 16; ++k)
+                v[k] = Plane(plane).v[clamp(y0 + k, 0, pc.height - 1) * pc.pitch + sx];
+            precise float sums[9];
+            [[unroll]] for (int j = 0; j < 9; ++j) {
+                sums[j] = 0.0;
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    precise float d = g_ref[k] - v[j + k];
+                    sums[j] = fma(d, d, sums[j]);
                 }
             }
+            // Preserve lane_tree's XOR ordering, exchanging only the
+            // half each lane drops. The ninth offset uses the old tree.
+            [[unroll]] for (int bit = 1; bit < 8; bit *= 2) {
+                [[unroll]] for (int j = 0; j < 8; j += bit * 2) {
+                    precise float low = sums[j], high = sums[j + bit];
+                    const bool upper = (lane & bit) != 0;
+                    sums[j] = (upper ? high : low) + w_xor_f(upper ? low : high, bit);
+                }
+            }
+            sums[8] = lane_tree(sums[8]);
+            [[unroll]] for (int j = 0; j < 2; ++j) {
+                const int y = y0 + (j == 0 ? lane : 8);
+                const bool ok = enabled && h < nc && pos < 9 && (j == 0 || lane == 0) &&
+                                x >= 0 && x <= MATCH_WIDTH - 8 && y >= 0 && y <= pc.height - 8;
+                const uint64_t key = ok ? (uint64_t(min(floatBitsToUint(sums[j * 8]), INF_BITS)) << 32 |
+                                           uint64_t(lane_position(x, y))) : EMPTY;
+                second = key == first ? second : min(second, max(first, key));
+                first = min(first, key);
+            }
         }
-        // Merge distinct minima, including overlapping prediction windows.
-        [[unroll]] for (int bit = 1; bit < 8; bit *= 2) {
-            const uint64_t other = w_shfl64(first, sub ^ bit);
-            const uint64_t runner = w_shfl64(second, sub ^ bit);
-            second = min(second, runner);
-            if (first != other) second = min(second, max(first, other));
-            first = min(first, other);
-        }
-        return sub == 0 ? first : sub == 1 ? second : EMPTY;
     }
+    // Merge distinct minima, including overlapping prediction windows.
+    [[unroll]] for (int bit = 1; bit < L; bit *= 2) {
+        const uint64_t other = w_shfl64(first, sub ^ bit);
+        const uint64_t runner = w_shfl64(second, sub ^ bit);
+        second = min(second, runner);
+        second = first == other ? second : min(second, max(first, other));
+        first = min(first, other);
+    }
+    return sub == 0 ? first : sub == 1 ? second : EMPTY;
+}
 #endif
+
+uint64_t scan2_direction(uint64_t plane, uint centers, int nc, bool enabled) {
+#if L > B
+    // Only compiled for native B8 with two radius-four seeds.
+    return scan2_split(plane, centers, nc, enabled);
+#else
+#if PAIR2 && SEEDED && !WARP_EMULATED
+    if (SPLIT_SEEDS != 0u && MATCH_PS_RANGE == 4) return scan2_split(plane, centers, nc, enabled);
+#endif
+    const int sub = w_sub();
     uint64_t best0 = EMPTY, best1 = EMPTY;
     const uint c0 = w_shfl(centers, 0);
     lane_scan2(plane, int(c0 & 0xffffu), int(c0 >> 16), MATCH_PS_RANGE, MATCH_PS_RANGE, 0 < nc && enabled, 0xffffffffu,
@@ -297,6 +311,7 @@ uint64_t scan2_direction(uint64_t plane, uint centers, int nc, bool enabled) {
         best1 = other1;
     }
     return sub == 0 ? best0 : sub == 1 ? best1 : EMPTY;
+#endif
 }
 
 void merge2(uint64_t local, int t, int found, inout uint64_t held, inout int held_t) {

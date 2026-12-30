@@ -60,9 +60,13 @@ public:
     bool supports(const MatchGeometry& g, int ps_num) const;
     // Whether the lane kernels serve the search (else the block fallback).
     bool lanes(const MatchGeometry& g, int ps_num) const;
-    // Creates the pipeline a search will use (at filter creation). Seeded
-    // predictive reuses the center matches already in the output buffer.
-    void prepare(const MatchGeometry& g, bool predictive, int ps_num, bool seeded = false, int radius = 0);
+    struct Prediction {
+        int ps_num, ps_range, radius;
+        bool seeded;  // the caller already supplies centre matches
+    };
+    // Prepare only the pipelines used by this search. If the caller
+    // supplies no centre matches, the matcher chooses window or lane seeds.
+    void prepare(const MatchGeometry& g, Prediction prediction);
 
     // References [ref_begin, ref_begin + ref_count) of the grid; `matches`
     // holds ref_count * g.group DeviceMatch (group-strided), `counts`
@@ -84,7 +88,7 @@ public:
     // Whether predictive_window() takes a temporal search: the window kernel
     // and the seeded lane kernels both serve it, and the window is large
     // enough for the extra dispatch to pay.
-    bool window_seeds(const MatchGeometry& g, int ps_num) const;
+    bool window_seeds(const MatchGeometry& g, int ps_num, int ps_range) const;
     // Spatial seeds only. The caller supplies the dependency before prediction.
     void seed_window(VkCommandBuffer commands, const MatchGeometry& g, const TemporalWindow& window,
                      const RasterGrid& grid, int ref_begin, int ref_count, VkDeviceAddress matches,
@@ -102,8 +106,8 @@ public:
     // Tests and benchmarks: the lane kernels where the window kernel would run.
     void disable_window(bool on) noexcept { disable_window_ = on; }
     void enable_bm3d_pair2() noexcept { bm3d_pair2_ = true; }
-    void enable_wnnm_seed7(int step) noexcept {
-        wnnm_seed7_ = true;
+    void enable_wnnm(int step) noexcept {
+        wnnm_ = true;
         split_pair_ = step == 8;
     }
     // Tests: rows of at most `x` workgroups (default 65535), so that small
@@ -111,12 +115,15 @@ public:
     void limit_groups_x(int x) noexcept { max_groups_x_ = x; }
 
 private:
-    bool use_pair2(const MatchGeometry& g, int radius, int ps_num) const;
-    const Pipeline& pipeline(const MatchGeometry& g, bool predictive, int ps_num, bool seeded = false,
-                             bool pair2 = false);
-    void dispatch(VkCommandBuffer commands, const MatchGeometry& g, bool predictive, int ps_num, const void* push,
-                  int ref_count, bool seeded = false, bool pair2 = false);
+    struct MatchPipeline {
+        const Pipeline& kernel;
+        int warps;
+    };
+    MatchPipeline pipeline(const MatchGeometry& g, Prediction prediction);
+    void dispatch(VkCommandBuffer commands, const MatchGeometry& g, Prediction prediction, const void* push,
+                  int ref_count);
 
+    bool window_available(const MatchGeometry& g, int min_side) const;
     const Pipeline& window_pipeline(const MatchGeometry& g, bool temporal);
     // frame >= 0: `source` is a frame table and the plane its frame `frame`.
     void dispatch_window(VkCommandBuffer commands, VkDeviceAddress source, int frame, const MatchGeometry& g,
@@ -126,7 +133,7 @@ private:
     std::shared_ptr<Device> device_;
     bool force_emulation_ = false, disable_window_ = false;
     bool bm3d_pair2_ = false;
-    bool wnnm_seed7_ = false, split_pair_ = false;
+    bool wnnm_ = false, split_pair_ = false;
     // Dispatches wider than this go in rows (common/warp.glsl's w_workgroup,
     // match_block.comp's main): 65535 is the smallest
     // maxComputeWorkGroupCount Vulkan allows.
@@ -147,7 +154,6 @@ public:
                  int ref_begin, int ref_count, VkDeviceAddress matches, VkDeviceAddress counts);
 
 private:
-    bool use_pair2(const MatchGeometry& g, int radius, int ps_num) const;
     const Pipeline& pipeline(int block, int group, int step);
     std::shared_ptr<Device> device_;
     std::mutex mutex_;
@@ -172,7 +178,6 @@ public:
                   VkDeviceAddress counts);
 
 private:
-    bool use_pair2(const MatchGeometry& g, int radius, int ps_num) const;
     const Pipeline& pipeline(int q, int r, int group, bool temporal = false);
     std::shared_ptr<Device> device_;
     std::mutex mutex_;

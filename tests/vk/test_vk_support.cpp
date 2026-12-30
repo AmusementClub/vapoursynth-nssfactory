@@ -54,6 +54,14 @@ nss_vk::DeviceCaps device(std::uint32_t min_size, std::uint32_t max_size, std::u
 }
 
 void check_wnnm_schedule() {
+    for (int lanes : {16, 32}) {
+        const auto id = "match_lane_b8_l" + std::to_string(lanes) + "_c1_p_n_ps2_seed";
+        expect(nss_vk::shader(id).count != 0, id.c_str());
+    }
+    for (int side : {19, 21, 23, 25}) {
+        const auto id = "match_window_sorted_s" + std::to_string(side);
+        expect(nss_vk::shader(id).count != 0, id.c_str());
+    }
     for (int group = 17; group <= 32; ++group) {
         for (bool nvidia : {false, true}) {
             const int columns = nvidia ? group : 32;

@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -122,10 +123,19 @@ Run run_both(const std::shared_ptr<Device>& device, Matcher& matcher, const Matc
     matcher.force_emulation(false);
     matcher.limit_groups_x(65535);
     for (std::size_t i = 1; i < runs.size(); ++i) {
-        CHECK(std::memcmp(runs[0].matches.data(), runs[i].matches.data(), runs[0].matches.size() * sizeof(DeviceMatch)) ==
-                      0 &&
-                  runs[0].counts == runs[i].counts,
-              "%s: %s differs", label, i + 1 == runs.size() ? "the dispatch in rows" : "the emulated layer");
+        const char* path = i + 1 == runs.size() ? "the dispatch in rows" : "the emulated layer";
+        // Short groups leave the unused suffix unwritten. Compare every
+        // count and every live match, independent of allocator contents.
+        CHECK(runs[0].counts == runs[i].counts, "%s: %s counts differ", label, path);
+        for (int ref = 0; ref < refs; ++ref) {
+            const int count = runs[0].counts[ref];
+            CHECK(count >= 0 && count <= g.group, "%s: ref %d count %d", label, ref, count);
+            if (count < 1 || count > g.group || count != runs[i].counts[ref]) continue;
+            const auto offset = static_cast<std::size_t>(ref) * g.group;
+            CHECK(std::memcmp(runs[0].matches.data() + offset, runs[i].matches.data() + offset,
+                              static_cast<std::size_t>(count) * sizeof(DeviceMatch)) == 0,
+                  "%s: %s differs at ref %d", label, path, ref);
+        }
     }
     return std::move(runs[0]);
 }
@@ -134,8 +144,9 @@ Run run_both(const std::shared_ptr<Device>& device, Matcher& matcher, const Matc
 // two dispatches (a nonzero ref_begin).
 void spatial_case(const std::shared_ptr<Device>& device, Matcher& matcher, int width, int height, int block, int group,
                   int step, int range, bool flat, Stats& stats, int pad = 0, bool split = false,
-                  ColumnMatcher* column = nullptr) {
-    const auto plane = make_plane(width, height, 7u + block + group, flat);
+                  ColumnMatcher* column = nullptr, bool nan_corner = false) {
+    auto plane = make_plane(width, height, 7u + block + group, flat);
+    if (nan_corner) plane[0] = std::numeric_limits<float>::quiet_NaN();
     const int pitch = width + pad;
     UploadPlane d_plane(device, static_cast<std::size_t>(pitch) * sizeof(float), height);
     d_plane.write(plane.data(), static_cast<std::ptrdiff_t>(width * sizeof(float)), width * sizeof(float));
@@ -157,6 +168,20 @@ void spatial_case(const std::shared_ptr<Device>& device, Matcher& matcher, int w
                         out + static_cast<VkDeviceAddress>(first) * group * sizeof(DeviceMatch),
                         counts + static_cast<VkDeviceAddress>(first) * sizeof(int));
     }, label);
+    if (nan_corner) {
+        // Reference (0,0) includes the NaN. Every candidate distance
+        // is capped at +inf, so its position breaks the tie.
+        const int cols = std::min(width - block, range) + 1;
+        const int rows = std::min(height - block, range) + 1;
+        const int n = std::min(group, cols * rows);
+        CHECK(run.counts[0] == n, "%s: non-finite corner count", label);
+        for (int i = 1; i < n; ++i) {
+            const auto& m = run.matches[i];
+            CHECK(m.x == i % cols && m.y == i / cols && m.dist == std::numeric_limits<float>::infinity(),
+                  "%s: non-finite corner entry %d", label, i);
+        }
+        return;
+    }
     for (int ref = 0; ref < grid.count(); ++ref) {
         nss::Match cpu[256];
         const int n = nss::spatial_match(plane.data(), width, width, height, grid.x(ref), grid.y(ref), block, range,
@@ -202,7 +227,6 @@ void spatial_case(const std::shared_ptr<Device>& device, Matcher& matcher, int w
     }
     if (failures != before) std::printf("%s: %d failures\n", label, failures - before);
 }
-
 
 void temporal_case(const std::shared_ptr<Device>& device, Matcher& matcher, int width, int height, int block, int group,
                    int step, int range, int radius, int center, int frame_count, bool flat, Stats& stats, int ps_num = 2,
@@ -430,6 +454,8 @@ int main(int argc, char** argv) {
     }
     std::shared_ptr<Device> device = Device::open(index, argc > 1);
     Matcher matcher(device);
+    Matcher wnnm(device);
+    wnnm.enable_wnnm(8);
     Matcher bm3d(device);
     bm3d.enable_bm3d_pair2();
     ColumnMatcher column(device);
@@ -508,6 +534,25 @@ int main(int argc, char** argv) {
                 spatial_case(device, matcher, 97, 83, shape.first, group, shape.first, shape.second, flat, stats);
             }
         }
+        // The spatial kernel and temporal centre share a module but
+        // differ in their source and list length specializations.
+        for (int range = 8; range <= 13; ++range) {
+            for (int group : {9, 10, 16, 32}) {
+                spatial_case(device, wnnm, 65, 65, 8, group, 8, range, flat, stats, 3, true);
+                temporal_case(device, wnnm, 65, 65, 8, group, 8, range, 1, 1, 3, flat, stats);
+            }
+        }
+        spatial_case(device, wnnm, 8, 8, 8, 32, 8, 9, flat, stats);
+        if (!flat) spatial_case(device, wnnm, 35, 27, 8, 32, 8, 12, false, stats, 0, false, nullptr, true);
+        // The 16/32-lane PS2 paths start at 10/18 patches. Include
+        // coincident windows, a single spatial seed and incomplete batches.
+        for (int group : {9, 10, 17, 18, 32}) {
+            temporal_case(device, wnnm, 69, 63, 8, group, 5, 1, 2, 1, 3, flat, stats);
+            temporal_case(device, wnnm, 71, 66, 8, group, 8, 7, 2, 0, 5, flat, stats);
+            temporal_case(device, wnnm, 71, 66, 8, group, 4, 8, 1, 1, 3, flat, stats, 2, 4, &square);
+        }
+        temporal_case(device, wnnm, 8, 8, 8, 32, 8, 7, 2, 2, 3, flat, stats);
+        for (int range : {3, 4, 5}) temporal_case(device, wnnm, 65, 73, 8, 16, 5, 9, 3, 6, 7, flat, stats, 2, range);
         // Temporal searches seeded by the window kernel (default BM3D shape,
         // clip start and end, other blocks, ps_num 1 and the B8/L8 PS2 pair).
         for (int center : {0, 2, 4})

@@ -199,6 +199,13 @@ foreach(_nss_b 2 4 8 12 16)
     endforeach()
   endforeach()
 endforeach()
+# Native seeded WNNM: one eight-lane segment per radius-four seed,
+# with two column positions per seed at L32.
+foreach(_nss_l 16 32)
+  nss_vk_add_shader(NSS_VK_SPIRV_SOURCES
+                    match_lane_b8_l${_nss_l}_c1_p_n_ps2_seed common/match_lane.comp
+                    DEFINES B=8 L=${_nss_l} C=1 PREDICTIVE=1 PS2=1 SEEDED=1 WARP_EMULATED=0)
+endforeach()
 # B16/L16 single-channel PS2: fixed two-seed loops, a register top-2 and eight
 # warps a workgroup. Keep the generic ps>1 variants for every other shape.
 foreach(_nss_emu 0 1)
@@ -268,7 +275,16 @@ endforeach()
 # 16; _pair the lane kernels' eight-lane layout).
 foreach(_side 15 19)
   nss_vk_add_shader(NSS_VK_SPIRV_SOURCES match_window_top7_s${_side} common/match_window.comp
-                    DEFINES B=8 NY=4 MODE=0 TOP7_SIDE=${_side})
+                    DEFINES B=8 NY=4 MODE=0 WINDOW_SIDE=${_side})
+endforeach()
+# Whole-window WNNM. Each side fixes the local key count according
+# to gpuhost::window_item_rows. Group size and frame-table use are
+# specialization constants, shared by spatial and temporal dispatch.
+foreach(_nss_shape "19;4" "21;3" "23;6" "25;5")
+  list(GET _nss_shape 0 _nss_side)
+  list(GET _nss_shape 1 _nss_rows)
+  nss_vk_add_shader(NSS_VK_SPIRV_SOURCES match_window_sorted_s${_nss_side} common/match_window.comp
+                    DEFINES B=8 NY=${_nss_rows} MODE=0 WINDOW_SIDE=${_nss_side} WNNM_SORTED=1)
 endforeach()
 foreach(_nss_ny 2 3 4 5 6)
   foreach(_nss_b 4 8)
@@ -318,7 +334,7 @@ endforeach()
 # groups. LIGHT: spirv-opt -O's global value numbering after the unrolling
 # needs up to 25 GB on these (cmake/Vulkan.cmake).
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_spatial_b8_g8 bm3d/group_warp.comp LIGHT
-                  DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 SPATIAL_BM3D=1 TOP7_SIDE=19 NY=4)
+                  DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 SPATIAL_BM3D=1 WINDOW_SIDE=19 NY=4)
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES bm3d_predict_b8_g8 bm3d/group_warp.comp LIGHT
                   DEFINES B=8 G=8 WIENER=0 WARP_EMULATED=0 JOINT_BM3D=1)
 # Dedicated B16/G32 stages, including 32 KiB shared-memory devices.

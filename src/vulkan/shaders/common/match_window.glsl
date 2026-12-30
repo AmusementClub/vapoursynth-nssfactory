@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Shared by the standalone window matcher and the spatial B8 G8 BM3D kernel.
-#ifndef TOP7_SIDE
-#define TOP7_SIDE 0
+#ifndef WINDOW_SIDE
+#define WINDOW_SIDE 0
 #endif
 #ifndef B
 #define B 8
@@ -14,6 +14,12 @@
 #endif
 #ifndef TEMPORAL
 #define TEMPORAL 0
+#endif
+#ifndef WNNM_SORTED
+#define WNNM_SORTED 0
+#endif
+#if WNNM_SORTED && (!WINDOW_SIDE || MODE != 0 || B != 8 || SPATIAL_BM3D || TEMPORAL)
+#error WNNM_SORTED needs a standalone, single-tile B8 tree with a specialized source
 #endif
 #define WARPS 4
 #if MODE == 1
@@ -40,7 +46,7 @@
 #endif
 
 #if SPATIAL_BM3D
-const int REGION_FLOATS = (TOP7_SIDE + B - 1) * ((TOP7_SIDE + B - 1) | 1);
+const int REGION_FLOATS = (WINDOW_SIDE + B - 1) * ((WINDOW_SIDE + B - 1) | 1);
 shared float region[REGION_FLOATS];
 shared Match selected[32];
 shared int sizes[4];
@@ -51,6 +57,10 @@ layout(local_size_x = 32 * WARPS) in;
 // cost a fifth of BM3D's default speed (side 19): fewer workgroups an SM.
 layout(constant_id = 0) const int REGION_FLOATS = 1;
 shared float region[WARPS * REGION_FLOATS];
+#if WNNM_SORTED
+layout(constant_id = 1) const int WINDOW_GROUP = 16;
+layout(constant_id = 2) const int TABLE_SOURCE = 0;
+#endif
 
 struct Match {
     int x;
@@ -152,10 +162,15 @@ void main() {
     // barrier. Give its padding subgroups a valid reference for the
     // unconditional loads, then suppress their candidates and writes.
     const bool active_ref = r < ref_count;
-#if TOP7_SIDE
-    // One complete B8 G8 window. Each lane owns 8 or 12 keys including
-    // padding, small enough to postpone selection until all SSDs are ready.
-    const int side = TOP7_SIDE, lo = side / 2, group = 8;
+#if WINDOW_SIDE
+    // One complete B8 window. Each lane holds at most 20 keys
+    // including padding. Select only after all SSDs are ready.
+    const int side = WINDOW_SIDE, lo = side / 2;
+#if WNNM_SORTED
+    const int group = WINDOW_GROUP;
+#else
+    const int group = 8;
+#endif
     const int tile_w = side, tile_h = side, tile_cols = 1;
     const int rounds = (side * ((side + NY - 1) / NY) + 31) / 32;
     uint64_t candidates[rounds * NY];
@@ -169,7 +184,9 @@ void main() {
     const int cx = min((at_ref % pc.nx) * step, xmax), cy = min((at_ref / pc.nx) * step, ymax);
     const int x_lo = cx - lo, y_lo = cy - lo;
     const int last_col = frame_width - 1, last_row = pc.height - 1;
-#if TEMPORAL
+#if WNNM_SORTED
+    const uint64_t source = TABLE_SOURCE != 0 ? Table(pc.source).p[pc.frame] : pc.source;
+#elif TEMPORAL
     const uint64_t source = Table(pc.source).p[pc.frame];
 #else
     const uint64_t source = pc.source;
@@ -220,7 +237,14 @@ void main() {
             }
             barrier();
             const int bands = (ch + NY - 1) / NY, items = cw * bands;
+#if WNNM_SORTED
+            // This specialization has one tile. Every subgroup has
+            // reached its last shared-memory barrier, including padding.
+            if (!active_ref) return;
+            [[unroll]] for (int first = 0; first < rounds * 32; first += 32) {
+#else
             for (int first = 0; active_ref && first < items; first += 32 / LANES) {
+#endif
                 const int item = first + int(lane) / LANES;
                 const bool live = item < items;
                 const int col = live ? item % cw : 0, band = live ? item / cw : 0;
@@ -279,7 +303,7 @@ void main() {
                                     at != self;
                     key[k] = ok ? (uint64_t(min(floatBitsToUint(sum), INF_BITS)) << 32 | uint64_t(at)) : EMPTY;
                 }
-#if TOP7_SIDE
+#if WINDOW_SIDE
                 [[unroll]] for (int k = 0; k < NY; ++k) candidates[first / 32 * NY + k] = key[k];
 #else
                 // The invocation's keys in ascending order (a transposition network).
@@ -308,19 +332,37 @@ void main() {
         }
     }
     if (!active_ref) return;
-#if TOP7_SIDE
+#if WINDOW_SIDE
     // Select the minimum (distance bits, position) with two 32-bit
     // reductions. Positions are unique, so only the winning lane advances.
+#if WNNM_SORTED
+    // Larger lists amortize a single local sort across all ranks.
+    [[unroll]] for (int pass = 0; pass < rounds * NY - 1; ++pass) {
+        [[unroll]] for (int i = 0; i + 1 < rounds * NY - pass; ++i) order(candidates[i], candidates[i + 1]);
+    }
+#endif
     for (int rank = 0; rank < wanted; ++rank) {
+#if WNNM_SORTED
+        const uint64_t best = candidates[0];
+#else
         uint64_t best = EMPTY;
         [[unroll]] for (int j = 0; j < rounds * NY; ++j) best = min(best, candidates[j]);
+#endif
         const uint high = subgroupMin(uint(best >> 32));
         const uint low = subgroupMin(uint(best >> 32) == high ? uint(best) : 0xffffffffu);
         const uint64_t next = packUint2x32(uvec2(low, high));
+#if WNNM_SORTED
+        held[0] = int(lane) == rank ? next : held[0];
+        const bool advance = best == next;
+        [[unroll]] for (int j = 1; j < rounds * NY; ++j)
+            candidates[j - 1] = advance ? candidates[j] : candidates[j - 1];
+        candidates[rounds * NY - 1] = advance ? EMPTY : candidates[rounds * NY - 1];
+#else
         if (int(lane) == rank) held[0] = next;
         [[unroll]] for (int j = 0; j < rounds * NY; ++j) {
             if (candidates[j] == next) candidates[j] = EMPTY;
         }
+#endif
     }
 #endif
 #if SPATIAL_BM3D

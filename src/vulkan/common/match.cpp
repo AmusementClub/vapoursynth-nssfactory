@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "vulkan/common/match.hpp"
 
+#include "gpuhost/match_schedule.hpp"
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -99,20 +101,6 @@ int window_tile(int side, int block, std::uint32_t shared) {
     }
 }
 
-// Rows an item takes for a tile side, as nss_cuda's match_window.cu: the
-// fewest instructions by a rough count an invocation makes.
-int window_rows(int tile, int block, int lanes_per, int max_ny) {
-    const int per_round = 32 / lanes_per, cols = block / lanes_per;
-    int best = 2;
-    long long best_cost = -1;
-    for (int ny = 2; ny <= max_ny; ++ny) {
-        const long long rounds = (static_cast<long long>(tile) * ((tile + ny - 1) / ny) + per_round - 1) / per_round;
-        const long long cost = rounds * (ny * 2 * block * cols + (ny + block - 1) * cols + 40);
-        if (best_cost < 0 || cost < best_cost) best = ny, best_cost = cost;
-    }
-    return best;
-}
-
 }  // namespace
 
 int lane_group(const MatchGeometry& g, int ps_num) {
@@ -140,23 +128,30 @@ bool Matcher::emulated(const MatchGeometry& g, int ps_num) const {
     return force_emulation_ || device_->support().native_lanes < width;
 }
 
-const Pipeline& Matcher::pipeline(const MatchGeometry& g, bool predictive, int ps_num, bool seeded, bool pair2) {
+Matcher::MatchPipeline Matcher::pipeline(const MatchGeometry& g, Prediction prediction) {
+    const auto [ps_num, ps_range, radius, seeded] = prediction;
+    const bool predictive = ps_num > 0;
     if (!supports(g, ps_num)) throw std::logic_error("nss_vk: no matcher for this search");
     const bool lane = lanes(g, ps_num);
     const bool emulate = emulated(g, ps_num);
-    const bool paired = predictive && pair2 && pair2_fast(g, ps_num);
-    // Only the NVIDIA WNNM seed-7 route opts in. Keep a separate cache key:
+    const bool step8 = split_pair_ && g.lo() == 7 && g.hi() == 7;
+    const bool paired =
+        pair2_fast(g, ps_num) && (radius == 1 || ((bm3d_pair2_ || step8) && radius == 2 && g.group == 8));
+    // The wide PS2 shader uses four warps. Only B16/L16 PS2 and the
+    // paired B8/L8 shader use eight. Keep the dispatch with its shader.
+    const bool wide = wnnm_ && seeded && !emulate && lane && device_->support().native_lanes >= 32 &&
+                      nss::gpuhost::wnnm_wide_prediction(g, ps_num, ps_range);
+    const bool ps2 = ps2_fast(g, ps_num);
+    const int warps = paired || ps2 ? 8 : kLaneWarps;
+    const char* suffix = ps_num == 1 ? "_ps1" : paired ? "_pair2" : ps2 || wide ? "_ps2" : "";
+    // Only step-eight G8 WNNM opts in. Keep a separate cache key as
     // larger and smaller lists can share the same lane shader.
-    // The step-eight WNNM grid benefits from distributed SSD reduction
-    // at ps_range 4 (separate top-two lists for other search radii).
-    const bool split_seeds = split_pair_ && paired && seeded && !emulate && g.group == 8 &&
-                             g.lo() == 7 && g.hi() == 7;
-    const std::string id =
-        lane ? "match_lane_b" + std::to_string(g.block) + "_l" + std::to_string(lane_group(g, ps_num)) + "_c" +
-                   std::to_string(g.channels) + (predictive ? "_p" : "_s") + (emulate ? "_e" : "_n") +
-                   (predictive && ps_num == 1 ? "_ps1" : paired ? "_pair2" : predictive && ps2_fast(g, ps_num) ? "_ps2" : "") +
-                   (seeded ? "_seed" : "")
-             : "match_block_k" + std::to_string(block_k(g, ps_num)) + (predictive ? "_p" : "_s");
+    const bool split_seeds = step8 && paired && seeded && !emulate && g.group == 8;
+    const std::string id = lane ? "match_lane_b" + std::to_string(g.block) + "_l" +
+                                      std::to_string(lane_group(g, ps_num)) + "_c" + std::to_string(g.channels) +
+                                      (predictive ? "_p" : "_s") + (emulate ? "_e" : "_n") + suffix +
+                                      (seeded ? "_seed" : "")
+                                : "match_block_k" + std::to_string(block_k(g, ps_num)) + (predictive ? "_p" : "_s");
     const std::string key = split_seeds ? id + "_split" : id;
     std::lock_guard lock(mutex_);
     auto it = pipelines_.find(key);
@@ -169,40 +164,43 @@ const Pipeline& Matcher::pipeline(const MatchGeometry& g, bool predictive, int p
         if (split_seeds) desc.constants = {1u};
         it = pipelines_.emplace(key, Pipeline(device_, desc)).first;
     }
-    return it->second;
+    return {it->second, warps};
 }
 
-bool Matcher::use_pair2(const MatchGeometry& g, int radius, int ps_num) const {
-    // Prepare and dispatch must agree on both shader and workgroup size.
-    const bool wnnm = split_pair_ && g.lo() == 7 && g.hi() == 7;
-    return (radius == 1 || ((bm3d_pair2_ || wnnm) && radius == 2 && g.group == 8)) && pair2_fast(g, ps_num);
-}
-
-void Matcher::prepare(const MatchGeometry& g, bool predictive, int ps_num, bool seeded, int radius) {
-    if (!predictive && window(g)) {
+void Matcher::prepare(const MatchGeometry& g, Prediction prediction) {
+    if (!prediction.ps_num && window(g)) {
         window_pipeline(g, false);
         return;
     }
-    if (predictive && seeded && window_seeds(g, ps_num)) window_pipeline(g, true);
-    pipeline(g, predictive, ps_num, seeded, predictive && use_pair2(g, radius, ps_num));
+    if (prediction.ps_num && !prediction.seeded && window_seeds(g, prediction.ps_num, prediction.ps_range)) {
+        window_pipeline(g, true);
+        prediction.seeded = true;
+    }
+    pipeline(g, prediction);
 }
 
-bool Matcher::window(const MatchGeometry& g) const {
-    const WindowMode m = window_mode(g);
+bool Matcher::window_available(const MatchGeometry& g, int min_side) const {
     const int side = g.lo() + g.hi() + 1;
     const DeviceCaps& caps = device_->caps();
-    return m != WindowMode::none && !force_emulation_ && !disable_window_ &&
-           side >= window_min_side(m, g.block) && side <= kWindowMaxSide && g.width >= g.block &&
+    return !force_emulation_ && !disable_window_ && side >= min_side && side <= kWindowMaxSide && g.width >= g.block &&
            g.height >= g.block && g.width <= kLaneMaxCoordinate && g.height <= kLaneMaxCoordinate &&
            static_cast<long long>(g.pitch) * g.height < (1LL << 31) && device_->support().native_lanes >= 32 &&
            caps.min_subgroup_size <= 32 && caps.max_subgroup_size >= 32;
 }
 
-bool Matcher::window_seeds(const MatchGeometry& g, int ps_num) const {
+bool Matcher::window(const MatchGeometry& g) const {
     const WindowMode m = window_mode(g);
-    return m == WindowMode::tree && window(g) && lanes(g, ps_num) &&
-           ((wnnm_seed7_ && g.block == 8 && g.group == 8 && ps_num <= 2 && g.lo() == 7 && g.hi() == 7) ||
-            g.lo() + g.hi() + 1 >= window_min_side(m, g.block) + kWindowSeedMargin);
+    return m != WindowMode::none && window_available(g, window_min_side(m, g.block));
+}
+
+bool Matcher::window_seeds(const MatchGeometry& g, int ps_num, int ps_range) const {
+    const WindowMode m = window_mode(g);
+    if (m != WindowMode::tree || !lanes(g, ps_num)) return false;
+    // The wide predictor consumes two seeds in parallel. A separate
+    // centre dispatch pays even at the smallest WNNM search (side 3).
+    if (wnnm_ && nss::gpuhost::wnnm_wide_prediction(g, ps_num, ps_range)) return window_available(g, 3);
+    const bool seed7 = wnnm_ && g.block == 8 && g.group == 8 && ps_num <= 2 && g.lo() == 7 && g.hi() == 7;
+    return window_available(g, window_min_side(m, g.block) + (seed7 ? 0 : kWindowSeedMargin));
 }
 
 const Pipeline& Matcher::window_pipeline(const MatchGeometry& g, bool temporal) {
@@ -211,20 +209,39 @@ const Pipeline& Matcher::window_pipeline(const MatchGeometry& g, bool temporal) 
     const bool split = m == WindowMode::split;
     const bool top7 = !temporal && m == WindowMode::tree && g.block == 8 && g.group == 8 &&
                       g.lo() == g.hi() && tile == 2 * g.lo() + 1 && (tile == 15 || tile == 19);
-    const std::string id = top7 ? "match_window_top7_s" + std::to_string(tile) : "match_window_" +
-                           std::string(m == WindowMode::tree ? "tree" : m == WindowMode::chain ? "chain" : "split") +
-                           "_b" + std::to_string(g.block) +
-                           (split ? std::string(g.group <= 9 ? "_pair" : "_cols") : std::string()) + "_ny" +
-                           std::to_string(window_rows(tile, g.block, split ? 2 : 1, split ? 4 : 6)) +
-                           (temporal ? "_t" : "");
+    // On Vulkan the local sort pays for wider groups from side 19.
+    // A tiled window must merge across tiles using the general kernel.
+    const bool sorted = wnnm_ && g.group >= 10 && tile >= 19 && tile == nss::gpuhost::wnnm_window_side(g);
+    std::string id;
+    if (sorted) {
+        id = "match_window_sorted_s" + std::to_string(tile);
+    } else if (top7) {
+        id = "match_window_top7_s" + std::to_string(tile);
+    } else {
+        const int rows = nss::gpuhost::window_item_rows(tile, g.block, split ? 2 : 1, split ? 4 : 6);
+        id = "match_window_" +
+             std::string(m == WindowMode::tree    ? "tree"
+                         : m == WindowMode::chain ? "chain"
+                                                  : "split") +
+             "_b" + std::to_string(g.block);
+        if (split) id += g.group <= 9 ? "_pair" : "_cols";
+        id += "_ny" + std::to_string(rows);
+        if (temporal) id += "_t";
+    }
     // The shared region is sized for the tile (specialization constant 0).
     const int span = tile + g.block - 1;
     const auto region_floats = static_cast<std::uint32_t>(span * (span | 1));
-    const std::string key = id + "_r" + std::to_string(region_floats);
+    std::string key = id + "_r" + std::to_string(region_floats);
+    if (sorted) key += "_g" + std::to_string(g.group) + (temporal ? "_t" : "");
     std::lock_guard lock(mutex_);
     auto it = pipelines_.find(key);
     if (it == pipelines_.end()) {
-        it = pipelines_.emplace(key, Pipeline(device_, {id, sizeof(WindowPush), 32, {region_floats}})).first;
+        PipelineDesc desc{id, sizeof(WindowPush), 32, {region_floats}};
+        if (sorted) {
+            desc.constants.push_back(static_cast<std::uint32_t>(g.group));
+            desc.constants.push_back(temporal ? 1u : 0u);
+        }
+        it = pipelines_.emplace(key, Pipeline(device_, desc)).first;
     }
     return it->second;
 }
@@ -256,15 +273,13 @@ Push push_of(const MatchGeometry& g, const RasterGrid& grid, int ref_begin, int 
 
 }  // namespace
 
-void Matcher::dispatch(VkCommandBuffer commands, const MatchGeometry& g, bool predictive, int ps_num, const void* push,
-                       int ref_count, bool seeded, bool pair2) {
+void Matcher::dispatch(VkCommandBuffer commands, const MatchGeometry& g, Prediction prediction, const void* push,
+                       int ref_count) {
     if (static_cast<long long>(ref_count) * g.group >= (1LL << 31)) {
         throw std::logic_error("nss_vk: match batch beyond 32-bit indices");
     }
-    const Pipeline& p = pipeline(g, predictive, ps_num, seeded, pair2);
-    // Lanes: 32 / L references a warp. The PS2 and paired variants use eight
-    // warps, the other lane kernels four. Block: one reference a workgroup.
-    const int warps = predictive && (ps2_fast(g, ps_num) || pair2) ? 8 : kLaneWarps;
+    const auto [p, warps] = pipeline(g, prediction);
+    const int ps_num = prediction.ps_num;
     const int per_group = lanes(g, ps_num) ? warps * (32 / lane_group(g, ps_num)) : 1;
     const int groups = (ref_count + per_group - 1) / per_group;
     const int x = std::min(groups, max_groups_x_);
@@ -280,7 +295,7 @@ void Matcher::spatial(VkCommandBuffer commands, VkDeviceAddress plane, const Mat
     }
     Push p = push_of(g, grid, ref_begin, ref_count, matches, counts);
     p.source = plane;
-    dispatch(commands, g, false, 0, &p, ref_count);
+    dispatch(commands, g, {}, &p, ref_count);
 }
 
 void Matcher::dispatch_window(VkCommandBuffer commands, VkDeviceAddress source, int frame, const MatchGeometry& g,
@@ -309,7 +324,7 @@ void Matcher::seed_window(VkCommandBuffer commands, const MatchGeometry& g, cons
 bool Matcher::predictive_window(VkCommandBuffer commands, const MatchGeometry& g, const TemporalWindow& window,
                                 const RasterGrid& grid, int ref_begin, int ref_count, VkDeviceAddress matches,
                                 VkDeviceAddress counts) {
-    if (!window_seeds(g, window.ps_num)) return false;
+    if (!window_seeds(g, window.ps_num, window.ps_range)) return false;
     if (ref_count <= 0) return true;
     seed_window(commands, g, window, grid, ref_begin, ref_count, matches, counts);
     compute_barrier(*device_, commands);
@@ -330,7 +345,7 @@ void Matcher::predictive(VkCommandBuffer commands, const MatchGeometry& g, const
     p.valid_end = window.valid_end;
     p.ps_num = window.ps_num;
     p.ps_range = window.ps_range;
-    dispatch(commands, g, true, window.ps_num, &p, ref_count, seeded, use_pair2(g, window.radius, window.ps_num));
+    dispatch(commands, g, {window.ps_num, window.ps_range, window.radius, seeded}, &p, ref_count);
 }
 
 }  // namespace nss_vk

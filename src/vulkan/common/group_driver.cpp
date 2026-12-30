@@ -6,6 +6,7 @@
 #include "frontend/temporal.hpp"
 #include "frontend/validate.hpp"
 #include "gpuhost/chunk_cache.hpp"
+#include "gpuhost/match_schedule.hpp"
 #include "nss/checked.hpp"
 #include "vulkan/runtime/frame_memory.hpp"
 #include "vulkan/runtime/gpu_frames.hpp"
@@ -762,10 +763,12 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         const bool square_seeded = d.radius > 0 && d.square_matcher && d.matcher->lanes(geometry, p.ps_num) &&
                                    spatial_match_square_takes(geometry, p.grid);
         // Both seed producers feed the same native 32-lane predictive kernel.
-        const bool joint = d.model == nss::Model::BM3D && !p.wiener && u.channels == 1 &&
-                           io.src == io.match && (d.radius == 1 || d.radius == 2) && p.block == 8 && p.group == 8 &&
-                           p.range == 9 && (square_seeded ? p.step == 4 : p.step == 8) && p.ps_num == 2 && p.ps_range == 4 &&
-                           d.device->caps().vendor_id == 0x10de && d.matcher->window_seeds(geometry, p.ps_num);
+        const bool joint = d.model == nss::Model::BM3D && !p.wiener && u.channels == 1 && io.src == io.match &&
+                           (d.radius == 1 || d.radius == 2) && p.block == 8 && p.group == 8 && p.range == 9 &&
+                           (square_seeded ? p.step == 4 : p.step == 8) && p.ps_num == 2 && p.ps_range == 4 &&
+                           d.device->caps().vendor_id == 0x10de &&
+                           d.matcher->window_seeds(geometry, p.ps_num, p.ps_range);
+        bool window_seeded = false;
         VkDeviceAddress spatial_source = 0;
         if (joint && !square_seeded) {
             d.matcher->seed_window(commands, geometry, window, p.grid, begin, count, buffers.matches.address(),
@@ -784,8 +787,9 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         } else if (d.radius > 0) {
             // The centre frame by the window kernel where it takes it (the
             // lane kernels' matches), else by the lane kernels themselves.
-            if (!d.matcher->predictive_window(commands, geometry, window, p.grid, begin, count,
-                                              buffers.matches.address(), buffers.counts.address())) {
+            window_seeded = d.matcher->predictive_window(commands, geometry, window, p.grid, begin, count,
+                                                         buffers.matches.address(), buffers.counts.address());
+            if (!window_seeded) {
                 d.matcher->predictive(commands, geometry, window, p.grid, begin, count, buffers.matches.address(),
                                       buffers.counts.address());
             }
@@ -822,9 +826,8 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         launch.scratch = buffers.scratch ? buffers.scratch.address() : 0;
         launch.channel_active = write;
         launch.fused = fixed;
-        const bool dense_wnnm = nvidia && wnnm && d.radius == 0 && p.block == 8 && p.group == 16 &&
-                                p.step == 4 && p.range == 7;
-        if (dense_wnnm || spatial_sync || (square_seeded && (joint || predict_sync))) schedule();
+        const bool wide = window_seeded && nss::gpuhost::wnnm_wide_prediction(geometry, p.ps_num, p.ps_range);
+        if ((nvidia && wnnm && wide) || spatial_sync || (square_seeded && (joint || predict_sync))) schedule();
         d.launch(launch);
         // The next batch's matches and scratch reuse the buffers.
         compute_barrier(*d.device, commands);
@@ -2117,7 +2120,7 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
     if (d->model == nss::Model::BM3D && d->device->caps().vendor_id == 0x10de) d->matcher->enable_bm3d_pair2();
     // All WNNM planes use the same block step.
     if (d->model == nss::Model::WNNM && d->device->caps().vendor_id == 0x10de)
-        d->matcher->enable_wnnm_seed7(d->planes[0].step);
+        d->matcher->enable_wnnm(d->planes[0].step);
     if (d->column_match) d->column_matcher = std::make_unique<ColumnMatcher>(d->device);
     if (d->square_match) d->square_matcher = std::make_unique<SquareMatcher>(d->device);
     d->aggregator = std::make_unique<Aggregator>(d->device);
@@ -2129,8 +2132,7 @@ void group_filter_install(GroupFilterConfig&& config, VSMap* out, VSCore* core, 
         if (!d->matcher->supports(g, ps_num)) throw std::logic_error(prefix(*d) + "no matcher for this search");
         const bool square_seeded = d->radius > 0 && d->square_matcher && d->matcher->lanes(g, ps_num) &&
                                    spatial_match_square_takes(g, p->grid);
-        const bool window_seeded = d->radius > 0 && !square_seeded && d->matcher->window_seeds(g, ps_num);
-        d->matcher->prepare(g, d->radius > 0, ps_num, square_seeded || window_seeded, d->radius);
+        d->matcher->prepare(g, {ps_num, p->ps_range, d->radius, square_seeded});
         if (d->column_matcher && d->radius == 0) d->column_matcher->prepare(g, p->grid);
         if (d->square_matcher) d->square_matcher->prepare(g, p->grid, square_seeded);
         if (d->prepare) d->prepare(*p, p->wiener);
