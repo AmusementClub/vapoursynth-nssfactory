@@ -120,8 +120,13 @@ def main():
                           dict(block_size=4, group_size=32, a=10, d=2)])
             # Both edges of each SM75 single-turn matcher bucket and
             # the adjacent capacity with center-first insertion.
-            extra.extend(dict(block_size=b, group_size=g, a=8, d=2)
-                         for b, g in ((4, 21), (4, 25), (4, 28), (4, 29), (6, 21), (6, 23), (6, 25)))
+            extra.extend(
+                {"block_size": b, "group_size": g, "a": 8, "d": 2}
+                for b, g in ((4, 21), (4, 25), (4, 28), (4, 29), (6, 21), (6, 23), (6, 25))
+            )
+            # The B6 matcher publishes three displacements per turn.
+            # Cover all three tail lengths with a=7, 8 and 9.
+            extra.append({"block_size": 6, "group_size": 23, "a": 9, "d": 1})
         for kw in settings + extra:
             kw = dict(kw, sigma=sig if sig is not None else sigma)
             cpu = core.nss.PNLM(src, **kw)

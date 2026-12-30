@@ -5,6 +5,7 @@
 #include "vulkan/common/gram_subgroup.hpp"
 #include "vulkan/common/pnlm_match.hpp"
 #include "vulkan/runtime/device.hpp"
+#include "vulkan/runtime/shaders.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -53,20 +54,32 @@ nss_vk::DeviceCaps device(std::uint32_t min_size, std::uint32_t max_size, std::u
 }  // namespace
 
 int main() {
-    using nss_vk::Support;
     using nss::gpuhost::nlm_linear_pairs;
+    using nss_vk::pnlm_single_turn;
+    using nss_vk::Support;
+    // Look up the actual embedded variants even on hosts without a GPU.
     for (int s = 1; s <= 12; ++s) {
-        expect(nlm_linear_pairs(true, s, 2, true) == (s == 8 || s == 12), "SM75 direct NLM schedule");
+        const bool linear = nlm_linear_pairs(true, s, 2, true);
+        expect(linear == (s == 8 || s == 12), "SM75 direct NLM schedule");
+        if (linear) {
+            const auto id = "nlm_pairs_s" + std::to_string(s) + "_linear";
+            expect(nss_vk::shader(id).count != 0, id.c_str());
+        }
         expect(!nlm_linear_pairs(false, s, 2, true) && !nlm_linear_pairs(true, s, 0, true) &&
                    !nlm_linear_pairs(true, s, 2, false),
                "keep other devices, spatial patches and flexible NLM");
     }
-    using nss_vk::pnlm_single_turn;
-    expect(pnlm_single_turn(true, 2, 23) && pnlm_single_turn(true, 2, 27) && pnlm_single_turn(true, 3, 23),
-           "SM75 single-turn PNLM matchers");
-    expect(!pnlm_single_turn(false, 2, 23) && !pnlm_single_turn(true, 2, 19) &&
-               !pnlm_single_turn(true, 2, 31) && !pnlm_single_turn(true, 3, 27) && !pnlm_single_turn(true, 4, 23),
-           "keep other PNLM matchers, including the center-first list");
+    for (int q : {2, 3, 4}) {
+        for (int k : {7, 11, 15, 19, 23, 27, 31}) {
+            expect(!pnlm_single_turn(false, q, k), "keep other devices' PNLM matchers");
+            const bool single = pnlm_single_turn(true, q, k);
+            expect(single == ((k == 23 && q <= 3) || (k == 27 && q == 2)), "SM75 single-turn PNLM schedule");
+            if (single) {
+                const auto id = "pnlm_match_q" + std::to_string(q) + "_k" + std::to_string(k) + "_m1_single";
+                expect(nss_vk::shader(id).count != 0, id.c_str());
+            }
+        }
+    }
     // RTX 5080 (NVIDIA 595): subgroup 32 only, 48 KiB.
     const auto nvidia = nss_vk::classify(device(32, 32, 48));
     expect(nvidia.support == Support::native && nvidia.native_lanes == 32 && nvidia.missing.empty(), "nvidia native");
