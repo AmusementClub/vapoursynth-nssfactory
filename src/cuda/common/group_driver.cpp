@@ -210,6 +210,12 @@ struct Driver : GroupFilterConfig {
     PlanOrder order;
 };
 
+RowCopy staging_copy(const Driver& d, std::size_t row_bytes, int height) {
+    if (d.model == nss::Model::WNNM && wnnm_stream_rows(row_bytes, height, d.radius, d.mode == GroupMode::Rolling))
+        return RowCopy::streaming;
+    return RowCopy::cached;
+}
+
 // A guide clip comes from the host; the device also holds guide frames when
 // the first of two stages makes them.
 bool guide_clip(const Driver& d) { return d.guide != nullptr; }
@@ -1114,9 +1120,7 @@ const VSFrame* frame_output(Driver* d, int n, VSFrameContext* ctx, VSCore* core,
         // (direct_in[region]); likewise an output plane (direct_out[c]).
         std::vector<const VSFrame*> direct_in(static_cast<std::size_t>(downloads), nullptr);
         std::array<bool, 3> direct_out{};
-        const auto copy = d->model == nss::Model::WNNM && wnnm_stream_rows(row_bytes, p.height, radius)
-                              ? RowCopy::streaming
-                              : RowCopy::cached;
+        const auto copy = staging_copy(*d, row_bytes, p.height);
         const auto stage = [&](int region, const VSFrame* frame, int plane) {
             if (d->frame_memory->pinned(frame, plane)) {
                 direct_in[region] = frame;
@@ -1883,6 +1887,7 @@ std::shared_ptr<ChunkStore> compute_chunk(Driver* d, std::optional<SlotPool<Stag
                 const std::size_t row_bytes = static_cast<std::size_t>(p.width) * d->vi.format.bytesPerSample;
                 std::uint8_t* base = g.roll_base[plane];
                 const std::size_t region = g.roll_step[plane];
+                const auto copy = staging_copy(*d, row_bytes, p.height);
                 const RollTurn& turn = *turns[j];
                 direct[j].assign(turn.uploads.size(), RollDirect{});
                 const std::size_t channels = static_cast<std::size_t>(d->channels);
@@ -1894,7 +1899,7 @@ std::shared_ptr<ChunkStore> compute_chunk(Driver* d, std::optional<SlotPool<Stag
                             used = true;
                         } else {
                             stage_plane(vsapi->getReadPtr(f, plane + c), vsapi->getStride(f, plane + c), row_bytes,
-                                        p.height, base + ((i * clips + clip) * channels + c) * region);
+                                        p.height, base + ((i * clips + clip) * channels + c) * region, copy);
                             if (d->packed_host) {
                                 direct[j][i][clip * channels + c] = {f, true};
                                 used = true;
