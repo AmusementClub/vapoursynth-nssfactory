@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Kernel-level timing of the exact spatial matchers on a 1080p plane (not a
+// Kernel-level timing of the exact matchers on a 1080p plane (not a
 // test): bench_cuda_match [reps]. Each line is one shape, every path that
 // takes it timed with CUDA events over `reps` launches after a warm-up, the
-// paths' outputs checked for the same bits.
+// paths' outputs checked for the same bits. NSS_BENCH_SWEEP=wnnm compares
+// the two WNNM policies directly, independent of device admission.
 #include "cuda/common/match.hpp"
 #include "cuda/runtime/error.hpp"
 #include "cuda/runtime/memory.hpp"
@@ -61,6 +62,7 @@ int main(int argc, char** argv) {
     };
     std::vector<Shape> shapes;
     const char* sweep = std::getenv("NSS_BENCH_SWEEP");
+    const bool wnnm = sweep && std::strcmp(sweep, "wnnm") == 0;
     if (sweep && *sweep == '2') {
         // Generalization sweep: wide windows (tree), groups 34 to 64
         // (chain), blocks 12 and 16 at steps the column and square matchers
@@ -90,7 +92,7 @@ int main(int argc, char** argv) {
                 shapes.push_back({block, std::max(1, block / 2), range, 16});
             }
         }
-    } else {
+    } else if (!wnnm) {
         for (const int range : {4, 6, 9, 12, 16}) shapes.push_back({8, 8, range, 8});
         for (const int group : {2, 4, 16, 32}) shapes.push_back({8, 8, 9, group});
         for (const int step : {1, 2, 3, 4, 5, 6, 7}) shapes.push_back({8, step, 9, 8});
@@ -102,7 +104,7 @@ int main(int argc, char** argv) {
     cudaEvent_t start, stop;
     NSS_CUDA_CHECK(cudaEventCreate(&start));
     NSS_CUDA_CHECK(cudaEventCreate(&stop));
-    std::printf("block step range group refs | general_us window_us column_us | window/general same\n");
+    if (!wnnm) std::printf("block step range group refs | general_us window_us column_us | window/general same\n");
     for (const Shape& s : shapes) {
         const auto grid = nss_cuda::make_raster_grid(width, height, s.block, s.step);
         const nss_cuda::MatchGeometry g{width, height, width, s.block, s.range, s.group};
@@ -207,8 +209,7 @@ int main(int argc, char** argv) {
     nss_cuda::DeviceBuffer table(pointers.size() * sizeof(const float*));
     NSS_CUDA_CHECK(cudaMemcpy(table.get(), pointers.data(), table.bytes(), cudaMemcpyHostToDevice));
     const nss_cuda::TemporalWindow tw{table.as<const float*>(), 3, 1, 1, 0, 3, 2, 4};
-    std::printf("temporal block step range group refs | lanes_us window_seeded_us | speed same\n");
-    for (const Shape& s : std::vector<Shape>{{8, 8, 9, 8}, {8, 8, 7, 8}, {8, 6, 9, 16}, {8, 8, 12, 16}, {6, 6, 9, 16}}) {
+    const auto compare = [&](const Shape& s, bool temporal) {
         const auto grid = nss_cuda::make_raster_grid(width, height, s.block, s.step);
         const nss_cuda::MatchGeometry g{width, height, width, s.block, s.range, s.group};
         const int n = grid.count();
@@ -218,13 +219,23 @@ int main(int argc, char** argv) {
         for (int p = 0; p < 2; ++p) {
             nss_cuda::DeviceBuffer o(static_cast<std::size_t>(n) * s.group * sizeof(nss_cuda::DeviceMatch));
             nss_cuda::DeviceBuffer c(n * sizeof(int));
+            auto search = tw;
+            if (wnnm) search.tuning = p ? nss_cuda::MatchTuning::wnnm : nss_cuda::MatchTuning::paired;
             const auto run = [&] {
-                if (p == 0) {
-                    nss_cuda::predictive_match(g, tw, grid, 0, n, o.as<nss_cuda::DeviceMatch>(), c.as<int>(), nullptr);
-                    return true;
+                auto* out = o.as<nss_cuda::DeviceMatch>();
+                auto* count = c.as<int>();
+                if (!temporal) {
+                    return nss_cuda::spatial_match_window(d_plane.as<float>(), g, grid, 0, n, out, count, nullptr,
+                                                          search.tuning);
                 }
-                return nss_cuda::predictive_match_window(g, tw, grid, 0, n, o.as<nss_cuda::DeviceMatch>(), c.as<int>(),
-                                                         nullptr);
+                // Each WNNM policy chooses its own centre seed threshold.
+                // The ordinary sweep times only a successful window launch in column two.
+                if (wnnm || p) {
+                    const bool seeded = nss_cuda::predictive_match_window(g, search, grid, 0, n, out, count, nullptr);
+                    if (seeded || !wnnm) return seeded;
+                }
+                nss_cuda::predictive_match(g, search, grid, 0, n, out, count, nullptr);
+                return true;
             };
             if (!run()) continue;
             NSS_CUDA_CHECK(cudaEventRecord(start));
@@ -239,15 +250,35 @@ int main(int argc, char** argv) {
             NSS_CUDA_CHECK(cudaMemcpy(host[p].data(), o.get(), o.bytes(), cudaMemcpyDeviceToHost));
             NSS_CUDA_CHECK(cudaMemcpy(host_counts[p].data(), c.get(), c.bytes(), cudaMemcpyDeviceToHost));
         }
-        bool same = us[1] >= 0;
+        bool same = us[0] >= 0 && us[1] >= 0;
         for (int r = 0; same && r < n; ++r) {
-            same = host_counts[0][r] == host_counts[1][r] &&
+            same = host_counts[0][r] > 0 && host_counts[0][r] <= s.group && host_counts[0][r] == host_counts[1][r] &&
                    !std::memcmp(host[0].data() + static_cast<std::size_t>(r) * s.group,
                                 host[1].data() + static_cast<std::size_t>(r) * s.group,
                                 sizeof(nss_cuda::DeviceMatch) * host_counts[0][r]);
         }
+        if (wnnm) std::printf("%-8s", temporal ? "temporal" : "spatial");
         std::printf("%8d %4d %5d %5d %6d | %8.1f %16.1f | %6.3f %s\n", s.block, s.step, s.range, s.group, n, us[0],
                     us[1], us[1] > 0 ? us[0] / us[1] : 0.0, agreement(us[1], same));
+        return same;
+    };
+    if (wnnm) {
+        std::printf("WNNM       block step range group refs | prior_us          tuned_us | speed same\n");
+        bool ok = true;
+        for (int range = 7; range <= 12; ++range) {
+            for (int group : {8, 16, 32}) {
+                if (!compare({8, 8, range, group}, false)) ok = false;
+            }
+        }
+        for (int range = 5; range <= 12; ++range) {
+            for (int group : {16, 32}) {
+                if (!compare({8, 8, range, group}, true)) ok = false;
+            }
+        }
+        return ok ? 0 : 1;
     }
+    std::printf("temporal block step range group refs | lanes_us window_seeded_us | speed same\n");
+    constexpr Shape temporal_shapes[]{{8, 8, 9, 8}, {8, 8, 7, 8}, {8, 6, 9, 16}, {8, 8, 12, 16}, {6, 6, 9, 16}};
+    for (const Shape& s : temporal_shapes) compare(s, true);
     return 0;
 }
