@@ -1151,8 +1151,9 @@ __global__ void __launch_bounds__(1024 / PIX, (kPairedMinBlocks<S, PIX>)) tempor
     }
 }
 
-template <int S, int Pixels = (S >= 4 ? 8 : 4)>
+template <int S, bool Linear = false>
 bool try_luma_tile_s(const NlmTileArgs& a, cudaStream_t stream) {
+    static_assert(!Linear || nss::gpuhost::nlm_linear_pairs(true, S, 1, true));
     if (a.d == 0) {
         if (a.a <= 4) return launch_spatial_luma<4, S>(a, stream);
         if (a.a <= 8) return launch_spatial_luma<8, S>(a, stream);
@@ -1182,12 +1183,13 @@ bool try_luma_tile_s(const NlmTileArgs& a, cudaStream_t stream) {
             temporal_luma_tile<S, false, true><<<grid, 256, bytes(pair), stream>>>(a);
         else {
             // The four-output kernel needs separate horizontal maps even at S=12.
-            constexpr bool reuse = Pixels == 8 && S >= 9;
-            constexpr int pitch = paired_pitch<S, Pixels>();
+            constexpr int pixels = Linear || S < 4 ? 4 : 8;
+            constexpr bool reuse = pixels == 8 && S >= 9;
+            constexpr int pitch = paired_pitch<S, pixels>();
             constexpr int storage = 2 * side * (pitch + (reuse ? 0 : 32));
             static_assert(pitch >= side && pitch % 4 == 0 && storage * sizeof(float) <= kTileSharedBytes);
-            const auto shared = reuse ? storage * sizeof(float) : bytes(storage);
-            temporal_luma_tile<S, false, false, Pixels><<<grid, 1024 / Pixels, shared, stream>>>(a);
+            const auto shared = Linear || reuse ? storage * sizeof(float) : bytes(storage);
+            temporal_luma_tile<S, false, false, pixels><<<grid, 1024 / pixels, shared, stream>>>(a);
         }
     }
     NSS_CUDA_CHECK_LAUNCH();
@@ -1197,8 +1199,7 @@ bool try_luma_tile(const NlmTileArgs& a, cudaStream_t stream, bool sm75) {
     if (a.mode != NlmTileMode::Generic || a.channels != 1 || a.distance != NlmDistance::Luma) return false;
     const bool plain = a.weight_mode == NlmWeight::Welsch && a.src[0].p[0] == a.ref[0].p[0];
     if (a.d == 0 && !plain) return false;
-    if (nss::gpuhost::nlm_linear_pairs(sm75, a.s, a.d, plain))
-        return a.s == 8 ? try_luma_tile_s<8, 4>(a, stream) : try_luma_tile_s<12, 4>(a, stream);
+    const bool linear = nss::gpuhost::nlm_linear_pairs(sm75, a.s, a.d, plain);
     switch (a.s) {
         case 1:
             return try_luma_tile_s<1>(a, stream);
@@ -1215,7 +1216,7 @@ bool try_luma_tile(const NlmTileArgs& a, cudaStream_t stream, bool sm75) {
         case 7:
             return try_luma_tile_s<7>(a, stream);
         case 8:
-            return try_luma_tile_s<8>(a, stream);
+            return linear ? try_luma_tile_s<8, true>(a, stream) : try_luma_tile_s<8>(a, stream);
         case 9:
             return try_luma_tile_s<9>(a, stream);
         case 10:
@@ -1223,7 +1224,7 @@ bool try_luma_tile(const NlmTileArgs& a, cudaStream_t stream, bool sm75) {
         case 11:
             return try_luma_tile_s<11>(a, stream);
         case 12:
-            return try_luma_tile_s<12>(a, stream);
+            return linear ? try_luma_tile_s<12, true>(a, stream) : try_luma_tile_s<12>(a, stream);
 
         default:
             return false;

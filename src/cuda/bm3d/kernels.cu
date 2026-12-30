@@ -931,16 +931,18 @@ constexpr int kWienerMinBlocks = 12;
 #endif
 
 // Even a minimum of one can change allocation for unrelated layouts.
+template <class Layout, bool DenseTuring>
+constexpr int kCooperativeMinBlocks =
+    Layout::kLocalGains && Layout::kThreads == 64 ? (DenseTuring ? 8 : kWienerMinBlocks) : 0;
+
 template <int B, int G, bool Wiener, bool Fused, bool WarpOrder, bool DenseTuring = false>
 __global__ void __launch_bounds__(CooperativeLayout<B, G, Wiener, WarpOrder>::kThreads,
-                                  CooperativeLayout<B, G, Wiener, WarpOrder>::kLocalGains &&
-                                          CooperativeLayout<B, G, Wiener, WarpOrder>::kThreads == 64
-                                      ? (DenseTuring ? 8 : kWienerMinBlocks) : 0)
+                                  (kCooperativeMinBlocks<CooperativeLayout<B, G, Wiener, WarpOrder>, DenseTuring>))
     cooperative_groups_kernel(Bm3dGroupArgs args) {
     static_assert(!Wiener || !WarpOrder, "warp Wiener keeps its original contraction boundaries");
     using Layout = CooperativeLayout<B, G, Wiener, WarpOrder>;
-    static_assert(!DenseTuring || (B == 8 && G == 32 && Wiener && Fused && !WarpOrder &&
-                                   Layout::kLocalGains && Layout::kThreads == 64 && Layout::kGroups == 1));
+    static_assert(!DenseTuring || (B == 8 && G == 32 && Wiener && Fused && !WarpOrder && Layout::kLocalGains &&
+                                   Layout::kThreads == 64 && Layout::kGroups == 1));
     __shared__ float tile[Layout::kGroups * Layout::kStorage];
     float weights[Layout::kGroups];
     constexpr bool kGainLane = Layout::kLocalGains;
@@ -1209,7 +1211,7 @@ __global__ void __launch_bounds__(B * G) wiener_coop_kernel(Bm3dGroupArgs a) {
 #endif
 
 template <int B, int G, bool Wiener>
-bool launch_cooperative_stage(Bm3dGroupArgs args, cudaStream_t stream, bool sm75) {
+bool launch_cooperative_stage(Bm3dGroupArgs args, cudaStream_t stream, [[maybe_unused]] bool sm75) {
 #if defined(NSS_CUDA_BM3D_SM120_WIENER) || defined(NSS_CUDA_BM3D_SM75_WIENER)
     if constexpr (Wiener && ((B == 16 && (G == 8 || G == 16)) || (B == 8 && G == 16))) {
         if (args.fused.num) {
@@ -1218,7 +1220,7 @@ bool launch_cooperative_stage(Bm3dGroupArgs args, cudaStream_t stream, bool sm75
             NSS_CUDA_CHECK(cudaFuncGetAttributes(&image, (wiener_coop_kernel<B, G>)));
             bool admitted = false;
 #if defined(NSS_CUDA_BM3D_SM75_WIENER)
-            admitted = sm75 && image.ptxVersion == 75 && image.binaryVersion == 75;
+            admitted = sm75 && bm3d_sm75_image(image.ptxVersion, image.binaryVersion);
 #endif
 #if defined(NSS_CUDA_BM3D_SM120_WIENER)
             admitted |= image.ptxVersion == 120 && image.binaryVersion == 120;
@@ -1340,7 +1342,7 @@ void bm3d_filter_groups(const Bm3dGroupArgs& args, int step, cudaStream_t stream
     if (sm75 && args.ref && args.fused.num && dense_wiener_8x32(args.block, args.group, step)) {
         cudaFuncAttributes image{};
         NSS_CUDA_CHECK(cudaFuncGetAttributes(&image, (cooperative_groups_kernel<8, 32, true, true, false, true>)));
-        if (image.ptxVersion == 75 && image.binaryVersion == 75) {
+        if (bm3d_sm75_image(image.ptxVersion, image.binaryVersion)) {
             cooperative_groups_kernel<8, 32, true, true, false, true><<<args.batch, 64, 0, stream>>>(args);
             NSS_CUDA_CHECK_LAUNCH();
             return;

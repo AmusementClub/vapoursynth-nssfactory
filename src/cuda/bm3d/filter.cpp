@@ -93,15 +93,13 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         config.channels = 3;
         config.shared_match = true;
     }
+    const bool forced_jit =
+        bm3d_jit_override(std::getenv("CUDA_FORCE_PTX_JIT")) || bm3d_jit_override(std::getenv("CUDA_FORCE_JIT"));
+    const bool sm75 = bm3d_turing(config.device.cc_major, config.device.cc_minor,
+                                  config.device.support == Support::native, forced_jit);
+
     // One plane, or with chroma each filtered plane of the unit in turn: its
     // own sigma (l.plane[c] is planes[c]), values, patch records and sums.
-    const auto forced = [](const char* key) {
-        const char* value = std::getenv(key);
-        return value && value[0] == '1';
-    };
-    const bool sm75 = bm3d_turing(config.device.cc_major, config.device.cc_minor,
-                                  config.device.support == Support::native,
-                                  forced("CUDA_FORCE_PTX_JIT") || forced("CUDA_FORCE_JIT"));
     config.launch = [sm75](const GroupLaunch& l) {
         Bm3dGroupArgs args{};
         args.src = l.src;
