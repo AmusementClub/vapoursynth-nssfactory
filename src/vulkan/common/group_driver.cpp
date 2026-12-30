@@ -749,9 +749,7 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
     const bool spatial_sync =
         d.radius == 0 &&
         ((luma8 && bm && ((p.step >= 2 && p.step <= 4) || (p.group == 16 && p.wiener))) ||
-         (luma8 && wnnm && ((p.group <= 16 && p.step == 4) ||
-                            (p.group == 16 && (p.step == 2 || p.step == 3)) ||
-                            (p.group == 32 && (p.step == 2 || p.step == 3 || (p.step >= 5 && p.step <= 8))))) ||
+         (luma8 && wnnm && ((p.group <= 16 && p.step == 4) || (p.group == 16 && (p.step == 2 || p.step == 3)))) ||
          (nvidia && bm && u.channels == 1 && p.block == 16 && p.step == 8 && (p.group == 8 || p.group == 16)));
     const auto schedule = [&] {
         constexpr auto rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -826,8 +824,11 @@ void filter_center(Driver& d, VkCommandBuffer commands, const BatchBuffers& buff
         launch.scratch = buffers.scratch ? buffers.scratch.address() : 0;
         launch.channel_active = write;
         launch.fused = fixed;
+        // The fused G32 solve benefits from this boundary after either
+        // seed producer and after spatial matching, across block sizes.
         const bool wide = window_seeded && nss::gpuhost::wnnm_wide_prediction(geometry, p.ps_num, p.ps_range);
-        if ((nvidia && wnnm && wide) || spatial_sync || (square_seeded && (joint || predict_sync))) schedule();
+        const bool wnnm_sync = nvidia && wnnm && (p.group > 16 || wide);
+        if (wnnm_sync || spatial_sync || (square_seeded && (joint || predict_sync))) schedule();
         d.launch(launch);
         // The next batch's matches and scratch reuse the buffers.
         compute_barrier(*d.device, commands);

@@ -4,12 +4,13 @@
 // the disjoint index pairs of a round-robin schedule, so the rotations of a
 // round commute and the result does not depend on scheduling; g then takes
 // J^T g J and v takes v J. Every matrix of the workgroup has KN = N and its
-// own g, v and cs (s_g, s_v, s_cs at gb, gb, cb); they share s_flag (the
-// last round of the sweep that rotated, plus one; set by atomic max), and the
-// sweeps go on until no matrix rotates (a converged matrix is not changed by
-// further sweeps). Called by every invocation of the workgroup.
+// own g, v and cs (s_g, s_v, s_cs at gb, gb, cb). The workgroup votes
+// with a single ballot in WNNM_WARP_SOLVE or records the last rotation
+// by atomic max on s_flag. Sweeps stop when no matrix rotates. Further
+// sweeps leave a converged matrix unchanged. Called by the whole workgroup.
 //
-// Needs: N (even), shared float s_g[], s_v[], s_cs[], shared int s_flag.
+// Needs: N (even), shared float s_g[], s_v[], s_cs[] and, outside
+// WNNM_WARP_SOLVE, shared int s_flag.
 #ifndef NSS_VK_WNNM_BLOCK_JACOBI_GLSL
 #define NSS_VK_WNNM_BLOCK_JACOBI_GLSL
 
@@ -56,9 +57,16 @@ void block_jacobi(int gb, int cb, int lane, bool identity) {
     const float floor_ = tolerance * trace / float(k);
     const int row_first = lane / hk, mine = lane % hk;
     for (int sweep = 0; sweep < 30; ++sweep) {
+#ifdef WNNM_WARP_SOLVE
+        bool rotated = false;
+#else
         if (gl_LocalInvocationIndex == 0u) s_flag = 0;  // one writer (nss_cuda: every matrix's lane 0)
         barrier();
+#endif
         for (int round = 0; round < k - 1; ++round) {
+#ifdef WNNM_WARP_SOLVE
+            bool pair_rotated = false;
+#endif
             int p, q;
             float c = 1.0f, sn = 0.0f;
             if (repeat_rotation || lane < hk) {
@@ -69,9 +77,13 @@ void block_jacobi(int gb, int cb, int lane, bool identity) {
                     const float t = copysign_one(theta) / (abs(theta) + sqrt(theta * theta + 1.0f));
                     c = 1.0f / sqrt(t * t + 1.0f);
                     sn = t * c;
+#ifdef WNNM_WARP_SOLVE
+                    pair_rotated = true;
+#else
                     // The round rotated: atomically (lanes of a round store at
                     // once; plain stores of one value would still race).
                     if (!repeat_rotation || lane < hk) atomicMax(s_flag, round + 1);
+#endif
                 }
                 if (!repeat_rotation || lane < hk) {
                     s_cs[cb + 2 * lane] = c;
@@ -81,10 +93,21 @@ void block_jacobi(int gb, int cb, int lane, bool identity) {
             barrier();
             // No pair of this round rotates: nothing to apply (the barrier
             // stays: the next round writes what this test reads).
+#ifdef WNNM_WARP_SOLVE
+            // One native subgroup covers both 16-lane matrices. Use
+            // the whole ballot, including an idle last segment, so
+            // both halves take the same branches around barriers.
+            if (subgroupBallot(pair_rotated).x == 0u) {
+                barrier();
+                continue;
+            }
+            rotated = true;
+#else
             if (s_flag != round + 1) {
                 barrier();
                 continue;
             }
+#endif
             if (!repeat_rotation) {
                 c = s_cs[cb + 2 * mine];
                 sn = s_cs[cb + 2 * mine + 1];
@@ -151,10 +174,14 @@ void block_jacobi(int gb, int cb, int lane, bool identity) {
             }
             barrier();
         }
+#ifdef WNNM_WARP_SOLVE
+        if (!rotated) break;
+#else
         // Every invocation takes the sweep's verdict before lane 0 may reset it.
         const int rotated = s_flag;
         barrier();
         if (rotated == 0) break;
+#endif
     }
 #ifdef WNNM_JACOBI_PAIR
     [[unroll]] for (int i = 0; i < N; ++i) s_v[gb + i * N + lane] = column[i];

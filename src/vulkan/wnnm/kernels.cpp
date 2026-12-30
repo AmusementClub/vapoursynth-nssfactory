@@ -63,17 +63,23 @@ const Pipeline& WnnmKernels::pipeline(const WnnmShader& shader, bool uncentered,
     return it->second;
 }
 
+WnnmKernels::BlockPipelines WnnmKernels::block_pipelines(bool uncentered, int group) {
+    const auto& caps = device_->caps();
+    const auto width = gram_subgroup_size(caps, group <= 16 ? 16 : 32, force_emulation_);
+    const bool warp = !disable_warp_solve_ && wnnm_warp_solve(caps.vendor_id == 0x10de, width);
+    if (group <= 16) return {pipeline(warp ? kGramWarp16 : kGramBlock16, uncentered), nullptr};
+    if (warp) return {pipeline(kGramFused32, uncentered, group), nullptr};
+    return {pipeline(kGramBlock32, uncentered, group), &pipeline(kGramApply32, uncentered, group)};
+}
+
 void WnnmKernels::prepare(int group, bool residual) {
     if (group < 1 || group > 32) throw std::logic_error("nss_vk: unsupported WNNM group size");
     if (group <= 8) {
         pipeline(kGramRows);
         pipeline(kGramSolve);
         pipeline(kGramApply);
-    } else if (group <= 16) {
-        pipeline(kGramBlock16, !residual);
     } else {
-        pipeline(kGramBlock32, !residual, group);
-        pipeline(kGramApply32, !residual, group);
+        block_pipelines(!residual, group);
     }
 }
 
@@ -106,14 +112,14 @@ void WnnmKernels::filter(VkCommandBuffer commands, const WnnmGroupArgs& a) {
         dispatch(commands, pipeline(kGramSolve), &push, (batch + kSolveWorkgroup - 1) / kSolveWorkgroup);
         compute_barrier(*device_, commands);
         dispatch(commands, pipeline(kGramApply), &push, split);
-    } else if (a.group <= 16) {
-        dispatch(commands, pipeline(kGramBlock16, !a.residual), &push, (batch + 1) / 2);
     } else {
-        if (!a.scratch) throw std::logic_error("nss_vk: WNNM groups above 16 need the eigen scratch");
-        dispatch(commands, pipeline(kGramBlock32, !a.residual, a.group), &push, batch);
-        compute_barrier(*device_, commands);
-        dispatch(commands, pipeline(kGramApply32, !a.residual, a.group), &push,
-                 (batch + kGroupsPerApplyWorkgroup - 1) / kGroupsPerApplyWorkgroup);
+        if (a.group > 16 && !a.scratch) throw std::logic_error("nss_vk: WNNM groups above 16 need the eigen scratch");
+        const auto [solve, apply] = block_pipelines(!a.residual, a.group);
+        dispatch(commands, solve, &push, a.group <= 16 ? (batch + 1) / 2 : batch);
+        if (apply) {
+            compute_barrier(*device_, commands);
+            dispatch(commands, *apply, &push, (batch + kGroupsPerApplyWorkgroup - 1) / kGroupsPerApplyWorkgroup);
+        }
     }
 }
 

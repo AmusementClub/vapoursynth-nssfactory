@@ -458,6 +458,12 @@ foreach(_nss_emu 0 1)
     endif()
   endforeach()
 endforeach()
+# Single-subgroup WNNM: vote over both G16 matrices or keep the
+# G32 projection in registers through reconstruction.
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_warp_n16_n wnnm/gram_block.comp LIGHT
+                  DEFINES N=16 WARP_EMULATED=0 WNNM_WARP_SOLVE=1)
+nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_fused_g32_n wnnm/gram_block.comp LIGHT
+                  DEFINES N=32 WARP_EMULATED=0 G32_OPTIMIZED=1 WNNM_WARP_SOLVE=1)
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_solve wnnm/gram_solve.comp LIGHT)
 nss_vk_add_shader(NSS_VK_SPIRV_SOURCES wnnm_gram_apply wnnm/gram_apply.comp)
 # Groups of 17 to 32: X = A M after the block kernel (no warp operations).

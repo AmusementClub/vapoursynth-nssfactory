@@ -39,6 +39,7 @@ struct WnnmGroupArgs {
 
 // Floats of scratch per group: the Gram matrix, M and the weight up to 8
 // patches. From 17 patches the solver and (M, weight) reuse the same space.
+// Retain that stride and batching even if the projection stays in registers.
 std::size_t wnnm_scratch_floats(int group);
 
 class WnnmKernels {
@@ -52,17 +53,24 @@ public:
     void filter(VkCommandBuffer commands, const WnnmGroupArgs& args);
     // Tests: the emulated warp layer on any device.
     void force_emulation(bool on) noexcept { force_emulation_ = on; }
+    // Tests: exercise the portable native kernels on a single-warp device.
+    void disable_warp_solve(bool on) noexcept { disable_warp_solve_ = on; }
     // Tests: rows of at most `x` workgroups (default 65535), so that small
     // batches take the multi-row dispatch.
     void limit_groups_x(std::uint32_t x) noexcept { max_groups_x_ = x; }
     const Device& device() const noexcept { return *device_; }
 
 private:
+    struct BlockPipelines {
+        const Pipeline& solve;
+        const Pipeline* apply;
+    };
+    BlockPipelines block_pipelines(bool uncentered, int group);
     const Pipeline& pipeline(const WnnmShader& shader, bool uncentered = false, int group = 32);
     void dispatch(VkCommandBuffer commands, const Pipeline& p, const void* push, std::uint32_t groups) const;
 
     std::shared_ptr<Device> device_;
-    bool force_emulation_ = false;
+    bool force_emulation_ = false, disable_warp_solve_ = false;
     std::uint32_t max_groups_x_ = 65535;
     std::mutex mutex_;
     std::map<std::string, Pipeline> pipelines_;

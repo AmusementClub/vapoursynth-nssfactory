@@ -18,8 +18,13 @@ inline constexpr WnnmShader kGramRows{"wnnm_gram_rows", 8};
 inline constexpr WnnmShader kGramSolve{"wnnm_gram_solve", 0};
 inline constexpr WnnmShader kGramApply{"wnnm_gram_apply", 0};
 inline constexpr WnnmShader kGramBlock16{"wnnm_gram_block_n16", 16};
+inline constexpr WnnmShader kGramWarp16{"wnnm_gram_warp_n16", 16};
 inline constexpr WnnmShader kGramBlock32{"wnnm_gram_block_g32", 32, 0, true};
+inline constexpr WnnmShader kGramFused32{"wnnm_gram_fused_g32", 32, 0, true};
 inline constexpr WnnmShader kGramApply32{"wnnm_gram_apply_g32", 32, 128};
+
+// The vote spans both G16 matrices. The fused G32 solve exchanges all columns.
+constexpr bool wnnm_warp_solve(bool nvidia, std::uint32_t width) { return nvidia && width == 32; }
 
 // The solver and apply shader must use the same column count even if
 // one of them emulates its subgroup. Only a native solver can pair leaves.

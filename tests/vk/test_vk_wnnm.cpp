@@ -196,15 +196,20 @@ void run_case(const std::shared_ptr<Device>& device, WnnmKernels& kernels, const
     const std::vector<float> want = cpu_result(c, src, m, sigma);
     // Native, emulated, and native in rows of three workgroups; batches that
     // do not divide the grid (idle lanes and groups of a workgroup).
-    std::vector<float> got[3];
-    for (int pass = 0; pass < 3; ++pass) {
+    // Also run the portable native G16 and split G32 paths on NVIDIA.
+    std::vector<float> got[4];
+    const bool portable = c.group > 8 && device->caps().vendor_id == 0x10de;
+    for (int pass = 0; pass < (portable ? 4 : 3); ++pass) {
+        kernels.disable_warp_solve(pass == 3);
         kernels.force_emulation(pass == 1);
         kernels.limit_groups_x(pass == 2 ? 3 : 65535);
         const char* batch = std::getenv("NSS_VK_TEST_BATCH");
         got[pass] = gpu_result(device, kernels, aggregator, c, src, m, batch ? std::atoi(batch) : 37, sigma);
     }
     kernels.force_emulation(false);
+    kernels.disable_warp_solve(false);
     kernels.limit_groups_x(65535);
+    if (portable) CHECK(got[0] == got[3], "%s: single-warp and portable solves differ", label);
     CHECK(got[0] == got[1], "%s: native and emulated layers differ", label);
     CHECK(got[0] == got[2], "%s: the dispatch in rows differs", label);
     const double db = psnr(want, got[0]);
@@ -270,6 +275,13 @@ int main(int argc, char** argv) {
     for (const int group : {18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31}) {
         run_case(device, kernels, aggregator, Case{79, 67, 8, group, 4, 7, false, true});
     }
+    // Range one fills at most nine entries, fewer still at the image
+    // edges. Exercise zero-padded columns and absent reflector rows.
+    for (int group : {9, 16, 17, 25, 32}) {
+        for (bool residual : {false, true})
+            run_case(device, kernels, aggregator, Case{51, 43, 8, group, 5, 1, residual, true});
+    }
+    for (int group : {13, 19, 27}) run_case(device, kernels, aggregator, Case{61, 47, 7, group, 4, 2, true, false});
     const char* timing = std::getenv("NSS_VK_TEST_TIME");
     if (timing && timing[0] == '1') time_kernels(device, kernels, aggregator);
     std::printf("vk wnnm: %d failures\n", failures);

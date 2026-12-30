@@ -54,6 +54,10 @@ nss_vk::DeviceCaps device(std::uint32_t min_size, std::uint32_t max_size, std::u
 }
 
 void check_wnnm_schedule() {
+    for (const auto& shader : {nss_vk::kGramWarp16, nss_vk::kGramFused32}) {
+        const auto id = std::string(shader.name) + "_n";
+        expect(nss_vk::shader(id).count != 0, id.c_str());
+    }
     for (int lanes : {16, 32}) {
         const auto id = "match_lane_b8_l" + std::to_string(lanes) + "_c1_p_n_ps2_seed";
         expect(nss_vk::shader(id).count != 0, id.c_str());
@@ -65,8 +69,12 @@ void check_wnnm_schedule() {
     for (int group = 17; group <= 32; ++group) {
         for (bool nvidia : {false, true}) {
             const int columns = nvidia ? group : 32;
-            for (unsigned width : {0u, 32u, 64u}) {
+            for (unsigned width : {0u, 16u, 32u, 64u}) {
                 const auto solve = nss_vk::wnnm_gram_schedule(nss_vk::kGramBlock32, group, nvidia, width);
+                const auto fused = nss_vk::wnnm_gram_schedule(nss_vk::kGramFused32, group, nvidia, width);
+                expect(nss_vk::wnnm_warp_solve(nvidia, width) == (nvidia && width == 32),
+                       "WNNM single-warp solve requires native NVIDIA warp");
+                expect(solve.columns == fused.columns && solve.paired == fused.paired, "WNNM fused solver schedule");
                 const auto apply = nss_vk::wnnm_gram_schedule(nss_vk::kGramApply32, group, nvidia, width);
                 expect(solve.columns == columns && apply.columns == columns, "WNNM solve/apply column agreement");
                 expect(solve.paired == (nvidia && width == 32 && group >= 24) && !apply.paired,

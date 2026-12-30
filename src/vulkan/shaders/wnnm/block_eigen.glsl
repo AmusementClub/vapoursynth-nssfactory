@@ -16,7 +16,8 @@
 // integers stored as float bits.
 //
 // Needs: N == 32, common/warp.glsl (WARP_L 32), wnnm/common.glsl (Scratch),
-// shared float s_g[N * N], s_v[N * N], s_fast[N], s_slow[2 * N].
+// shared float s_g[N * N], s_v[] (full rows or four-reflector panels),
+// s_fast[N], s_slow[2 * N].
 #ifndef NSS_VK_WNNM_BLOCK_EIGEN_GLSL
 #define NSS_VK_WNNM_BLOCK_EIGEN_GLSL
 
@@ -191,7 +192,18 @@ const int kSrc = kNewlam + kK, kKsrc = kSrc + kK, kDsrc = kKsrc + kK, kOrg = kDs
 const int kCounts = kRr + 2 * kK;
 
 // The reflectors are zero-padded once before the leaf solves.
+#ifdef G32_FUSED
+// As in block_tridiag.cuh, panel b packs four reflector tails for
+// columns 4*b+1 .. N-1. The preceding panels span b*(N+1-2*b)
+// quads. Keep explicit zeros within each quad, even for a missing row.
+int panel_index(int j, int c) {
+    const int b = j / 4;
+    return 4 * (b * (N + 1 - 2 * b) + c - 4 * b - 1) + j % 4;
+}
+float reflector(int j, int c) { return s_v[panel_index(j, c)]; }
+#else
 float reflector(int j, int c) { return s_v[j * kK + c]; }
+#endif
 
 #if defined(G32_OPTIMIZED) && !WARP_EMULATED
 // The two lanes owning a row are eight apart in the same half
@@ -729,7 +741,11 @@ void block_eigen(uint64_t dc) {
     s_fast[row] = tau;
     for (int t = 0, c = row; t < k; ++t) {
         const float value = s_g[row * k + c];
+#ifdef G32_FUSED
+        if (c > 4 * (row / 4)) s_v[panel_index(row, c)] = c > row && tau != 0.0f ? value : 0.0f;
+#else
         s_v[row * k + c] = c > row && tau != 0.0f ? value : 0.0f;
+#endif
         if (row + 2 >= k && c == row) {
             s_slow[row] = value;
             if (row + 1 == k) s_slow[k + row] = 0.0f;
