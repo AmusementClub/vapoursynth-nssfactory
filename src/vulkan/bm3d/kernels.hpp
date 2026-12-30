@@ -28,8 +28,8 @@ struct Bm3dGroupArgs {
     VkDeviceAddress ref = 0;
     VkDeviceAddress matches = 0;  // batch * group (group-strided)
     VkDeviceAddress counts = 0;   // batch
-    // batch * bm3d_scratch_floats(block, group, wiener) floats (shapes whose
-    // cubes do not fit shared memory), else unused.
+    // batch * bm3d_scratch_floats(block, group, wiener, caps, step) floats
+    // for external cubes or Wiener gains, else unused.
     VkDeviceAddress scratch = 0;
     std::int64_t plane_offset = 0;  // floats from a table's plane to the plane filtered (a channel of a unit)
     int pitch = 0;                  // floats; also the cells per row of `fused`

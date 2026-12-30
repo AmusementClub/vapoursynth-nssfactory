@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cuda/common/aggregate.hpp"
+#include "cuda/common/aggregate_schedule.hpp"
 #include "cuda/runtime/error.hpp"
 
 #include <cub/block/block_scan.cuh>
@@ -614,12 +615,11 @@ void OrderedAggregator::run(const float* values, const AggregatePatch* patches, 
     // IDs in the local lists are relative to this batch. Larger or
     // non-spatial batches retain the stable global sort.
     constexpr int width = 16, height = 8, ahead = 16;
-    if (band16 && raster.group == 32 && npatch > 0 && npatch <= (1 << 16) && npatch % 32 == 0 &&
-        raster.first >= 0 && raster.first <= std::numeric_limits<int>::max() - (npatch / 32 - 1) &&
-        raster.columns > 0 && (raster.step == 4 || raster.step == 8) && raster.range >= 0 && raster.range <= 16 &&
-        target.width <= (1 << 20) && target.height <= (1 << 20) &&
-        row_first >= 0 && row_last >= row_first && row_last < target.height &&
-        row_last / height - row_first / height < 65535) {
+    if (band16 && local_band_shape(block, raster.group, raster.step, raster.range) && npatch > 0 &&
+        npatch <= kLocalBandPatches && npatch % 32 == 0 && raster.first >= 0 &&
+        raster.first <= std::numeric_limits<int>::max() - (npatch / 32 - 1) && raster.columns > 0 &&
+        target.width <= (1 << 20) && target.height <= (1 << 20) && row_first >= 0 && row_last >= row_first &&
+        row_last < target.height && row_last / height - row_first / height < 65535) {
         const int top = row_first / height;
         const dim3 local((target.width + width - 1) / width, row_last / height - top + 1);
         if (raster.step == 4)

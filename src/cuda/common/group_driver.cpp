@@ -2,6 +2,7 @@
 // Shared host driver for patch-group filters (see group_driver.hpp).
 #include "cuda/common/group_driver.hpp"
 #include "cuda/common/aggregate.hpp"
+#include "cuda/common/aggregate_schedule.hpp"
 #include "cuda/common/chunk_cache.hpp"
 #include "cuda/common/match.hpp"
 #include "cuda/runtime/frame_io.hpp"
@@ -869,8 +870,7 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
     // The raster describes spatial matches only. Keep the matcher's
     // original batch and kernel choice, including its SSD rounding.
     const bool spatial16 = !radius && d.ntemp == 1 && d.model == nss::Model::BM3D && d.channels == 1 && !p.fused &&
-                           p.block == 16 && p.group == 32 && (p.grid.step == 4 || p.grid.step == 8) &&
-                           p.range >= 0 && p.range <= 16;
+                           local_band_shape(p.block, p.group, p.grid.step, p.range);
     for (int begin = 0; begin < p.grid.count(); begin += p.batch) {
         const int count = std::min(p.batch, p.grid.count() - begin);
         bool seeded = false;
@@ -912,8 +912,7 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
         // Keep the filtered patches close to their aggregation pass.
         // Each sub-batch starts at slot zero in values and patches, but
         // reads its own consecutive range of the completed matches.
-        constexpr int kBandRefs = 1664;
-        const int parts = spatial16 ? 1 + (count - 1) / kBandRefs : 1;
+        const int parts = spatial16 ? 1 + (count - 1) / kLocalBandRefs : 1;
         const int batch = 1 + (count - 1) / parts;
         for (int skip = 0; skip < count; skip += batch) {
             const int start = begin + skip;

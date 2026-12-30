@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "vulkan/wnnm/kernels.hpp"
+#include "vulkan/wnnm/schedule.hpp"
 
 #include "vulkan/common/gram_subgroup.hpp"
 
@@ -39,17 +40,13 @@ std::size_t wnnm_scratch_floats(int group) {
     return group > 16 ? kBlockFloats : 0;
 }
 
-const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes, bool uncentered, std::uint32_t invocations,
-                                      int columns) {
-    const auto width = gram_subgroup_size(device_->caps(), lanes, force_emulation_, invocations);
-    std::string id = name;
-    if (lanes > 0) id += width ? "_n" : "_e";
-    // Both G32 stages must agree on which rows of M are materialized.
-    const bool nvidia = device_->caps().vendor_id == 0x10de;
-    const bool compact = nvidia && lanes == 32 && columns < 32;
-    // USED defaults to 32 even for short groups on other devices. Select
-    // parallel leaves from the actual group size and the native solve path.
-    const bool paired = nvidia && width == 32 && name == "wnnm_gram_block_g32" && columns >= 24;
+const Pipeline& WnnmKernels::pipeline(const WnnmShader& shader, bool uncentered, int group) {
+    const auto& caps = device_->caps();
+    const auto width = gram_subgroup_size(caps, shader.lanes, force_emulation_, shader.invocations);
+    std::string id = shader.name;
+    if (shader.lanes > 0) id += width ? "_n" : "_e";
+    const auto [columns, paired] = wnnm_gram_schedule(shader, group, caps.vendor_id == 0x10de, width);
+    const bool compact = columns < 32;
     std::string key = uncentered ? id + "_uncentered" : id;
     if (compact) key += "_cols" + std::to_string(columns);
     std::lock_guard lock(mutex_);
@@ -69,12 +66,14 @@ const Pipeline& WnnmKernels::pipeline(const std::string& name, int lanes, bool u
 void WnnmKernels::prepare(int group, bool residual) {
     if (group < 1 || group > 32) throw std::logic_error("nss_vk: unsupported WNNM group size");
     if (group <= 8) {
-        pipeline("wnnm_gram_rows", 8);
-        pipeline("wnnm_gram_solve", 0);
-        pipeline("wnnm_gram_apply", 0);
+        pipeline(kGramRows);
+        pipeline(kGramSolve);
+        pipeline(kGramApply);
+    } else if (group <= 16) {
+        pipeline(kGramBlock16, !residual);
     } else {
-        pipeline(group <= 16 ? "wnnm_gram_block_n16" : "wnnm_gram_block_g32", group <= 16 ? 16 : 32, !residual, 0, group);
-        if (group > 16) pipeline("wnnm_gram_apply_g32", 32, !residual, 128, group);
+        pipeline(kGramBlock32, !residual, group);
+        pipeline(kGramApply32, !residual, group);
     }
 }
 
@@ -102,18 +101,18 @@ void WnnmKernels::filter(VkCommandBuffer commands, const WnnmGroupArgs& a) {
     if (a.group <= 8) {
         if (!a.scratch) throw std::logic_error("nss_vk: WNNM groups of up to 8 need the Gram scratch");
         const std::uint32_t split = (batch + kGroupsPerSplitWorkgroup - 1) / kGroupsPerSplitWorkgroup;
-        dispatch(commands, pipeline("wnnm_gram_rows", 8), &push, split);
+        dispatch(commands, pipeline(kGramRows), &push, split);
         compute_barrier(*device_, commands);
-        dispatch(commands, pipeline("wnnm_gram_solve", 0), &push, (batch + kSolveWorkgroup - 1) / kSolveWorkgroup);
+        dispatch(commands, pipeline(kGramSolve), &push, (batch + kSolveWorkgroup - 1) / kSolveWorkgroup);
         compute_barrier(*device_, commands);
-        dispatch(commands, pipeline("wnnm_gram_apply", 0), &push, split);
+        dispatch(commands, pipeline(kGramApply), &push, split);
     } else if (a.group <= 16) {
-        dispatch(commands, pipeline("wnnm_gram_block_n16", 16, !a.residual), &push, (batch + 1) / 2);
+        dispatch(commands, pipeline(kGramBlock16, !a.residual), &push, (batch + 1) / 2);
     } else {
         if (!a.scratch) throw std::logic_error("nss_vk: WNNM groups above 16 need the eigen scratch");
-        dispatch(commands, pipeline("wnnm_gram_block_g32", 32, !a.residual, 0, a.group), &push, batch);
+        dispatch(commands, pipeline(kGramBlock32, !a.residual, a.group), &push, batch);
         compute_barrier(*device_, commands);
-        dispatch(commands, pipeline("wnnm_gram_apply_g32", 32, !a.residual, 128, a.group), &push,
+        dispatch(commands, pipeline(kGramApply32, !a.residual, a.group), &push,
                  (batch + kGroupsPerApplyWorkgroup - 1) / kGroupsPerApplyWorkgroup);
     }
 }

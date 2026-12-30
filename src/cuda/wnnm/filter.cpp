@@ -6,6 +6,7 @@
 #include "cuda/common/group_driver.hpp"
 #include "cuda/runtime/gpu_frames.hpp"
 #include "cuda/wnnm/kernels.hpp"
+#include "cuda/wnnm/schedule.hpp"
 #include "frontend/validate.hpp"
 #include "frontend/wnnm_args.hpp"
 
@@ -77,10 +78,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         wnnm_filter_groups(args, l.stream);
     };
     config.scratch_floats = [radius = config.radius](const GroupPlane& g, bool) {
-        // Changing batch size can change the square/window matcher and
-        // its SSD reduction. Grow batches only on the spatial column path.
-        if (radius == 0 && g.block == 8 && g.step == 3 && g.group == 32)
-            return static_cast<std::size_t>(kGramLeafFloats);
+        if (wnnm_leaf_scratch(g.block, g.group, g.step, radius)) return static_cast<std::size_t>(kGramLeafFloats);
         return gram_scratch_floats(g.group, true);
     };
     group_filter_install(std::move(config), out, core, vsapi);

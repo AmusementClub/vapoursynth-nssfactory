@@ -20,6 +20,8 @@
 
 namespace nss_vk {
 
+struct WnnmShader;
+
 struct WnnmGroupArgs {
     VkDeviceAddress src = 0;      // table of plane addresses indexed by DeviceMatch::t
     VkDeviceAddress matches = 0;  // batch * group (group-strided)
@@ -56,10 +58,7 @@ public:
     const Device& device() const noexcept { return *device_; }
 
 private:
-    // A kernel by name; `lanes`: the warp layer's segment (0: no warp
-    // operations, the driver's subgroup size).
-    const Pipeline& pipeline(const std::string& name, int lanes, bool uncentered = false,
-                             std::uint32_t invocations = 0, int columns = 32);
+    const Pipeline& pipeline(const WnnmShader& shader, bool uncentered = false, int group = 32);
     void dispatch(VkCommandBuffer commands, const Pipeline& p, const void* push, std::uint32_t groups) const;
 
     std::shared_ptr<Device> device_;

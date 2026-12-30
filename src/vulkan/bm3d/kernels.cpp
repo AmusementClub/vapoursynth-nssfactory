@@ -93,32 +93,38 @@ bool cooperative_serves(int block, int group, bool wiener, const DeviceCaps& cap
     return threads <= caps.max_workgroup_invocations && threads * (block + 1) * sizeof(float) <= caps.shared_memory;
 }
 
-bool warp_serves(int block, int group, bool wiener, const DeviceCaps& caps, int step) {
+// One decision for scratch sizing, shader selection and groups per
+// workgroup. Only the warp family can park gains outside shared memory.
+struct GroupPlan {
+    const char* family;
+    bool warp;
+    std::size_t scratch_floats;
+};
+
+GroupPlan group_plan(int block, int group, bool wiener, const DeviceCaps& caps, int step) {
     const auto shared = caps.shared_memory;
-    if (large_serves(block, group, shared) || cooperative_serves(block, group, wiener, caps, step)) return false;
-    return warp_shape(block, group, wiener) &&
-           (warp_shared_bytes(block, group, wiener) <= shared || warp_gains_global(block, group, wiener, shared));
-}
+    if (large_serves(block, group, shared)) return {"bm3d_large", false, 0};
+    if (cooperative_serves(block, group, wiener, caps, step)) return {"bm3d_coop", false, 0};
 
-// nss_cuda's kCubeSharedBytes: the block kernel keeps larger cubes in scratch.
-constexpr std::size_t kCubeSharedBytes = 24 * 1024;
-
-std::size_t cube_bytes(int block, int group, bool wiener) {
-    return static_cast<std::size_t>(group) * block * block * sizeof(float) * (wiener ? 2 : 1);
+    const auto cube = static_cast<std::size_t>(group) * block * block;
+    if (warp_shape(block, group, wiener)) {
+        if (warp_gains_global(block, group, wiener, shared)) return {"bm3d_warp", true, cube};
+        if (warp_shared_bytes(block, group, wiener) <= shared) return {"bm3d_warp", true, 0};
+    }
+    // group_shape.comp keeps larger cubes in scratch.
+    constexpr std::size_t kCubeSharedBytes = 24 * 1024;
+    const auto floats = cube * (wiener ? 2 : 1);
+    return {"bm3d_shape", false, floats * sizeof(float) <= kCubeSharedBytes ? 0 : floats};
 }
 
 }  // namespace
 
 bool Bm3dKernels::warp_kernel(int block, int group, bool wiener, const DeviceCaps& caps, int step) {
-    return warp_serves(block, group, wiener, caps, step);
+    return group_plan(block, group, wiener, caps, step).warp;
 }
 
 std::size_t bm3d_scratch_floats(int block, int group, bool wiener, const DeviceCaps& caps, int step) {
-    const auto shared = caps.shared_memory;
-    if (large_serves(block, group, shared) || cooperative_serves(block, group, wiener, caps, step)) return 0;
-    if (warp_gains_global(block, group, wiener, shared)) return static_cast<std::size_t>(group) * block * block;
-    if (warp_serves(block, group, wiener, caps, step) || cube_bytes(block, group, wiener) <= kCubeSharedBytes) return 0;
-    return static_cast<std::size_t>(group) * block * block * (wiener ? 2 : 1);
+    return group_plan(block, group, wiener, caps, step).scratch_floats;
 }
 
 bool Bm3dKernels::supports(int block, int group) {
@@ -129,7 +135,8 @@ bool Bm3dKernels::supports(int block, int group) {
 
 const Pipeline& Bm3dKernels::pipeline(int block, int group, bool wiener, int step, bool& warp) {
     if (!supports(block, group)) throw std::logic_error("nss_vk: unsupported BM3D block or group size");
-    warp = warp_serves(block, group, wiener, device_->caps(), step);
+    const auto plan = group_plan(block, group, wiener, device_->caps(), step);
+    warp = plan.warp;
     // The warp kernel (a 32-invocation workgroup) runs natively on the
     // widest selectable subgroup up to 32 where segments of B lanes are
     // native (D23), else on the emulated layer.
@@ -137,13 +144,10 @@ const Pipeline& Bm3dKernels::pipeline(int block, int group, bool wiener, int ste
     const std::uint32_t width = std::clamp<std::uint32_t>(32, caps.min_subgroup_size, caps.max_subgroup_size);
     const bool native = warp && !force_emulation_ && width <= 32 &&
                         device_->support().native_lanes >= static_cast<std::uint32_t>(block);
-    const char* family = cooperative_serves(block, group, wiener, caps, step) ? "bm3d_coop"
-                       : large_serves(block, group, caps.shared_memory) ? "bm3d_large"
-                       : warp ? "bm3d_warp" : "bm3d_shape";
-    std::string id = std::string(family) + "_b" + std::to_string(block) + "_g" + std::to_string(group) +
-                     (wiener ? "_w" : "_h");
+    std::string id =
+        std::string(plan.family) + "_b" + std::to_string(block) + "_g" + std::to_string(group) + (wiener ? "_w" : "_h");
     if (warp) id += native ? "_n" : "_e";
-    if (warp && warp_gains_global(block, group, wiener, caps.shared_memory)) id += "_gg";
+    if (warp && plan.scratch_floats) id += "_gg";
     std::lock_guard lock(mutex_);
     auto it = pipelines_.find(id);
     if (it == pipelines_.end()) {
