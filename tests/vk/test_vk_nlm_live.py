@@ -81,7 +81,9 @@ def main():
         print(f"vk nlm live SKIP: device {args.device} is unsupported")
         return 77
     floor = json.loads((REPO / "tests" / "data" / "vk_tolerances_v1.json").read_text())["filters"]["NLM"]["min_psnr"]
-    vk = lambda clip, **kw: core.nss_vk.NLM(clip, device_id=args.device, **kw)
+
+    def vk(clip, **kw):
+        return core.nss_vk.NLM(clip, device_id=args.device, **kw)
 
     gray = make_clip(core, vs.GRAYS, 53, 47, 1)
     yuv420 = make_clip(core, vs.YUV420PS, 56, 48, 2)
@@ -139,6 +141,12 @@ def main():
     ])
     if args.quick:
         cases = [cases[0], cases[5], cases[7], cases[9]]
+    # At 48 KiB these tiles fit, but clearing the generic distance region
+    # would exceed the allocation for the two in-place maps. Include a
+    # spatial case that still uses those maps on SM75.
+    wide = make_clip(core, vs.GRAYS, 97, 97, 78, length=3)
+    for s, a, d in ((8, 22, 0), (8, 23, 1), (9, 21, 1)):
+        cases.append((f"paired clear s{s} a{a}", wide, {"s": s, "a": a, "d": d, "h": 12.0}))
     # Three valid columns in the final 32-wide tile. Check both the
     # spatial and paired paths with the last four-way sum incomplete.
     clipped = make_clip(core, vs.GRAYS, 99, 83, 74, length=5)

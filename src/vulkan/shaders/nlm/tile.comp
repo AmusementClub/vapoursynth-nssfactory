@@ -50,6 +50,11 @@
 #ifndef PAIR_LINEAR
 #define PAIR_LINEAR 0
 #endif
+#if PAIRED_LUMA && !PAIR_STAGE && (S >= 9 || defined(PAIR_WIDE) || PAIR_LINEAR)
+#define PAIR_COMPACT 1
+#else
+#define PAIR_COMPACT 0
+#endif
 #if PAIRED_LUMA && !PAIR_STAGE && !PAIR_LINEAR && S >= 8
 // Longer vertical windows share more taps across eight adjacent rows.
 #define PIX 8
@@ -446,7 +451,13 @@ void main() {
     // tile_rows evaluates four adjacent sums even on clipped rows. The
     // active width and row pitch vary with the displacement, so initialize
     // the entire distance region once before writing the first map.
+    // hs describes the generic layout. Compact paired maps can use less
+    // memory than its distance region at large search radii.
+#if PAIR_COMPACT
+    for (uint i = uint(tid); i < min(hs, uint(SHARED_FLOATS)); i += uint(NT)) smem[i] = 0.0f;
+#else
     for (uint i = uint(tid); i < hs; i += uint(NT)) smem[i] = 0.0f;
+#endif
     memoryBarrierShared();
     barrier();
 #endif

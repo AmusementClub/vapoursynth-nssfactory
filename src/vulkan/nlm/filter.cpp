@@ -880,17 +880,20 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         // border path also skips full-frame weight maps (paired.glsl).
         const bool direct = skip_maps && !pair_stage;
         const bool linear = direct && nss::gpuhost::nlm_linear_pairs(d->device->caps().sm75, d->s, d->d,
-                                                                      !d->rclip && d->weight == nss::NlmWeight::Welsch);
+                                                                     !d->rclip && d->weight == nss::NlmWeight::Welsch);
         const bool reuse_rows = direct && !linear && (d->s >= 9 || (d->s == 8 && !d->rclip));
         const int row_pitch = map_pitch(kTileWidth + 2 * d->s) + (d->s == 8 ? 4 : 0);
-        const long long paired_shared = reuse_rows
-            ? 2LL * row_pitch * (d->tile_height + 2 * d->s)
-            : std::max(shared_maps, pair_maps + (pair_stage ? pair_images : 0));
+        // The linear shader uses separate horizontal sums, but both border
+        // and interior use the same two maps. No generic tile scratch.
+        const long long paired_shared = linear ? pair_maps
+                                        : reuse_rows
+                                            ? 2LL * row_pitch * (d->tile_height + 2 * d->s)
+                                            : std::max(shared_maps, pair_maps + (pair_stage ? pair_images : 0));
         const bool windows = !compact && !spatial && d->s >= kTileWindowMinS &&
                              shared_all * static_cast<long long>(sizeof(float)) <= tile_shared;
         const int fixed = d->s <= kTileFixedS ? d->s : -1;
         const bool uint_uv = d->packed_uv && d->vi.format.sampleType == stInteger;
-        const std::string id = linear ? "nlm_pairs_s" + std::to_string(d->s) + "_linear"
+        const std::string id = linear                    ? "nlm_pairs_s" + std::to_string(d->s) + "_linear"
                                : reuse_rows && d->s == 8 ? "nlm_pairs_s8_rows"
                                : paired  ? "nlm_pairs_s" + std::to_string(d->s) + "_stage" + (pair_stage ? "1" : "0")
                                : spatial ? (compact ? "nlm_spatial_a2_s4_half" : "nlm_spatial_a2_s4")

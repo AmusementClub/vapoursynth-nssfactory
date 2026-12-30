@@ -23,7 +23,7 @@ int paired_index(int j, int tid) {
 // The two maps are consecutive. With wide direct tiles, one invocation
 // owns each row of either map. It can overwrite consumed samples from
 // left to right because the next window starts beyond the last store.
-#if !PAIR_STAGE && !PAIR_LINEAR && (S >= 9 || defined(PAIR_WIDE))
+#if PAIR_COMPACT && !PAIR_LINEAR
 const bool kReuseRows = true;
 #else
 const bool kReuseRows = false;
@@ -102,7 +102,7 @@ void paired_luma(int tid, int x0, int y0, inout float sums[PIX],
         for (int oy = -a; oy <= (i == 0 ? 0 : a); ++oy) {
             for (int ox = -a; ox <= (i == 0 && oy == 0 ? -1 : a); ++ox) {
                 const int shift = oy * stride_pair + ox;
-#if !PAIR_STAGE
+#if !PAIR_STAGE && !PAIR_LINEAR
                 float left[PIX], right[PIX];
 #endif
                 [[unroll]] for (int j = 0; j < items; ++j) {
@@ -116,10 +116,12 @@ void paired_luma(int tid, int x0, int y0, inout float sums[PIX],
 #else
                         const float back = Floats(pc.frames).v[bwd + pc.ref_offset + uint(at + shift)];
                         const float front = Floats(pc.frames).v[fwd + pc.ref_offset + uint(at - shift)];
+#if !PAIR_LINEAR
                         if (j < PIX) {
                             left[j] = back;
                             right[j] = front;
                         }
+#endif
 #endif
                         const float db = cached[j] - back, df = front - cached[j];
                         smem[y * dp + x] = 3.0f * db * db;
@@ -128,7 +130,7 @@ void paired_luma(int tid, int x0, int y0, inout float sums[PIX],
                 }
                 memoryBarrierShared(); barrier();
                 paired_rows(tid, dp, hs_pair);
-#if !PAIR_STAGE
+#if !PAIR_STAGE && !PAIR_LINEAR
                 // A guide supplies only the distances. These small
                 // windows can load the original samples before the
                 // barrier that publishes the horizontal sums.
@@ -165,12 +167,11 @@ void paired_luma(int tid, int x0, int y0, inout float sums[PIX],
                     const int here = top + (S + row + k) * stride_pair + S + column;
                     const float back = smem[images + here + shift];
                     const float front = smem[images + image_size + here - shift];
-#else
-#if PAIR_LINEAR
-                    const bool ready = false;
+#elif PAIR_LINEAR
+                    const float back = Floats(pc.frames).v[bwd + uint(at + shift)];
+                    const float front = Floats(pc.frames).v[fwd + uint(at - shift)];
 #else
                     const bool ready = HAS_GUIDE == 0 || kEarlySource;
-#endif
                     const float back = ready ? left[k] : Floats(pc.frames).v[bwd + uint(at + shift)];
                     const float front = ready ? right[k] : Floats(pc.frames).v[fwd + uint(at - shift)];
 #endif
@@ -270,7 +271,7 @@ void paired_border(int tid, int x0, int y0, inout float sums[PIX],
                     float first_sum = 0.0f, last_sum = 0.0f;
                     [[unroll]] for (int j = 0; j < 2 * S + 1; ++j) {
                         first_sum += val[k + j];
-                        last_sum += smem[hs_pair + hsize + (qy - qy0 + j) * TW + qx - qx0];
+                        last_sum += smem[hs_pair + hsize + (qy - qy0 + j) * hp + qx - qx0];
                     }
                     const float u = weight_of(first_sum), v = weight_of(last_sum);
 #else
