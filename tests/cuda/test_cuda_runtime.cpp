@@ -25,7 +25,7 @@ int failures = 0;
         }                                     \
     } while (0)
 
-void frame_io_round_trip() {
+void frame_io_round_trip(nss_cuda::RowCopy copy) {
     const int width = 77, height = 31, host_stride = 96;  // floats; stride != width
     std::vector<float> host(static_cast<std::size_t>(host_stride) * height, -1.f), back(host.size(), -2.f);
     for (int y = 0; y < height; ++y)
@@ -35,11 +35,18 @@ void frame_io_round_trip() {
     NSS_CUDA_CHECK(cudaMallocPitch(&device, &pitch, width * sizeof(float), height));
     nss_cuda::PinnedBuffer staging_in(width * sizeof(float) * height), staging_out(width * sizeof(float) * height);
     nss_cuda::Stream stream;
-    nss_cuda::upload_plane(host.data(), host_stride * sizeof(float), width * sizeof(float), height, staging_in.get(),
-                           device, pitch, stream);
+    if (copy == nss_cuda::RowCopy::cached) {
+        nss_cuda::upload_plane(host.data(), host_stride * sizeof(float), width * sizeof(float), height,
+                               staging_in.get(), device, pitch, stream);
+    } else {
+        nss_cuda::stage_plane(host.data(), host_stride * sizeof(float), width * sizeof(float), height, staging_in.get(),
+                              copy);
+        nss_cuda::upload_staged(staging_in.get(), width * sizeof(float), height, device, pitch, stream);
+    }
     nss_cuda::begin_download(device, pitch, width * sizeof(float), height, staging_out.get(), stream);
     stream.synchronize();
-    nss_cuda::finish_download(staging_out.get(), width * sizeof(float), height, back.data(), host_stride * sizeof(float));
+    nss_cuda::finish_download(staging_out.get(), width * sizeof(float), height, back.data(),
+                              host_stride * sizeof(float), copy);
     bool same = true;
     for (int y = 0; y < height; ++y) {
         same &= std::memcmp(&host[static_cast<std::size_t>(y) * host_stride], &back[static_cast<std::size_t>(y) * host_stride],
@@ -48,6 +55,18 @@ void frame_io_round_trip() {
     }
     CHECK(same, "frame_io round trip altered pixels or wrote past the row");
     cudaFree(device);
+}
+
+void contiguous_staging() {
+    constexpr int width = 1024, height = 1024, bytes = width * height;
+    std::vector<unsigned char> source(bytes), staging(bytes + 2, 0xaa), back(bytes + 4, 0x55);
+    for (int i = 0; i < bytes; ++i) source[i] = static_cast<unsigned char>(i * 7);
+    // Tight rows with deliberately misaligned source and destination addresses.
+    nss_cuda::stage_plane(source.data(), width, width, height, staging.data() + 1, nss_cuda::RowCopy::streaming);
+    nss_cuda::finish_download(staging.data() + 1, width, height, back.data() + 3, width, nss_cuda::RowCopy::streaming);
+    CHECK(std::memcmp(source.data(), back.data() + 3, bytes) == 0, "contiguous streaming copy changed bytes");
+    CHECK(staging.front() == 0xaa && staging.back() == 0xaa && back[2] == 0x55 && back.back() == 0x55,
+          "contiguous streaming copy touched guard bytes");
 }
 
 void budget_and_arena() {
@@ -117,7 +136,9 @@ int main() {
         std::printf("test_cuda_runtime SKIP: no CUDA device\n");
         return 77;
     }
-    frame_io_round_trip();
+    frame_io_round_trip(nss_cuda::RowCopy::cached);
+    frame_io_round_trip(nss_cuda::RowCopy::streaming);
+    contiguous_staging();
     budget_and_arena();
     slot_pool();
     std::printf("test_cuda_runtime: %d failures\n", failures);

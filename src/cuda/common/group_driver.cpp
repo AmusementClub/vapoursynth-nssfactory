@@ -16,6 +16,7 @@
 #include "cuda/runtime/pointer_table.hpp"
 #include "cuda/runtime/stream_pool.hpp"
 #include "cuda/runtime/vs_api.hpp"
+#include "cuda/wnnm/schedule.hpp"
 #include "frontend/contribution.hpp"
 #include "frontend/ownership.hpp"
 #include "frontend/temporal.hpp"
@@ -1113,13 +1114,16 @@ const VSFrame* frame_output(Driver* d, int n, VSFrameContext* ctx, VSCore* core,
         // (direct_in[region]); likewise an output plane (direct_out[c]).
         std::vector<const VSFrame*> direct_in(static_cast<std::size_t>(downloads), nullptr);
         std::array<bool, 3> direct_out{};
+        const auto copy = d->model == nss::Model::WNNM && wnnm_stream_rows(row_bytes, p.height, radius)
+                              ? RowCopy::streaming
+                              : RowCopy::cached;
         const auto stage = [&](int region, const VSFrame* frame, int plane) {
             if (d->frame_memory->pinned(frame, plane)) {
                 direct_in[region] = frame;
                 return;
             }
             stage_plane(vsapi->getReadPtr(frame, plane), vsapi->getStride(frame, plane), row_bytes, p.height,
-                        g.regions[region]);
+                        g.regions[region], copy);
         };
         int region = 0;
         {
@@ -1207,7 +1211,7 @@ const VSFrame* frame_output(Driver* d, int n, VSFrameContext* ctx, VSCore* core,
             const std::ptrdiff_t ds = vsapi->getStride(dst, unit + c);
             for (int k = 0; k < rows; ++k) {
                 finish_download(g.regions[slot_region(c, k)], row_bytes, p.height,
-                                op + static_cast<std::ptrdiff_t>(k) * p.height * ds, ds);
+                                op + static_cast<std::ptrdiff_t>(k) * p.height * ds, ds, copy);
             }
         }
     }

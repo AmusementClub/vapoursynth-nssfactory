@@ -39,9 +39,14 @@ using nss_cuda::local_band_shape;
 using nss_cuda::pnlm_stage_list;
 using nss_cuda::wnnm_compact_match;
 using nss_cuda::wnnm_leaf_scratch;
+using nss_cuda::wnnm_stream_rows;
 static_assert(wnnm_compact_match(8, true, false) && wnnm_compact_match(12, true, false));
 static_assert(!wnnm_compact_match(7, true, false) && !wnnm_compact_match(8, false, false));
 static_assert(!wnnm_compact_match(12, true, true));
+
+static_assert(wnnm_stream_rows(1024, 1024, 0) && wnnm_stream_rows(3840, 540, 0));
+static_assert(!wnnm_stream_rows(1024, 1023, 0) && !wnnm_stream_rows(960, 2048, 0));
+static_assert(!wnnm_stream_rows(1919 * 4, 1080, 0) && !wnnm_stream_rows(1920 * 4, 1080, 1));
 
 static_assert(nlm_pair_geometry(96, 96, 20, 12));
 static_assert(!nlm_pair_geometry(95, 96, 20, 12) && !nlm_pair_geometry(96, 95, 20, 12));

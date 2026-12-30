@@ -27,14 +27,10 @@ void copy_rows(const void* src, std::ptrdiff_t src_stride, void* dst, std::ptrdi
     }
 }
 
-// Rows into a VapourSynth frame with non-temporal stores: the destination is
-// usually not in cache, and plain stores read every line before writing it.
-// Only the rolling outputs' copies from the chunk store use them (BM3D
-// radius 1 RGB 1080p 1.07x). finish_download copies: there they made the
-// copy itself faster (805 to 651 us a 1080p plane under NCSR) but the next
-// upload slower (331 to 515 us); at the RGB 1080p defaults in continuous
-// playback NCSR ran 1.27-1.30x and BM3D up to 1.16x faster without them
-// (docs/cuda-rebench-20261020.md). Other targets copy.
+// Non-temporal stores avoid reading cold lines just to overwrite them.
+// Used for rolling output and selected large WNNM staging copies. Keep
+// cached staging elsewhere: a faster isolated copy can slow the next
+// upload, as in NCSR and BM3D (docs/cuda-rebench-20261020.md).
 void stream_rows(const void* src, std::ptrdiff_t src_stride, void* dst, std::ptrdiff_t dst_stride, std::size_t row_bytes,
                  int rows) {
 #if NSS_CUDA_STREAM_STORES
@@ -65,7 +61,7 @@ void stream_rows(const void* src, std::ptrdiff_t src_stride, void* dst, std::ptr
     } else {
         for (int r = 0; r < rows; ++r) row(in + r * src_stride, out + r * dst_stride, row_bytes);
     }
-    _mm_sfence();  // the stores are visible before the frame is handed on
+    _mm_sfence();  // stores are visible before DMA or frame handoff
 #else
     copy_rows(src, src_stride, dst, dst_stride, row_bytes, rows);
 #endif
@@ -79,8 +75,10 @@ void upload_plane(const void* host, std::ptrdiff_t host_stride, std::size_t row_
     upload_staged(staging, row_bytes, rows, device, device_pitch, stream);
 }
 
-void stage_plane(const void* host, std::ptrdiff_t host_stride, std::size_t row_bytes, int rows, void* staging) {
-    copy_rows(host, host_stride, staging, static_cast<std::ptrdiff_t>(row_bytes), row_bytes, rows);
+void stage_plane(const void* host, std::ptrdiff_t host_stride, std::size_t row_bytes, int rows, void* staging,
+                 RowCopy copy) {
+    const auto transfer = copy == RowCopy::streaming ? stream_rows : copy_rows;
+    transfer(host, host_stride, staging, static_cast<std::ptrdiff_t>(row_bytes), row_bytes, rows);
 }
 
 void upload_staged(const void* staging, std::size_t row_bytes, int rows, void* device, std::size_t device_pitch,
@@ -95,8 +93,10 @@ void begin_download(const void* device, std::size_t device_pitch, std::size_t ro
                                      cudaMemcpyDeviceToHost, stream));
 }
 
-void finish_download(const void* staging, std::size_t row_bytes, int rows, void* host, std::ptrdiff_t host_stride) {
-    copy_rows(staging, static_cast<std::ptrdiff_t>(row_bytes), host, host_stride, row_bytes, rows);
+void finish_download(const void* staging, std::size_t row_bytes, int rows, void* host, std::ptrdiff_t host_stride,
+                     RowCopy copy) {
+    const auto transfer = copy == RowCopy::streaming ? stream_rows : copy_rows;
+    transfer(staging, static_cast<std::ptrdiff_t>(row_bytes), host, host_stride, row_bytes, rows);
 }
 
 void upload_direct(const void* host, std::ptrdiff_t host_stride, std::size_t row_bytes, int rows, void* device,

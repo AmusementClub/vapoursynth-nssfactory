@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
+#include <cstddef>
+
 namespace nss_cuda {
 
 // Changing scratch size can change batching, the matcher and its SSD
@@ -14,6 +16,13 @@ constexpr bool wnnm_leaf_scratch(int block, int group, int step, int radius) {
 // Keep incremental selection and the original seed threshold there.
 constexpr bool wnnm_compact_match(int cc_major, bool native, bool forced_jit) {
     return cc_major >= 8 && native && !forced_jit;
+}
+
+// Streaming both staging copies helps large spatial planes. Keep
+// cached stores for short rows and partial cache lines at row ends.
+constexpr bool wnnm_stream_rows(std::size_t row_bytes, int height, int radius) {
+    return radius == 0 && row_bytes >= 1024 && row_bytes % 64 == 0 && height > 0 &&
+           row_bytes * static_cast<std::size_t>(height) >= (1u << 20);
 }
 
 }  // namespace nss_cuda
