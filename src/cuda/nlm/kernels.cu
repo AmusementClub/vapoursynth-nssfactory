@@ -665,7 +665,6 @@ __global__ void spatial_kernel(NlmTileArgs a) {
 
 // Patch radii with a kernel of their own (the box sums unroll).
 constexpr int kTileFixedS = 8;
-constexpr int kLumaMaxS = 12;
 
 // The spatial and temporal luma paths use the same FP32 order as tile_weights.
 // Adjacent outputs reuse one contiguous run of taps. Both pointers
@@ -1309,11 +1308,7 @@ bool nlm_tile_supported(int d, int a, int s) {
 }
 
 bool nlm_paired_luma(int width, int height, int a, int s) {
-    // Preserve the tile planner and the 48 KiB admission bound. The
-    // paired path needs at least one full interior tile.
-    const int reach = a + s;
-    return s >= 1 && s <= kLumaMaxS && reach <= 32 && width >= 64 + reach && height >= 64 + reach &&
-           nlm_tile_supported(1, a, s);
+    return nss::gpuhost::nlm_pair_geometry(width, height, a, s) && nlm_tile_supported(1, a, s);
 }
 
 void nlm_tile(const NlmTileArgs& args, cudaStream_t stream, bool sm75) {

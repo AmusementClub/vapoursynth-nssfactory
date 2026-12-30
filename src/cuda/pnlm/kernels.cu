@@ -21,6 +21,7 @@
 // inside the future estimate. The gather forms each output pixel from
 // the estimates that cover it, in reference order (no atomics).
 #include "cuda/pnlm/kernels.hpp"
+#include "cuda/pnlm/schedule.hpp"
 #include "cuda/runtime/error.hpp"
 
 #include <algorithm>
@@ -523,35 +524,39 @@ void run_q(const PnlmPlane& pl, float* est, void* scratch, float* out, cudaStrea
     constexpr int R = 256 / nss::pnlm_lanes(4 * Q * Q);
     auto* keys = static_cast<unsigned long long*>(scratch);
     int* counts = keys ? reinterpret_cast<int*>(keys + static_cast<std::size_t>(refs) * pl.group) : nullptr;
+    const int capacity = nss::gpuhost::pnlm_match_capacity(pl.group);
     if (!keys) {
-        // A 4x4 estimate holds eight pairs. The extra pass is worthwhile
-        // there only for temporal searches, and at a=2 only for short groups.
-        const bool stage = Q == 2
-                               ? pl.group <= 8 && pl.count > 1 && (pl.a >= 3 || (pl.a == 2 && pl.group <= 4))
-                               : pl.a >= 2 && (pl.count > 1 || pl.a == 4);
+        const bool stage = pnlm_stage_list(2 * Q, pl.group, pl.a, pl.count);
         if (stage) {
-            if (pl.group <= 8) {
+            if (capacity == 7) {
                 launch_match<Q, 7, 3>(pl, nx, ny, nullptr, nullptr, est, stream);
             } else if constexpr (Q >= 3) {
-                if (pl.group <= 12) launch_match<Q, 11, 3>(pl, nx, ny, nullptr, nullptr, est, stream);
+                if (capacity == 11)
+                    launch_match<Q, 11, 3>(pl, nx, ny, nullptr, nullptr, est, stream);
                 else launch_match<Q, 15, 3>(pl, nx, ny, nullptr, nullptr, est, stream);
             }
             weight_kernel<Q, true><<<(refs + R - 1) / R, 256, 0, stream>>>(pl, refs, nullptr, nullptr, est);
             NSS_CUDA_CHECK_LAUNCH();
-        } else if (pl.group <= 8) {
+        } else if (capacity == 7) {
             launch_match<Q, 7, 2>(pl, nx, ny, nullptr, nullptr, est, stream);
-        } else if (pl.group <= 12) {
+        } else if (capacity == 11) {
             launch_match<Q, 11, 2>(pl, nx, ny, nullptr, nullptr, est, stream);
         } else {
             launch_match<Q, 15, 2>(pl, nx, ny, nullptr, nullptr, est, stream);
         }
     } else {
-        if (pl.group <= 8) launch_match<Q, 7, 1>(pl, nx, ny, keys, counts, nullptr, stream);
-        else if (pl.group <= 12) launch_match<Q, 11, 1>(pl, nx, ny, keys, counts, nullptr, stream);
-        else if (pl.group <= 16) launch_match<Q, 15, 1>(pl, nx, ny, keys, counts, nullptr, stream);
-        else if (pl.group <= 20) launch_match<Q, 19, 1>(pl, nx, ny, keys, counts, nullptr, stream);
-        else if (pl.group <= 24) launch_match<Q, 23, 1>(pl, nx, ny, keys, counts, nullptr, stream);
-        else if (pl.group <= 28) launch_match<Q, 27, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        if (capacity == 7)
+            launch_match<Q, 7, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        else if (capacity == 11)
+            launch_match<Q, 11, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        else if (capacity == 15)
+            launch_match<Q, 15, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        else if (capacity == 19)
+            launch_match<Q, 19, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        else if (capacity == 23)
+            launch_match<Q, 23, 1>(pl, nx, ny, keys, counts, nullptr, stream);
+        else if (capacity == 27)
+            launch_match<Q, 27, 1>(pl, nx, ny, keys, counts, nullptr, stream);
         else launch_match<Q, 31, 1>(pl, nx, ny, keys, counts, nullptr, stream);
         weight_kernel<Q><<<(refs + R - 1) / R, 256, 0, stream>>>(pl, refs, keys, counts, est);
         NSS_CUDA_CHECK_LAUNCH();
@@ -573,8 +578,6 @@ std::size_t pnlm_keys_bytes(int width, int height, int block, int group) {
         static_cast<std::size_t>(nss::pnlm_grid_count(width, block)) * nss::pnlm_grid_count(height, block);
     return refs * group * sizeof(unsigned long long) + refs * sizeof(int);
 }
-
-bool pnlm_can_fuse(int a, int group) { return a <= 4 && group <= 16; }
 
 void pnlm_run(const PnlmPlane& plane, float* est, void* keys, float* out, cudaStream_t stream) {
     switch (plane.block) {

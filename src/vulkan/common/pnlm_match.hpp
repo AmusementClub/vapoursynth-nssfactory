@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
+#include "gpuhost/pnlm_schedule.hpp"
+
 namespace nss_vk {
+
+// Keep the portable 8/16/32 variants off NVIDIA. For B4 and small
+// searches the 31-entry matcher outperforms the 27-entry variant.
+constexpr int pnlm_vk_capacity(bool nvidia, int block, int a, int group) {
+    if (!nvidia) return group <= 8 ? 7 : group <= 16 ? 15 : 31;
+    const int k = nss::gpuhost::pnlm_match_capacity(group);
+    return k == 27 && block == 4 && a < 7 ? 31 : k;
+}
 
 // Unfused matcher, K is the compiled capacity excluding the reference.
 // On SM75 a single turn of the row ring and a full insertion beat the

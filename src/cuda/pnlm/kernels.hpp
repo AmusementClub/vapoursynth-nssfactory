@@ -27,9 +27,6 @@ struct PnlmPlane {
 // and optional separate match keys and counts.
 std::size_t pnlm_est_bytes(int width, int height, int block);
 std::size_t pnlm_keys_bytes(int width, int height, int block, int group);
-// A small window (a <= 4) with a group of up to 16 can be processed
-// without allocating a separate key buffer.
-bool pnlm_can_fuse(int a, int group);
 
 // Filters the plane into out (pitch floats a row). Null keys selects
 // fusion or staging in est and is valid only for pnlm_can_fuse shapes.

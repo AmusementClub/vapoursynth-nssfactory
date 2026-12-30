@@ -27,6 +27,7 @@
 #include "frontend/ownership.hpp"
 #include "frontend/pnlm_args.hpp"
 #include "frontend/validate.hpp"
+#include "gpuhost/pnlm_schedule.hpp"
 
 #include <VSHelper4.h>
 
@@ -392,7 +393,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     d.packed_host = !d.gpu && d.vi.format.bitsPerSample == 16;
     d.frame_memory = std::make_unique<FrameMemory>(core, vsapi);
-    const bool can_fuse = pnlm_can_fuse(d.a, d.group);
+    const bool can_fuse = nss::gpuhost::pnlm_can_fuse(d.a, d.group);
     const bool prefer_split = can_fuse && d.gpu && d.block == 8 && d.group == 16 && d.a >= 2 && d.d >= 1;
     std::size_t est = 0, keys = 0;
     for (int plane = 0; plane < d.vi.format.numPlanes; ++plane) {

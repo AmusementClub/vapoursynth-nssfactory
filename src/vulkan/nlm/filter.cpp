@@ -24,7 +24,7 @@
 #include "frontend/ownership.hpp"
 #include "frontend/temporal.hpp"
 #include "frontend/validate.hpp"
-#include "gpuhost/nlm_schedule.hpp"
+#include "vulkan/nlm/schedule.hpp"
 #include "vulkan/common/window_cache.hpp"
 #include "vulkan/runtime/context.hpp"
 #include "vulkan/runtime/frame_memory.hpp"
@@ -796,23 +796,16 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     const long long pair_images = 2LL * (kTileWidth + 2LL * (d->a + d->s)) * (d->tile_height + 2LL * (d->a + d->s));
     const bool luma_tile = d->nc == 1 && d->channels == nss::ChannelMode::Y && d->tile_height == kTileHeight &&
                            std::max(shared_maps, pair_maps) * static_cast<long long>(sizeof(float)) <= tile_shared;
-    const bool original_pair = !d->rclip && d->weight == nss::NlmWeight::Welsch &&
-                               d->d >= 2 && d->s >= 2 && d->s <= 4;
-    const int reach = d->a + d->s;
-    // Small spatial patches still favor the original tile. At s=2,3
-    // direct loads let several blocks fit where a staged pair fits once.
-    const bool direct_pair = (d->s == 2 || d->s == 3) && d->a <= 8;
-    const bool spatial_pair = d->s >= 8 || d->s == 5 || (direct_pair && (d->s == 3 || d->a >= 3));
-    const bool temporal_pair = d->d >= 2 || d->s >= 5 || d->s == 3 ||
-                               (d->s == 2 && d->a >= 3 && d->a <= 8) ||
-                               (d->s == 4 && (d->a <= 2 || d->width >= 1280));
-    const bool native_pair = d->device->caps().vendor_id == 0x10de && d->s >= 1 && d->s <= 12 &&
-                             d->width >= 64 + reach && d->height >= 64 + reach && reach <= 32 &&
-                             (d->d == 0 ? spatial_pair : temporal_pair);
-    const bool paired = luma_tile && (original_pair || native_pair);
-    // The paired kernel already computes both directions in the same
-    // pass. Full-frame maps here duplicate the work and dominate memory.
-    const bool skip_maps = luma_tile && native_pair;
+    const auto& caps = d->device->caps();
+    const NlmPairOptions options{
+        .guided = d->rclip != nullptr,
+        .welsch = d->weight == nss::NlmWeight::Welsch,
+        .nvidia = caps.vendor_id == 0x10de,
+        .sm75 = caps.sm75,
+        .images_fit = (pair_maps + pair_images) * static_cast<long long>(sizeof(float)) <= tile_shared,
+    };
+    const auto [paired, skip_maps, pair_stage, linear, reuse_rows] =
+        luma_tile ? nlm_pair_schedule(d->width, d->height, d->a, d->s, d->d, options) : NlmPairSchedule{};
     if (skip_maps) maps_per_set.fill(0);
     if (d->tiles) {
         cached = window + slots;
@@ -873,15 +866,6 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         // memory (RTX 5080, 1080p, d 0 to 2, a 1 to 4: 1.17-1.67x at s 0 to 3;
         // from s 4, 0.83-0.99x, the defaults among them). The generic CUDA tile
         // keeps them in shared memory at every s when they fit.
-        const bool pair_stage =
-            paired && !d->rclip && !(native_pair && direct_pair) &&
-            std::max(shared_maps, pair_maps + pair_images) * static_cast<long long>(sizeof(float)) <= tile_shared;
-        // The direct kernel can reuse its two padded maps when the
-        // border path also skips full-frame weight maps (paired.glsl).
-        const bool direct = skip_maps && !pair_stage;
-        const bool linear = direct && nss::gpuhost::nlm_linear_pairs(d->device->caps().sm75, d->s, d->d,
-                                                                     !d->rclip && d->weight == nss::NlmWeight::Welsch);
-        const bool reuse_rows = direct && !linear && (d->s >= 9 || (d->s == 8 && !d->rclip));
         const int row_pitch = map_pitch(kTileWidth + 2 * d->s) + (d->s == 8 ? 4 : 0);
         // The linear shader uses separate horizontal sums, but both border
         // and interior use the same two maps. No generic tile scratch.

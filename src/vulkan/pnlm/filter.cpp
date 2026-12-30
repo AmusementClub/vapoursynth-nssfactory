@@ -466,19 +466,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     const char* force = std::getenv("NSS_VK_FORCE_EMULATED_WARP");
     const auto lanes = static_cast<std::uint32_t>(nss::pnlm_lanes(d->block * d->block));
     d->emulate = d->device->support().native_lanes < lanes || (force && force[0] == '1');
-    // Shorten the sorted list for intermediate groups. On B4 the
-    // 27-entry variant loses to 31 at small search radii.
-    const bool short_list = d->device->caps().vendor_id == 0x10de;
-    if (d->group <= 8) d->k = 7;
-    else if (short_list && d->group <= 12) d->k = 11;
-    else if (d->group <= 16) d->k = 15;
-    else if (short_list && d->group <= 20) d->k = 19;
-    else if (short_list && d->group <= 24) d->k = 23;
-    else if (short_list && d->group <= 28 && (d->block != 4 || d->a >= 7)) d->k = 27;
-    else d->k = 31;
-    // nss_cuda's pnlm_fused narrowed to vk_fused, where the device has the
-    // shared memory for it.
-    d->fused = d->a <= 4 && d->group <= 16 && vk_fused(d->block, d->a, d->d, d->group) &&
+    const bool nvidia = d->device->caps().vendor_id == 0x10de;
+    d->k = pnlm_vk_capacity(nvidia, d->block, d->a, d->group);
+    d->fused = nss::gpuhost::pnlm_can_fuse(d->a, d->group) && vk_fused(d->block, d->a, d->d, d->group) &&
                fused_shared_bytes(d->block / 2, d->k, d->emulate) <= d->device->caps().shared_memory;
     for (int plane = 0; plane < d->vi.format.numPlanes; ++plane) {
         if (d->sigma[plane] == 0.f) continue;
@@ -553,7 +543,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
                                         sizeof(MatchPush), width, {}});
     } else {
         const bool single = !emulate && pnlm_single_turn(d->device->caps().sm75, q, k);
-        const char* suffix = single ? "_m1_single" : short_list && k == 31 ? "_m1_center" : "_m1";
+        const char* suffix = single ? "_m1_single" : nvidia && k == 31 ? "_m1_center" : "_m1";
         d->match = Pipeline(d->device, {"pnlm_match" + qs + "_k" + std::to_string(k) + suffix,
                                         sizeof(MatchPush), 0, {}});
         if (!emulate && q == 2 && k <= 11)
