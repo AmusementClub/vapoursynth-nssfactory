@@ -22,6 +22,12 @@ namespace {
 using Path = std::function<bool(const float*, const nss_cuda::MatchGeometry&, const nss_cuda::RasterGrid&, int, int,
                                 nss_cuda::DeviceMatch*, int*, cudaStream_t)>;
 
+// A declined window search has no output to compare.
+const char* agreement(double window_us, bool same) {
+    if (window_us < 0) return "n/a";
+    return same ? "yes" : "NO";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -45,7 +51,10 @@ int main(int argc, char** argv) {
         nss_cuda::spatial_match_general(plane, g, grid, begin, count, out, counts, stream);
         return true;
     };
-    const Path window = nss_cuda::spatial_match_window;
+    const Path window = [](const float* plane, const nss_cuda::MatchGeometry& g, const nss_cuda::RasterGrid& grid,
+                           int begin, int count, nss_cuda::DeviceMatch* out, int* counts, cudaStream_t stream) {
+        return nss_cuda::spatial_match_window(plane, g, grid, begin, count, out, counts, stream);
+    };
     const Path column = nss_cuda::spatial_match_column;
     struct Shape {
         int block, step, range, group;
@@ -138,7 +147,7 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("%5d %4d %5d %5d %6d | %8.1f %9.1f %9.1f | %6.3f %s\n", s.block, s.step, s.range, s.group, n, us[0],
-                    us[1], us[2], us[0] > 0 && us[1] > 0 ? us[0] / us[1] : 0.0, same ? "yes" : "NO");
+                    us[1], us[2], us[0] > 0 && us[1] > 0 ? us[0] / us[1] : 0.0, agreement(us[1], same));
     }
     // Wide windows where the tensor-core matcher also applies (sm_80+, block
     // 8, group <= 16, side 40-129): tensor against window (both exact).
@@ -238,7 +247,7 @@ int main(int argc, char** argv) {
                                 sizeof(nss_cuda::DeviceMatch) * host_counts[0][r]);
         }
         std::printf("%8d %4d %5d %5d %6d | %8.1f %16.1f | %6.3f %s\n", s.block, s.step, s.range, s.group, n, us[0],
-                    us[1], us[1] > 0 ? us[0] / us[1] : 0.0, same ? "yes" : "NO");
+                    us[1], us[1] > 0 ? us[0] / us[1] : 0.0, agreement(us[1], same));
     }
     return 0;
 }

@@ -86,6 +86,7 @@ struct GroupFilterConfig {
     std::shared_ptr<nss::ResourceBudget> budget;
     BackendArgs backend;
     DeviceInfo device;
+    MatchTuning match_tuning = MatchTuning::general;
     const VSVULKANAPI* gpu_api = nullptr;
     // Streams without num_streams (fewer where memory_limit_mb requires) for
     // spatial and legacy output, and where their frames move by direct DMA

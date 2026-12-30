@@ -679,16 +679,19 @@ __global__ void __launch_bounds__(32 * kLaneWarps) spatial_match_lane_kernel(con
     }
 }
 
-template <int B, int L, int C, bool Pair8 = false, bool Crop = false>
-__global__ void __launch_bounds__(32 * kLaneWarps) predictive_match_lane_kernel(MatchGeometry g, TemporalWindow tw, RasterGrid grid,
-                                                                   int ref_begin, int ref_count, DeviceMatch* out,
-                                                                   int* counts, bool seeded) {
+template <int B, int L, int C, bool Pair8 = false, bool SeededPair = false>
+__global__ void __launch_bounds__(32 * kLaneWarps)
+    predictive_match_lane_kernel(MatchGeometry g, TemporalWindow tw, RasterGrid grid, int ref_begin, int ref_count,
+                                 DeviceMatch* out, int* counts, bool seeded) {
     const int lane = threadIdx.x % 32, sub = lane % L;
     const int r = (blockIdx.x * kLaneWarps + threadIdx.x / 32) * (32 / L) + lane / L;
     // Idle lanes still take part in the warp shuffles.
     DeviceMatch* dst = r < ref_count ? out + static_cast<long long>(r) * g.group : nullptr;
-    const int n = predictive_lanes<B, L, C, Pair8, Crop, kLaneWarps>(g, tw, grid, ref_begin, ref_count, out,
-                                                                  counts, seeded, dst);
+    // Wide paired kernels specialize the source of the centre list.
+    // Only a precomputed pair uses the overlapping-window crop.
+    const bool ready = Pair8 && L > 8 ? SeededPair : seeded;
+    const int n = predictive_lanes<B, L, C, Pair8, SeededPair, kLaneWarps>(g, tw, grid, ref_begin, ref_count, out,
+                                                                           counts, ready, dst);
     if (dst && sub == 0) counts[r] = n;
 }
 
@@ -720,15 +723,9 @@ void launch_lane(const float* plane, const MatchGeometry& g, const TemporalWindo
     const int per_block = kLaneWarps * (32 / L);
     const int blocks = (ref_count + per_block - 1) / per_block;
     if (tw) {
-        if constexpr (B == 8 && L > 8 && C == 1) {
-            if (seeded && tw->paired_ssd && tw->ps_num <= 2 && tw->ps_range == 4) {
-                predictive_match_lane_kernel<B, L, C, true, true><<<blocks, 32 * kLaneWarps, 0, stream>>>(
-                    g, *tw, grid, ref_begin, ref_count, out, counts, true);
-                return;
-            }
-        }
-        if constexpr (B == 8 && L == 8 && C == 1) {
-            if (tw->paired_ssd && g.group == 8 && tw->ps_num == 2 && tw->ps_range == 4) {
+        if constexpr (B == 8 && C == 1) {
+            const bool paired = L == 8 ? g.group == 8 && tw->ps_num == 2 : seeded && tw->ps_num <= 2;
+            if (tw->tuning != MatchTuning::general && tw->ps_range == 4 && (paired || tw->wide_wnnm(g))) {
                 if (seeded) {
                     predictive_match_lane_kernel<B, L, C, true, true><<<blocks, 32 * kLaneWarps, 0, stream>>>(
                         g, *tw, grid, ref_begin, ref_count, out, counts, true);
@@ -1513,14 +1510,16 @@ bool try_overlap16(const float* plane, const MatchGeometry& g, const RasterGrid&
 
 void spatial_match_paths(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
                          int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream, const void* scratch,
-                         bool window) {
+                         bool window, MatchTuning tuning) {
     if (ref_count <= 0) return;
     const bool window_first = window && spatial_match_window_over_tensor(geometry, grid);
     if (!window_first && launch_tensor(plane, geometry, grid, ref_begin, ref_count, out, counts, scratch, stream)) return;
     // Joint channels take the window kernel only where the lane kernels do not
     // (it reproduces the kernels after them, not theirs).
     const bool joint = geometry.channels > 1;
-    if (window && !joint && spatial_match_window(plane, geometry, grid, ref_begin, ref_count, out, counts, stream)) return;
+    if (window && !joint &&
+        spatial_match_window(plane, geometry, grid, ref_begin, ref_count, out, counts, stream, tuning))
+        return;
     if (window && try_overlap16(plane, geometry, grid, ref_begin, ref_count, out, counts, stream)) return;
     if (launch_lanes(plane, geometry, nullptr, grid, ref_begin, ref_count, out, counts, stream)) return;
     if (window && joint && spatial_match_window(plane, geometry, grid, ref_begin, ref_count, out, counts, stream)) return;
@@ -1556,8 +1555,9 @@ void spatial_match_paths(const float* plane, const MatchGeometry& geometry, cons
 }  // namespace
 
 void spatial_match(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
-                   int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream, const void* scratch) {
-    spatial_match_paths(plane, geometry, grid, ref_begin, ref_count, out, counts, stream, scratch, true);
+                   int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream, const void* scratch,
+                   MatchTuning tuning) {
+    spatial_match_paths(plane, geometry, grid, ref_begin, ref_count, out, counts, stream, scratch, true, tuning);
 }
 
 bool spatial_match_tensor_only(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
@@ -1568,7 +1568,8 @@ bool spatial_match_tensor_only(const float* plane, const MatchGeometry& geometry
 
 void spatial_match_general(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
                            int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream) {
-    spatial_match_paths(plane, geometry, grid, ref_begin, ref_count, out, counts, stream, nullptr, false);
+    spatial_match_paths(plane, geometry, grid, ref_begin, ref_count, out, counts, stream, nullptr, false,
+                        MatchTuning::general);
 }
 
 bool spatial_match_lanes(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
@@ -1605,9 +1606,11 @@ void predictive_match(const MatchGeometry& geometry, const TemporalWindow& windo
 
 bool predictive_match_window(const MatchGeometry& geometry, const TemporalWindow& window, const RasterGrid& grid,
                              int ref_begin, int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream) {
-    if (lane_group(geometry, window.ps_num) == 0 || !predictive_match_window_takes(geometry, grid)) return false;
+    if (lane_group(geometry, window.ps_num) == 0 || !predictive_match_window_takes(geometry, grid, window))
+        return false;
     if (ref_count <= 0) return true;
-    spatial_match_window_frame(window.frames, window.t0, geometry, grid, ref_begin, ref_count, out, counts, stream);
+    spatial_match_window_frame(window.frames, window.t0, geometry, grid, ref_begin, ref_count, out, counts, stream,
+                               window.tuning);
     if (!launch_lanes(nullptr, geometry, &window, grid, ref_begin, ref_count, out, counts, stream, true)) {
         throw std::logic_error("predictive_match_window: lane kernel missing after the window search");
     }

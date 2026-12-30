@@ -843,6 +843,7 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
     geometry.channel_step = static_cast<long long>(p.floats);
     TemporalWindow window{};
     if (radius > 0) {
+        window.tuning = d.match_tuning;
         window.frames = match_guide ? s.ref_ptrs.as<const float*>() : frames ? frames : s.src_ptrs.as<const float*>();
         window.ntemp = d.ntemp;
         window.t0 = radius;
@@ -851,7 +852,6 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
         window.valid_end = radius + std::min(radius + 1, d.vi.numFrames - center);
         window.ps_num = p.ps_num;
         window.ps_range = p.ps_range;
-        window.paired_ssd = d.model == nss::Model::WNNM || d.model == nss::Model::BM3D;
     }
     FixedTarget fixed{s.fixed_num.as<unsigned long long>(), s.fixed_den.as<unsigned long long>(), p.width, p.floats};
     fixed.channel_step = p.floats;
@@ -885,7 +885,7 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
                     seeded = (d.square_match &&
                               spatial_match_square_frame(window.frames, radius, geometry, p.grid, begin, count,
                                                          s.matches.as<DeviceMatch>(), s.counts.as<int>(), stream)) ||
-                             (predictive_match_window_takes(geometry, p.grid) &&
+                             (predictive_match_window_takes(geometry, p.grid, window) &&
                               spatial_match_window_frame(window.frames, radius, geometry, p.grid, begin, count,
                                                          s.matches.as<DeviceMatch>(), s.counts.as<int>(), stream));
                 }
@@ -901,12 +901,12 @@ void filter_center(const Driver& d, Slot& s, const GroupPlane& p, int center, bo
                 if (!spatial_match_column(match_plane, geometry, p.grid, begin, count, s.matches.as<DeviceMatch>(),
                                           s.counts.as<int>(), stream)) {
                     spatial_match(match_plane, geometry, p.grid, begin, count, s.matches.as<DeviceMatch>(),
-                                  s.counts.as<int>(), stream);
+                                  s.counts.as<int>(), stream, nullptr, d.match_tuning);
                 }
             } else if (!square || !spatial_match_square(match_plane, geometry, p.grid, begin, count,
                                                         s.matches.as<DeviceMatch>(), s.counts.as<int>(), stream)) {
                 spatial_match(match_plane, geometry, p.grid, begin, count, s.matches.as<DeviceMatch>(),
-                              s.counts.as<int>(), stream, tensor ? s.match_scratch.get() : nullptr);
+                              s.counts.as<int>(), stream, tensor ? s.match_scratch.get() : nullptr, d.match_tuning);
             }
         }
         // Keep the filtered patches close to their aggregation pass.

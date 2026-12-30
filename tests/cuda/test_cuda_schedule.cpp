@@ -37,7 +37,11 @@ using nss::gpuhost::pnlm_can_fuse;
 using nss::gpuhost::pnlm_match_capacity;
 using nss_cuda::local_band_shape;
 using nss_cuda::pnlm_stage_list;
+using nss_cuda::wnnm_compact_match;
 using nss_cuda::wnnm_leaf_scratch;
+static_assert(wnnm_compact_match(8, true, false) && wnnm_compact_match(12, true, false));
+static_assert(!wnnm_compact_match(7, true, false) && !wnnm_compact_match(8, false, false));
+static_assert(!wnnm_compact_match(12, true, true));
 
 static_assert(nlm_pair_geometry(96, 96, 20, 12));
 static_assert(!nlm_pair_geometry(95, 96, 20, 12) && !nlm_pair_geometry(96, 95, 20, 12));

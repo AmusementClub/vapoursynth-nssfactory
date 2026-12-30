@@ -204,8 +204,9 @@ __device__ __forceinline__ void lane_scan(const float* plane, const MatchGeometr
 // Two 9x9 prediction windows for one 8x8 reference. Each lane
 // owns a subset of the vertical offsets and keeps two distinct keys.
 // Eight lanes split the rows, and each extra set of eight lanes takes
-// another column. The two windows make one run of 18 columns when L>8.
-// Each SSD still uses the same eight-column XOR tree.
+// another column. Wide cropped searches flatten both windows into
+// one run. For the uncropped search each eight-lane part can stay
+// on its own seed. All SSDs use the same eight-column XOR tree.
 template <bool Crop, int L = 8>
 __device__ __forceinline__ unsigned long long scan_pair8(const float* plane, const MatchGeometry& g,
                                                          unsigned centers, int count, int sub, const float* ref,
@@ -219,9 +220,10 @@ __device__ __forceinline__ unsigned long long scan_pair8(const float* plane, con
     unsigned long long best = kLaneEmpty, second = kLaneEmpty;
     const int lane = sub % 8;
     static_assert(L == 8 || L == 16 || L == 32);
-    constexpr int parts = L / 8;
+    constexpr bool split_seeds = L > 8 && !Crop;
+    constexpr int parts = split_seeds ? L / 16 : L / 8;
     constexpr int runs = L == 8 ? 2 : 1;
-    const int cols = L == 8 ? 9 : 9 * windows;
+    const int cols = L == 8 || split_seeds ? 9 : 9 * windows;
 #pragma unroll
     for (int run = 0; run < runs; ++run) {
         if (L == 8 && run == 0 && first) {
@@ -229,9 +231,9 @@ __device__ __forceinline__ unsigned long long scan_pair8(const float* plane, con
             continue;
         }
         for (int col = 0; col < cols; col += parts) {
-            const int p = col + sub / 8;
-            const int i = L == 8 ? run : int(p >= 9);
-            const int j = L == 8 ? p : p - i * 9;
+            const int p = col + (split_seeds ? sub / 16 : sub / 8);
+            const int i = L == 8 ? run : split_seeds ? (sub / 8) & 1 : int(p >= 9);
+            const int j = L == 8 || split_seeds ? p : p - i * 9;
             const int mx = i ? bx : ax, my = i ? by : ay;
             // Visit the full columns first, then the exposed rows of the
             // second window. Without clipping, discard equal keys below.
@@ -252,7 +254,7 @@ __device__ __forceinline__ unsigned long long scan_pair8(const float* plane, con
             for (int base = 0; base < 9; base += N) {
                 if constexpr (L == 8) {
                     if (Crop && i && !__any_sync(kAllLanes, base < rows)) break;
-                } else if (!__any_sync(kAllLanes, valid && base < rows)) {
+                } else if (Crop && !__any_sync(kAllLanes, valid && base < rows)) {
                     break;
                 }
                 const int batch = base == 8 ? 1 : N;
@@ -327,8 +329,7 @@ __device__ __forceinline__ int predictive_lanes(MatchGeometry g, TemporalWindow 
     float ref[C * B * kLaneCols<B, L>];
     lane_reference<B, L, C>(tw.frames[t0], g, cx, cy, sub, ref);
     unsigned long long held = kLaneEmpty;
-    // The wider paired launch accepts only precomputed spatial seeds.
-    if ((Pair8 && L > 8) || seeded) {
+    if (seeded) {
         // Lane j takes match j (entry 1 + j, after the reference); only this
         // reference's lanes read or write its entries.
         // A tail group may mirror the source pixels, never another group's

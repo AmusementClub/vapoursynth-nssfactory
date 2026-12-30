@@ -42,6 +42,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     config.direct_streams = 2;  // a third measured no faster
     config.device = config.gpu_api ? acquire_core_device(config.backend, "WNNM", core, vsapi, config.gpu_api)
                                    : acquire_device(config.backend.device_id, "WNNM", core, vsapi);
+    const bool compact =
+        wnnm_compact_match(config.device.cc_major, config.device.support == Support::native, forced_ptx_jit());
+    config.match_tuning = compact ? MatchTuning::wnnm : MatchTuning::paired;
     for (int plane = 0; plane < config.vi.format.numPlanes; ++plane) {
         GroupPlane& g = config.planes[plane];
         g.sigma = p.sigma[plane] / 255.f;

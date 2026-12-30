@@ -167,7 +167,8 @@ void column_case(int block, int width, int height, int group, int step, int rang
 // groups above 33. With dispatch, test the spatial dispatcher against
 // that same reference, including small-window overlap at block 16.
 void window_case(int width, int height, int group, int step, int range, int range_hi, int batches, bool flat,
-                 Stats& stats, int block = 8, int kind = 0, bool dispatch = false) {
+                 Stats& stats, int block = 8, int kind = 0, bool dispatch = false,
+                 nss_cuda::MatchTuning tuning = nss_cuda::MatchTuning::general) {
     auto plane = make_plane(width, height, 23u + group + step + range, flat);
     if (kind == 2) plane[static_cast<std::size_t>(height / 2) * width + width / 3] = std::nanf("");
     if (kind == 3) plane[static_cast<std::size_t>(height / 3) * width + width / 2] = 1.0e6f;
@@ -194,10 +195,10 @@ void window_case(int width, int height, int group, int step, int range, int rang
             auto* dst = d_out.as<nss_cuda::DeviceMatch>() + static_cast<std::size_t>(begin) * group;
             if (path && dispatch) {
                 nss_cuda::spatial_match(d_plane.as<float>(), g, grid, begin, end - begin, dst,
-                                        d_counts.as<int>() + begin, nullptr);
+                                        d_counts.as<int>() + begin, nullptr, nullptr, tuning);
             } else if (path) {
                 CHECK(nss_cuda::spatial_match_window(d_plane.as<float>(), g, grid, begin, end - begin, dst,
-                                                     d_counts.as<int>() + begin, nullptr),
+                                                     d_counts.as<int>() + begin, nullptr, tuning),
                       "%s: the window matcher declined a batch", label);
             } else {
                 nss_cuda::spatial_match_general(d_plane.as<float>(), g, grid, begin, end - begin, dst,
@@ -266,10 +267,11 @@ void square_case(int q, int width, int height, int group, int range, int batches
     }
 }
 
-// window: the centre seeded by the window matcher (predictive_match_window),
-// also compared bit for bit with the lane kernels' predictive_match.
+// window: compare the selected prediction (including a centre window
+// where admitted) bit for bit with the general lane search.
 void temporal_case(int width, int height, int block, int group, int step, int range, int radius, int center,
-                   int frame_count, bool flat, Stats& stats, bool square = false, bool window = false) {
+                   int frame_count, bool flat, Stats& stats, bool square = false, bool window = false,
+                   nss_cuda::MatchTuning tuning = nss_cuda::MatchTuning::wnnm, int ps_num = 2, int ps_range = 4) {
     const int ntemp = 2 * radius + 1;
     std::vector<std::vector<float>> frames;
     std::vector<nss_cuda::DeviceBuffer> d_frames;
@@ -292,8 +294,8 @@ void temporal_case(int width, int height, int block, int group, int step, int ra
     cfg.group = group;
     cfg.bm_range = range;
     cfg.radius = radius;
-    cfg.ps_num = std::min(2, group);
-    cfg.ps_range = 4;
+    cfg.ps_num = std::min(ps_num, group);
+    cfg.ps_range = ps_range;
     cfg.valid_t_begin = std::max(0, radius - center);
     cfg.valid_t_end = radius + std::min(radius + 1, frame_count - center);
 
@@ -303,17 +305,23 @@ void temporal_case(int width, int height, int block, int group, int step, int ra
     const nss_cuda::MatchGeometry g{width, height, width, block, range, group};
     nss_cuda::TemporalWindow w{d_ptrs.as<const float*>(), ntemp, radius, radius, cfg.valid_t_begin,
                                      cfg.valid_t_end, cfg.ps_num, cfg.ps_range};
-    w.paired_ssd = window;
+    if (window) w.tuning = tuning;
     if (square) {
         CHECK(nss_cuda::predictive_match_square(g, w, grid, 0, grid.count(), d_out.as<nss_cuda::DeviceMatch>(),
                                                 d_counts.as<int>(), nullptr, true),
               "square temporal %dx%d b%d s%d not taken", width, height, block, step);
     } else if (window) {
-        CHECK(nss_cuda::predictive_match_window(g, w, grid, 0, grid.count(), d_out.as<nss_cuda::DeviceMatch>(),
-                                                d_counts.as<int>(), nullptr),
-              "window temporal %dx%d b%d s%d r%d not taken", width, height, block, step, range);
+        const bool seeded = nss_cuda::predictive_match_window(
+            g, w, grid, 0, grid.count(), d_out.as<nss_cuda::DeviceMatch>(), d_counts.as<int>(), nullptr);
+        const bool expect_seed = block != 8 || range >= 9 || (w.wide_wnnm(g) && range >= 7);
+        CHECK(seeded == expect_seed, "window temporal %dx%d b%d s%d r%d seed selection", width, height, block, step,
+              range);
+        if (!seeded) {
+            nss_cuda::predictive_match(g, w, grid, 0, grid.count(), d_out.as<nss_cuda::DeviceMatch>(),
+                                       d_counts.as<int>(), nullptr);
+        }
         nss_cuda::DeviceBuffer l_out(d_out.bytes()), l_counts(d_counts.bytes());
-        w.paired_ssd = false;  // independent lane search, including the centre
+        w.tuning = nss_cuda::MatchTuning::general;  // independent lane search, including the centre
         nss_cuda::predictive_match(g, w, grid, 0, grid.count(), l_out.as<nss_cuda::DeviceMatch>(), l_counts.as<int>(),
                                    nullptr);
         std::vector<nss_cuda::DeviceMatch> a(static_cast<std::size_t>(grid.count()) * group), b(a.size());
@@ -609,6 +617,16 @@ int main() {
         window_case(8, 8, 32, 1, 16, -1, 1, flat, stats);
         window_case(1920 / 8, 1080 / 8, 8, 8, 9, -1, 2, flat, stats);
     }
+    // Whole-window selection, up to 20 keys per lane. Check uneven
+    // batches, partial windows, ties and the first larger fallback.
+    for (int range = 7; range <= 13; ++range) {
+        for (int group : {2, 8, 17, 32}) {
+            for (bool flat : {false, true})
+                window_case(65, 57, group, 5, range, -1, 3, flat, stats, 8, 0, true, nss_cuda::MatchTuning::wnnm);
+        }
+    }
+    window_case(8, 8, 32, 1, 7, -1, 1, true, stats, 8, 0, false, nss_cuda::MatchTuning::wnnm);
+    window_case(53, 66, 16, 7, 12, -1, 2, false, stats, 8, 2, false, nss_cuda::MatchTuning::wnnm);
     // Both overlap widths, clipped final rows and columns, off-grid
     // batch endpoints, exact ties and a non-finite sample.
     for (const bool flat : {false, true}) {
@@ -654,6 +672,26 @@ int main() {
             temporal_case(71, 66, 4, 2, 4, 6, radius, radius, 2 * radius + 1, flat, stats, false, true);
         }
     }
+    for (int group : {8, 16})
+        temporal_case(79, 65, 8, group, 8, 9, 2, 1, 3, false, stats, false, true, nss_cuda::MatchTuning::paired);
+    // Wide prediction on either side of the 16/32-lane boundary, with
+    // inline and window seeds, clip edges, an incomplete warp and ties.
+    for (bool flat : {false, true}) {
+        for (int group : {9, 10, 17, 18, 32}) {
+            temporal_case(79, 63, 8, group, 8, 7, 2, 4, 5, flat, stats, false, true);
+            for (int range : {1, 6, 7, 8}) {
+                temporal_case(71, 66, 8, group, 5, range, 2, 0, 5, flat, stats, false, true);
+                temporal_case(65, 73, 8, group, 8, range, 1, 1, 3, flat, stats, false, true);
+            }
+        }
+        temporal_case(8, 8, 8, 32, 8, 7, 2, 2, 3, flat, stats, false, true);
+        for (int range : {7, 9}) {
+            temporal_case(65, 53, 8, 16, 5, range, 1, 1, 3, flat, stats, false, true, nss_cuda::MatchTuning::wnnm, 1,
+                          4);
+            temporal_case(65, 53, 8, 18, 5, range, 1, 1, 3, flat, stats, false, true, nss_cuda::MatchTuning::wnnm, 2,
+                          3);
+        }
+    }
     // Compare both directions of the paired 9x9 search with the generic
     // matcher, including missing temporal layers, clipped windows and ties.
     for (bool flat : {false, true}) {
@@ -682,7 +720,7 @@ int main() {
         g = nss_cuda::MatchGeometry{97, 83, 97, 8, 6, 8};
         CHECK(!nss_cuda::spatial_match_window_takes(g, grid), "side 13 taken by the window matcher");
         g = nss_cuda::MatchGeometry{97, 83, 97, 8, 7, 8};
-        CHECK(nss_cuda::spatial_match_window_takes(g, grid) && !nss_cuda::predictive_match_window_takes(g, grid),
+        CHECK(nss_cuda::spatial_match_window_takes(g, grid) && !nss_cuda::predictive_match_window_takes(g, grid, {}),
               "block 8 side 15: spatial window only");
         g = nss_cuda::MatchGeometry{97, 83, 97, 4, 3, 8};
         CHECK(!nss_cuda::spatial_match_window_takes(g, grid), "block 4 side 7 taken by the window matcher");

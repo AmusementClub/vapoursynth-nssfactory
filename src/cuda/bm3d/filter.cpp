@@ -92,6 +92,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         config.channels = 3;
         config.shared_match = true;
     }
+    config.match_tuning = MatchTuning::paired;
     const bool sm75 = bm3d_turing(config.device.cc_major, config.device.cc_minor,
                                   config.device.support == Support::native, forced_ptx_jit());
 

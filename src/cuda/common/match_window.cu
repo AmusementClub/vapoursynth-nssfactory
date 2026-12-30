@@ -108,25 +108,63 @@ struct HeldList {
     }
 };
 
-// A lane's NY keys of a round into the list: sorted, then the keys below the
-// list's K-th, the smallest of all lanes first.
-template <int NY, int Slots>
-__device__ __forceinline__ void insert_round(unsigned long long (&key)[NY], HeldList<Slots>& held, int wanted,
-                                             int lane) {
+template <int NY>
+__device__ __forceinline__ void sort_keys(unsigned long long (&key)[NY]) {
 #pragma unroll
     for (int pass = 0; pass < NY - 1; ++pass) {
 #pragma unroll
         for (int k = 0; k + 1 < NY - pass; ++k) order(key[k], key[k + 1]);
     }
+}
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned long long warp_min(unsigned long long key, bool valid = true) {
+    const unsigned top = __reduce_min_sync(kAll, valid ? static_cast<unsigned>(key >> 32) : ~0u);
+    const unsigned low =
+        __reduce_min_sync(kAll, valid && static_cast<unsigned>(key >> 32) == top ? static_cast<unsigned>(key) : ~0u);
+    return static_cast<unsigned long long>(top) << 32 | low;
+}
+#endif
+
+// One tile, at most 20 keys per lane. Sort the complete local list
+// once and merge its head across the warp for each requested rank.
+// Positions are unique. Repeated empty keys can only fill an idle rank.
+template <int Keys>
+__device__ __forceinline__ void select_window(unsigned long long (&key)[Keys], HeldList<1>& held, int wanted,
+                                              int lane) {
+    static_assert(Keys <= 20);
+    sort_keys(key);
+#pragma unroll 1
+    for (int rank = 0; rank < wanted; ++rank) {
+#if __CUDA_ARCH__ >= 800
+        const auto next = warp_min(key[0]);
+#else
+        // Also compile the direct matcher tests for compute_75.
+        auto next = key[0];
+#pragma unroll
+        for (int bit = 1; bit < 32; bit *= 2) next = min(next, __shfl_xor_sync(kAll, next, bit));
+#endif
+        if (lane == rank) held.h[0] = next;
+        if (key[0] == next) {
+#pragma unroll
+            for (int i = 1; i < Keys; ++i) key[i - 1] = key[i];
+            key[Keys - 1] = kEmpty;
+        }
+    }
+}
+
+// A lane's NY keys of a round into the list: sorted, then the keys below the
+// list's K-th, the smallest of all lanes first.
+template <int NY, int Slots>
+__device__ __forceinline__ void insert_round(unsigned long long (&key)[NY], HeldList<Slots>& held, int wanted,
+                                             int lane) {
+    sort_keys(key);
     unsigned long long bound = held.at(wanted - 1);
     while (true) {
         const bool enters = key[0] < bound;
         if (!__any_sync(kAll, enters)) break;
 #if __CUDA_ARCH__ >= 800
-        const unsigned top = __reduce_min_sync(kAll, enters ? static_cast<unsigned>(key[0] >> 32) : ~0u);
-        const unsigned low = __reduce_min_sync(
-            kAll, enters && static_cast<unsigned>(key[0] >> 32) == top ? static_cast<unsigned>(key[0]) : ~0u);
-        const unsigned long long next = static_cast<unsigned long long>(top) << 32 | low;
+        const auto next = warp_min(key[0], enters);
 #else
         const unsigned long long next = __shfl_sync(kAll, key[0], __ffs(__ballot_sync(kAll, enters)) - 1);
 #endif
@@ -185,11 +223,10 @@ __device__ __forceinline__ void stage(float* region, int pitch, const float* pla
 
 // Tree and Chain: one lane a candidate, blocks 2 to 8. The plane searched is
 // `plane`, or frame `frame` of `frames` (the centre of a temporal window).
-template <int B, int NY, bool Table, Mode M>
-__global__ void __launch_bounds__(32 * kWarps) window_match_kernel(const float* plane_arg, const float* const* frames,
-                                                                  int frame, MatchGeometry g, RasterGrid grid,
-                                                                  Tiling tiling, int ref_begin, int ref_count,
-                                                                  DeviceMatch* out, int* counts) {
+template <int B, int NY, bool Table, Mode M, int Side = 0>
+__global__ void __launch_bounds__(32 * kWarps)
+    window_match_kernel(const float* plane_arg, const float* const* frames, int frame, MatchGeometry g, RasterGrid grid,
+                        Tiling tiling, int ref_begin, int ref_count, DeviceMatch* out, int* counts) {
     static_assert(M != Mode::Split);
     constexpr int kSlots = M == Mode::Chain ? 2 : 1;
     extern __shared__ float regions[];
@@ -197,7 +234,9 @@ __global__ void __launch_bounds__(32 * kWarps) window_match_kernel(const float* 
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int r = blockIdx.x * kWarps + warp;
     if (r >= ref_count) return;  // whole warps: every lane leaves together
-    const int lo = g.lo(), side = lo + g.hi() + 1;
+    static_assert(Side == 0 || (Side <= kTile && B == 8 && M == Mode::Tree));
+    if constexpr (Side != 0) tiling = Tiling{Side, Side, 1, 1};
+    const int lo = g.lo(), side = Side ? Side : lo + g.hi() + 1;
     const int pitch = region_pitch(tiling.tile_w + B - 1);
     float* region = regions + warp * (tiling.tile_h + B - 1) * pitch;
     const int cx = grid.x(ref_begin + r), cy = grid.y(ref_begin + r);
@@ -220,6 +259,11 @@ __global__ void __launch_bounds__(32 * kWarps) window_match_kernel(const float* 
             const int rows = ch + B - 1;
             stage(region, pitch, plane, g, x_lo + ox, y_lo + oy, cw + B - 1, rows, lane);
             const int bands = (ch + NY - 1) / NY, items = cw * bands;
+            constexpr int rounds = (Side * ((Side + NY - 1) / NY) + 31) / 32;
+            unsigned long long keys[Side ? rounds * NY : 1];
+            // A fixed side gives a constant trip count. Unroll it so
+            // each key has a constant index and stays off the local stack.
+#pragma unroll
             for (int first = 0; first < items; first += 32) {
                 const int item = first + lane;
                 const bool live = item < items;
@@ -268,8 +312,14 @@ __global__ void __launch_bounds__(32 * kWarps) window_match_kernel(const float* 
                     key[k] = ok ? static_cast<unsigned long long>(min(__float_as_uint(sum), kInfinity)) << 32 | at
                                 : kEmpty;
                 }
-                insert_round<NY, kSlots>(key, held, wanted, lane);
+                if constexpr (Side != 0) {
+#pragma unroll
+                    for (int i = 0; i < NY; ++i) keys[first / 32 * NY + i] = key[i];
+                } else {
+                    insert_round<NY, kSlots>(key, held, wanted, lane);
+                }
             }
+            if constexpr (Side != 0) select_window(keys, held, wanted, lane);
         }
     }
     write_list<kSlots>(held, wanted, lane, cx, cy, 0, out + static_cast<long long>(r) * g.group, counts + r);
@@ -525,22 +575,6 @@ Tiling tiling_of(int side) {
     return Tiling{tile, tile, cols, cols};
 }
 
-// Rows an item takes for a tile side and block: the fewest instructions by a
-// rough count a lane makes (rounds of `per_round` items, each NY candidates of
-// 2 B^2 / lanes subtractions and fused multiply-adds, its region rows' loads
-// and some 40 for its keys).
-int item_rows(int tile, int block, int lanes_per, int max_ny) {
-    const int per_round = 32 / lanes_per, cols = block / lanes_per;
-    int best = 2;
-    long long best_cost = -1;
-    for (int ny = 2; ny <= max_ny; ++ny) {
-        const long long rounds = (static_cast<long long>(tile) * ((tile + ny - 1) / ny) + per_round - 1) / per_round;
-        const long long cost = rounds * (ny * 2 * block * cols + (ny + block - 1) * cols + 40);
-        if (best_cost < 0 || cost < best_cost) best = ny, best_cost = cost;
-    }
-    return best;
-}
-
 std::size_t region_bytes(const MatchGeometry& g, const Tiling& t) {
     return static_cast<std::size_t>(g.channels) * (t.tile_h + g.block - 1) * region_pitch(t.tile_w + g.block - 1) *
            sizeof(float);
@@ -555,7 +589,7 @@ void launch_block(const float* plane, const float* const* frames, int frame, con
     const std::size_t shared = kWarps * region_bytes(g, t);
     if constexpr (M == Mode::Split) {
         const bool pair = g.group <= 9;  // lane_group: eight lanes up to 8 matches
-        switch (item_rows(t.tile_h, B, 2, 4)) {
+        switch (nss::gpuhost::window_item_rows(t.tile_h, B, 2, 4)) {
 #define NSS_WINDOW_SPLIT(N)                                                                                         \
     case N:                                                                                                         \
         if (pair) {                                                                                                 \
@@ -572,7 +606,7 @@ void launch_block(const float* plane, const float* const* frames, int frame, con
 #undef NSS_WINDOW_SPLIT
         }
     } else {
-        switch (item_rows(t.tile_h, B, 1, kMaxNY)) {
+        switch (nss::gpuhost::window_item_rows(t.tile_h, B, 1, kMaxNY)) {
 #define NSS_WINDOW_NY(N)                                                                                            \
     case N:                                                                                                         \
         if constexpr (Joint) {                                                                                      \
@@ -595,16 +629,53 @@ void launch_block(const float* plane, const float* const* frames, int frame, con
     NSS_CUDA_CHECK_LAUNCH();
 }
 
+// The side fixes the number of candidates in every lane, including
+// those masked at image boundaries. Reuse the general NY cost model.
+template <int Side, bool Table>
+void launch_whole(const float* plane, const float* const* frames, int frame, const MatchGeometry& g,
+                  const RasterGrid& grid, int ref_begin, int ref_count, DeviceMatch* out, int* counts,
+                  cudaStream_t stream) {
+    constexpr int ny = nss::gpuhost::window_item_rows(Side, 8, 1, kMaxNY);
+    const int blocks = (ref_count + kWarps - 1) / kWarps;
+    const Tiling tile{Side, Side, 1, 1};
+    const auto shared = kWarps * region_bytes(g, tile);
+    window_match_kernel<8, ny, Table, Mode::Tree, Side><<<blocks, 32 * kWarps, shared, stream>>>(
+        plane, frames, frame, g, grid, tile, ref_begin, ref_count, out, counts);
+    NSS_CUDA_CHECK_LAUNCH();
+}
+
 template <bool Table>
 bool run_window(const float* plane, const float* const* frames, int frame, const MatchGeometry& g,
                 const RasterGrid& grid, int ref_begin, int ref_count, DeviceMatch* out, int* counts,
-                cudaStream_t stream) {
+                cudaStream_t stream, MatchTuning tuning) {
     Mode m{};
     if (!spatial_match_window_takes(g, grid) || !mode_of(g, m)) return false;
     if (ref_count <= 0) return true;
     const auto args = [&](auto launch) {
         launch(plane, frames, frame, g, grid, ref_begin, ref_count, out, counts, stream);
     };
+    if (tuning == MatchTuning::wnnm) {
+        switch (nss::gpuhost::wnnm_window_side(g)) {
+            case 15:
+                args(launch_whole<15, Table>);
+                return true;
+            case 17:
+                args(launch_whole<17, Table>);
+                return true;
+            case 19:
+                args(launch_whole<19, Table>);
+                return true;
+            case 21:
+                args(launch_whole<21, Table>);
+                return true;
+            case 23:
+                args(launch_whole<23, Table>);
+                return true;
+            case 25:
+                args(launch_whole<25, Table>);
+                return true;
+        }
+    }
     if (m == Mode::Split) {
         if (g.block == 12) args(launch_block<12, Mode::Split, Table>);
         else args(launch_block<16, Mode::Split, Table>);
@@ -653,15 +724,16 @@ bool spatial_match_window_takes(const MatchGeometry& g, const RasterGrid& grid) 
            g.height >= g.block && g.width <= 0xffff && g.height <= 0xffff;
 }
 
-bool predictive_match_window_takes(const MatchGeometry& g, const RasterGrid& grid) {
+bool predictive_match_window_takes(const MatchGeometry& g, const RasterGrid& grid, const TemporalWindow& window) {
     // Seeding pays from a larger window than the spatial search (the extra
     // launch): BM3D / WNNM radius 1 at block 8, side 15 measured 0.99-1.01x,
     // side 19 1.17x (kernels) with the lane kernels' bits either way.
     Mode m{};
     // Tree only: the split layout follows the predictive lane kernels' lane
-    // count, which ps_num can raise.
+    // count, which ps_num can raise. The paired wide WNNM search
+    // already benefits at the spatial minimum.
     return spatial_match_window_takes(g, grid) && mode_of(g, m) && m == Mode::Tree &&
-           g.lo() + g.hi() + 1 >= min_side(m, g.block, g.group) + 4;
+           (window.wide_wnnm(g) || g.lo() + g.hi() + 1 >= min_side(m, g.block, g.group) + 4);
 }
 
 bool spatial_match_window_over_tensor(const MatchGeometry& g, const RasterGrid& grid) {
@@ -672,13 +744,14 @@ bool spatial_match_window_over_tensor(const MatchGeometry& g, const RasterGrid& 
 }
 
 bool spatial_match_window(const float* plane, const MatchGeometry& g, const RasterGrid& grid, int ref_begin,
-                          int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream) {
-    return run_window<false>(plane, nullptr, 0, g, grid, ref_begin, ref_count, out, counts, stream);
+                          int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream, MatchTuning tuning) {
+    return run_window<false>(plane, nullptr, 0, g, grid, ref_begin, ref_count, out, counts, stream, tuning);
 }
 
 bool spatial_match_window_frame(const float* const* frames, int frame, const MatchGeometry& g, const RasterGrid& grid,
-                                int ref_begin, int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream) {
-    return run_window<true>(nullptr, frames, frame, g, grid, ref_begin, ref_count, out, counts, stream);
+                                int ref_begin, int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream,
+                                MatchTuning tuning) {
+    return run_window<true>(nullptr, frames, frame, g, grid, ref_begin, ref_count, out, counts, stream, tuning);
 }
 
 }  // namespace nss_cuda

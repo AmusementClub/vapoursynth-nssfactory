@@ -9,6 +9,7 @@
 #pragma once
 
 #include "gpuhost/geometry.hpp"
+#include "gpuhost/match_schedule.hpp"
 
 #include <cuda_runtime.h>
 
@@ -29,6 +30,10 @@ using nss::gpuhost::MatchGeometry;
 using nss::gpuhost::RasterGrid;
 using nss::gpuhost::make_raster_grid;
 
+// General search, paired B8 prediction, and the WNNM paths on devices
+// with warp-wide integer reduction. All preserve the lane matcher's keys.
+enum class MatchTuning : unsigned char { general, paired, wnnm };
+
 // References [ref_begin, ref_begin + ref_count) of the grid; out holds
 // ref_count * geometry.group matches (group-strided) and counts ref_count
 // entries (batch-relative). With `scratch` prepared for `plane`
@@ -36,7 +41,8 @@ using nss::gpuhost::make_raster_grid;
 // tensor-core matcher runs instead of the lane kernels: the same matches, bit
 // for bit.
 void spatial_match(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
-                   int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream, const void* scratch = nullptr);
+                   int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream, const void* scratch = nullptr,
+                   MatchTuning tuning = MatchTuning::general);
 
 // Exact candidate-parallel matching of one-channel windows up to a side of
 // 129 (match_window.cu): blocks 2 to 8 with groups up to 33 (the lane
@@ -49,11 +55,12 @@ void spatial_match(const float* plane, const MatchGeometry& geometry, const Rast
 bool spatial_match_window_takes(const MatchGeometry& geometry, const RasterGrid& grid);
 bool spatial_match_window_over_tensor(const MatchGeometry& geometry, const RasterGrid& grid);
 bool spatial_match_window(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
-                          int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream);
+                          int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream,
+                          MatchTuning tuning = MatchTuning::general);
 // The same on frame `frame` of a device table of frames.
 bool spatial_match_window_frame(const float* const* frames, int frame, const MatchGeometry& geometry,
                                 const RasterGrid& grid, int ref_begin, int ref_count, DeviceMatch* out, int* counts,
-                                cudaStream_t stream);
+                                cudaStream_t stream, MatchTuning tuning = MatchTuning::general);
 // spatial_match without the window matcher (tests and benchmarks: the
 // reference of every exact path; no tensor-core workspace).
 void spatial_match_general(const float* plane, const MatchGeometry& geometry, const RasterGrid& grid, int ref_begin,
@@ -123,7 +130,13 @@ struct TemporalWindow {
     int valid_end;    // one past the last usable index
     int ps_num;
     int ps_range;
-    bool paired_ssd = false;  // BM3D/WNNM B8, up to two radius-four prediction windows
+    // B8, up to two radius-four prediction windows. WNNM also
+    // pairs the wide unseeded search and admits smaller seed windows.
+    MatchTuning tuning = MatchTuning::general;
+
+    bool wide_wnnm(const MatchGeometry& g) const {
+        return tuning == MatchTuning::wnnm && nss::gpuhost::wnnm_wide_prediction(g, ps_num, ps_range);
+    }
 };
 
 void predictive_match(const MatchGeometry& geometry, const TemporalWindow& window, const RasterGrid& grid,
@@ -135,10 +148,8 @@ void predictive_match(const MatchGeometry& geometry, const TemporalWindow& windo
 // where either does not take the geometry.
 bool predictive_match_window(const MatchGeometry& geometry, const TemporalWindow& window, const RasterGrid& grid,
                              int ref_begin, int ref_count, DeviceMatch* out, int* counts, cudaStream_t stream);
-// Whether predictive_match_window takes the geometry's centre (a window four
-// wider than the spatial minimum; the seeded lane kernels must also serve it).
-bool predictive_match_window_takes(const MatchGeometry& geometry, const RasterGrid& grid);
-
+// The window must serve the centre and the lane kernels the prediction.
+bool predictive_match_window_takes(const MatchGeometry& geometry, const RasterGrid& grid, const TemporalWindow& window);
 
 // The predictive search with its centre frame by the square matcher: the
 // centre window's matches as spatial_match_square finds them (the same keys
