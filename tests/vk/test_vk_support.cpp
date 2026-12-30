@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // D22/D23 support classification (as amended 2026-10-24) on synthetic device
 // capabilities; needs no Vulkan device or loader.
-#include "gpuhost/nlm_schedule.hpp"
+#include "vulkan/bm3d/kernels.hpp"
 #include "vulkan/common/gram_subgroup.hpp"
 #include "vulkan/common/pnlm_match.hpp"
+#include "vulkan/nlm/schedule.hpp"
+#include "vulkan/wnnm/schedule.hpp"
 #include "vulkan/runtime/device.hpp"
 #include "vulkan/runtime/shaders.hpp"
 
@@ -51,9 +53,83 @@ nss_vk::DeviceCaps device(std::uint32_t min_size, std::uint32_t max_size, std::u
     return caps;
 }
 
+void check_wnnm_schedule() {
+    for (int group = 17; group <= 32; ++group) {
+        for (bool nvidia : {false, true}) {
+            const int columns = nvidia ? group : 32;
+            for (unsigned width : {0u, 32u, 64u}) {
+                const auto solve = nss_vk::wnnm_gram_schedule(nss_vk::kGramBlock32, group, nvidia, width);
+                const auto apply = nss_vk::wnnm_gram_schedule(nss_vk::kGramApply32, group, nvidia, width);
+                expect(solve.columns == columns && apply.columns == columns, "WNNM solve/apply column agreement");
+                expect(solve.paired == (nvidia && width == 32 && group >= 24) && !apply.paired,
+                       "WNNM paired leaves only in the native G32 solver");
+            }
+        }
+    }
+}
+
+void check_bm3d_schedule() {
+    using nss_vk::bm3d_scratch_floats;
+    using nss_vk::Bm3dKernels;
+    auto caps = device(32, 32, 32);
+    caps.max_workgroup_invocations = 256;
+    expect(Bm3dKernels::warp_kernel(16, 16, true, caps) && bm3d_scratch_floats(16, 16, true, caps) == 4096,
+           "portable B16/G16 Wiener external gains");
+    caps.vendor_id = 0x10de;
+    expect(!Bm3dKernels::warp_kernel(16, 16, true, caps) && bm3d_scratch_floats(16, 16, true, caps) == 0,
+           "cooperative B16/G16 Wiener local gains");
+    caps.max_workgroup_invocations = 255;
+    expect(Bm3dKernels::warp_kernel(16, 16, true, caps) && bm3d_scratch_floats(16, 16, true, caps) == 4096,
+           "B16/G16 workgroup limit restores external gains");
+    expect(Bm3dKernels::warp_kernel(8, 32, false, caps, 3) && !Bm3dKernels::warp_kernel(8, 32, false, caps, 4),
+           "B8/G32 Basic dense grid cutoff");
+    expect(bm3d_scratch_floats(16, 32, true, caps) == 0 && bm3d_scratch_floats(32, 32, true, caps) == 65536,
+           "large and generic Wiener cubes");
+}
+
+void check_pair_schedule() {
+    using nss_vk::nlm_pair_schedule;
+    nss_vk::NlmPairOptions options{.welsch = true, .nvidia = true, .sm75 = true};
+    const auto small = nlm_pair_schedule(64, 64, 4, 4, 2, options);
+    expect(small.paired && !small.skip_maps, "small portable pairs retain border maps");
+    expect(!nlm_pair_schedule(1279, 720, 4, 4, 1, options).paired &&
+               nlm_pair_schedule(1280, 720, 4, 4, 1, options).skip_maps,
+           "S4 temporal width boundary");
+    expect(nlm_pair_schedule(1280, 720, 6, 8, 2, options).linear &&
+               nlm_pair_schedule(1280, 720, 6, 9, 2, options).reuse_rows,
+           "SM75 direct linear and row reuse");
+    options.guided = true;
+    const auto guided = nlm_pair_schedule(1280, 720, 6, 8, 2, options);
+    expect(guided.skip_maps && !guided.linear && !guided.reuse_rows, "S8 guide needs separate row sums");
+    options.guided = false;
+    options.images_fit = true;
+    const auto staged = nlm_pair_schedule(1280, 720, 2, 4, 2, options);
+    expect(staged.stage && !staged.linear && !staged.reuse_rows, "staged pairs exclude direct layouts");
+    expect(!nlm_pair_schedule(1280, 720, 2, 3, 2, options).stage, "small direct pairs");
+}
+
+void check_pnlm_capacity() {
+    using nss_vk::pnlm_vk_capacity;
+    constexpr int capacities[] = {7, 7, 11, 15, 19, 23, 27, 31};
+    for (int group = 2; group <= 32; ++group) {
+        const int k = capacities[(group - 1) / 4];
+        expect(pnlm_vk_capacity(true, 4, 7, group) == k && pnlm_vk_capacity(true, 6, 6, group) == k,
+               "PNLM intermediate capacities");
+        expect(pnlm_vk_capacity(true, 4, 6, group) == (k == 27 ? 31 : k), "B4 short search bypasses K27");
+        expect(pnlm_vk_capacity(false, 4, 7, group) == (group <= 8    ? 7
+                                                        : group <= 16 ? 15
+                                                                      : 31),
+               "portable PNLM capacity");
+    }
+}
+
 }  // namespace
 
 int main() {
+    check_wnnm_schedule();
+    check_bm3d_schedule();
+    check_pair_schedule();
+    check_pnlm_capacity();
     using nss::gpuhost::nlm_linear_pairs;
     using nss_vk::pnlm_single_turn;
     using nss_vk::Support;
