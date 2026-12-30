@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <stdexcept>
 
 namespace nss_cuda {
@@ -19,6 +20,10 @@ std::string cuda_message(cudaError_t error) {
 }
 
 }  // namespace
+
+bool forced_ptx_jit() {
+    return cuda_jit_override(std::getenv("CUDA_FORCE_PTX_JIT")) || cuda_jit_override(std::getenv("CUDA_FORCE_JIT"));
+}
 
 const char* support_name(Support support) {
     switch (support) {

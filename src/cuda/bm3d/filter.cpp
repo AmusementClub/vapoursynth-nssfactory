@@ -13,7 +13,6 @@
 #include "frontend/temporal_args.hpp"
 #include "frontend/validate.hpp"
 
-#include <cstdlib>
 #include <string>
 
 namespace nss_cuda {
@@ -93,10 +92,8 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
         config.channels = 3;
         config.shared_match = true;
     }
-    const bool forced_jit =
-        bm3d_jit_override(std::getenv("CUDA_FORCE_PTX_JIT")) || bm3d_jit_override(std::getenv("CUDA_FORCE_JIT"));
     const bool sm75 = bm3d_turing(config.device.cc_major, config.device.cc_minor,
-                                  config.device.support == Support::native, forced_jit);
+                                  config.device.support == Support::native, forced_ptx_jit());
 
     // One plane, or with chroma each filtered plane of the unit in turn: its
     // own sigma (l.plane[c] is planes[c]), values, patch records and sums.

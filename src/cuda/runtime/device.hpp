@@ -13,6 +13,15 @@ namespace nss_cuda {
 // best effort); unsupported = no image can run (below the oldest PTX target).
 enum class Support { native, jit, unsupported };
 
+// Admit only an unset, empty or explicit zero override. Do not infer
+// how a particular driver will parse an unfamiliar value.
+constexpr bool cuda_jit_override(const char* value) {
+    return value && value[0] && (value[0] != '0' || value[1] != '\0');
+}
+
+// Both variables can bypass a native image on an otherwise supported device.
+bool forced_ptx_jit();
+
 const char* support_name(Support support);
 // ptx_jit_available: the driver can JIT this build's PTX, i.e. the driver's
 // CUDA version is at least the toolkit version the plugin was built with.

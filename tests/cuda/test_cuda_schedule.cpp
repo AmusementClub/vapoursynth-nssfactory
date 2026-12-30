@@ -3,18 +3,19 @@
 #include "cuda/bm3d/schedule.hpp"
 #include "cuda/common/aggregate_schedule.hpp"
 #include "cuda/pnlm/schedule.hpp"
+#include "cuda/runtime/device.hpp"
 #include "cuda/wnnm/schedule.hpp"
 #include "gpuhost/nlm_schedule.hpp"
 
 using nss::gpuhost::nlm_linear_pairs;
-using nss_cuda::bm3d_jit_override;
 using nss_cuda::bm3d_sm75_image;
 using nss_cuda::bm3d_turing;
+using nss_cuda::cuda_jit_override;
 using nss_cuda::dense_wiener_8x32;
 
-static_assert(!bm3d_jit_override(nullptr) && !bm3d_jit_override("") && !bm3d_jit_override("0"));
-static_assert(bm3d_jit_override("1") && bm3d_jit_override("2") && bm3d_jit_override("01"));
-static_assert(bm3d_jit_override(" 1") && bm3d_jit_override("unknown"));
+static_assert(!cuda_jit_override(nullptr) && !cuda_jit_override("") && !cuda_jit_override("0"));
+static_assert(cuda_jit_override("1") && cuda_jit_override("2") && cuda_jit_override("01"));
+static_assert(cuda_jit_override(" 1") && cuda_jit_override("unknown"));
 static_assert(bm3d_sm75_image(75, 75));
 static_assert(!bm3d_sm75_image(75, 120) && !bm3d_sm75_image(70, 75) && !bm3d_sm75_image(120, 120));
 static_assert(bm3d_turing(7, 5, true, false));
